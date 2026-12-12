@@ -1,0 +1,24 @@
+[package]
+name = "mizar-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mizar-format = { path = "../mizar-format" }
+mizar-crypto = { path = "../mizar-crypto" }
+mizar-chunk = { path = "../mizar-chunk" }
+mizar-index = { path = "../mizar-index" }
+blake3.workspace = true
+rayon.workspace = true
+regex.workspace = true
+walkdir.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+tar.workspace = true
+flate2.workspace = true
+sevenz-rust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

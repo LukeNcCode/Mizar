@@ -1,0 +1,26 @@
+# Build artifacts
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+
+# Local archives & scratch files (never commit private archives!)
+*.mzf
+*.mzb
+*.mzx
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.tmp
+*.log
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

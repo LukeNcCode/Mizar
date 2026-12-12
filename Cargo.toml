@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mizar-format",
+    "crates/mizar-crypto",
+    "crates/mizar-chunk",
+    "crates/mizar-index",
+    "crates/mizar-core",
+    "crates/mizar-cli",
+    "crates/mizar-gui",
+    "crates/mizar-preview",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+authors = ["Mizar Contributors"]
+description = "Mizar — Fast, secure, encrypted, instant-searchable next-gen archive engine (.mzf / .mzb / .mzx)"
+repository = "https://github.com/LukeNcCode/Mizar"
+
+[workspace.dependencies]
+thiserror = "2.0"
+anyhow = "1.0"
+blake3 = { version = "1.5", features = ["rayon"] }
+crc32fast = "1.4"
+rayon = "1.10"
+lz4_flex = "0.11"
+zstd = "0.13"
+liblzma = { version = "0.4", default-features = false, features = ["static"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = { version = "1.8", features = ["derive"] }
+roaring = "0.10"
+regex = "1.11"
+regex-syntax = "0.8"
+walkdir = "2.5"
+clap = { version = "4.5", features = ["derive"] }
+rpassword = "7.3"
+tempfile = "3.13"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui_extras = "0.31"
+rfd = "0.15"
+windows = "0.58"
+windows-core = "0.58"
+zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
+tar = "0.4"
+flate2 = "1.0"
+sevenz-rust = { version = "0.6", default-features = false, features = ["aes256", "bzip2", "compress"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

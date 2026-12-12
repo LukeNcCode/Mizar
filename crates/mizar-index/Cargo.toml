@@ -1,0 +1,11 @@
+[package]
+name = "mizar-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roaring.workspace = true
+regex = { workspace = true }
+regex-syntax.workspace = true
+thiserror.workspace = true

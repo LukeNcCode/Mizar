@@ -1,0 +1,13 @@
+[package]
+name = "mizar-chunk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mizar-format = { path = "../mizar-format" }
+blake3.workspace = true
+lz4_flex.workspace = true
+zstd.workspace = true
+liblzma.workspace = true
+thiserror.workspace = true

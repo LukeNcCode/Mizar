@@ -1,0 +1,22 @@
+[package]
+name = "mizar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mizar"
+path = "src/main.rs"
+
+[dependencies]
+mizar-format = { path = "../mizar-format" }
+mizar-crypto = { path = "../mizar-crypto" }
+mizar-core = { path = "../mizar-core" }
+mizar-preview = { path = "../mizar-preview" }
+clap.workspace = true
+anyhow.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 Bundle
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace tests
+        run: cargo test --workspace
+      - name: Build release workspace
+        run: cargo build --release --workspace
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
+          $stage = "dist/Mizar-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/mizar-gui.exe $stage/
+          Copy-Item target/release/mizar.exe $stage/
+          Copy-Item target/release/mizar_preview.dll $stage/
+          Copy-Item README.md $stage/
+          Copy-Item README_EN.md $stage/
+          Copy-Item LICENSE $stage/
+          Copy-Item COPYING $stage/
+          $zipPath = "dist/Mizar-$tag-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  Mizar-$tag-windows-x86_64.zip" | Out-File -Encoding ascii "dist/Mizar-$tag-windows-x86_64.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  build-unix:
+    name: Build ${{ matrix.target_name }} CLI
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+          - os: macos-latest
+            target_name: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release -p mizar-cli
+      - name: Package CLI tarball
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="dev"; fi
+          PKG="mizar-${TAG}-${{ matrix.target_name }}"
+          mkdir -p "dist/${PKG}"
+          cp target/release/mizar "dist/${PKG}/"
+          cp README.md README_EN.md LICENSE COPYING "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && (sha256sum "${PKG}.tar.gz" || shasum -a 256 "${PKG}.tar.gz") > "${PKG}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target_name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-unix]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
