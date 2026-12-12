@@ -17,7 +17,13 @@ jobs:
     name: Build Windows x86_64 Bundle
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout FETCH_HEAD
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -87,7 +93,13 @@ jobs:
             target_name: macos-aarch64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release CLI
@@ -95,8 +107,8 @@ jobs:
       - name: Package CLI tarball
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="dev"; fi
+          TAG="${GITHUB_REF_NAME:-v0.1.0-dev}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.1.0-dev"; fi
           PKG="mizar-${TAG}-${{ matrix.target_name }}"
           mkdir -p "dist/${PKG}"
           cp target/release/mizar "dist/${PKG}/"
@@ -116,7 +128,6 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
