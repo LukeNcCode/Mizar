@@ -63,11 +63,8 @@
 ## 快速上手
 
 ### 图形界面（Windows）
-1. 从 [Releases](https://github.com/LukeNcCode/Mizar/releases) 下载压缩包并解压到任意目录；
-2. 双击运行 `mizar-gui.exe`，点击右上角 **「启用系统集成」**（免管理员权限），即可立刻开启：
-   - 资源管理器 `.mzf / .mzb / .mzx` 专属图标与双击打开；
-   - 资源管理器右侧预览窗格（按 `Alt+P` 开启）；
-   - 右键菜单「用 Mizar 压缩 / Mizar 解压 / 用 Mizar 转换」。
+1. 前往 [Releases](https://github.com/LukeNcCode/Mizar/releases) 下载 **`Mizar-v*-windows-x86_64-setup.exe`** 安装包（推荐，免管理员权限一键安装，自动注册资源管理器预览窗格、右键菜单、三挡文件图标与 `mizar` 命令行 `PATH`）；
+2. 也提供绿色便携版 `Mizar-v*-windows-x86_64.zip`，解压后双击 `mizar-gui.exe` 点击右上角 **「启用系统集成」** 即可。
 
 ### 命令行（CLI）
 

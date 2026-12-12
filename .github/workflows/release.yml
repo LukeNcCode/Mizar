@@ -25,10 +25,12 @@ jobs:
         run: cargo test --workspace
       - name: Build release workspace
         run: cargo build --release --workspace
-      - name: Package Windows release archive
+      - name: Package Windows portable ZIP and Setup.exe installer
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.1.0-dev" }
+          $ver = $tag.TrimStart('v')
           $stage = "dist/Mizar-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/mizar-gui.exe $stage/
@@ -38,14 +40,38 @@ jobs:
           Copy-Item README_EN.md $stage/
           Copy-Item LICENSE $stage/
           Copy-Item COPYING $stage/
+
+          # 1. Portable ZIP bundle
           $zipPath = "dist/Mizar-$tag-windows-x86_64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  Mizar-$tag-windows-x86_64.zip" | Out-File -Encoding ascii "dist/Mizar-$tag-windows-x86_64.zip.sha256"
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  Mizar-$tag-windows-x86_64.zip" | Out-File -Encoding ascii "dist/Mizar-$tag-windows-x86_64.zip.sha256"
+
+          # 2. Windows Setup.exe installer via Inno Setup 6
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "/DMyOutputBaseFilename=Mizar-$tag-windows-x86_64-setup" "installer/mizar.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupPath = "dist/Mizar-$tag-windows-x86_64-setup.exe"
+          if (-not (Test-Path $setupPath)) { throw "Expected installer not found: $setupPath" }
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  Mizar-$tag-windows-x86_64-setup.exe" | Out-File -Encoding ascii "dist/Mizar-$tag-windows-x86_64-setup.exe.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
           path: |
+            dist/*.exe
             dist/*.zip
             dist/*.sha256
 

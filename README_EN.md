@@ -56,7 +56,12 @@ Named after **Mizar** (ζ Ursae Majoris), the iconic double star in the Big Dipp
 
 ---
 
-## Quick Start (CLI)
+## Quick Start
+
+### Windows Installer & Portable
+Download **`Mizar-v*-windows-x86_64-setup.exe`** (recommended — zero-admin installer with automatic Explorer Preview Pane, right-click menu, `.mzf/.mzb/.mzx` icons, and CLI `PATH`) or the portable `.zip` from [Releases](https://github.com/LukeNcCode/Mizar/releases).
+
+### CLI
 
 ```bash
 # Pack with Fast (.mzf), Balanced (.mzb, default), or Extreme (.mzx)
