@@ -44,7 +44,7 @@ For everyday compatibility, Mizar acts as a fast, ad-free replacement for Bandiz
 ### 2. Multi-Key Per-Scope Encryption ("One Archive, Multiple Keys") + 0.1s KeyRing Management
 > Configure **1 Master Admin password + up to 63 role/department keys** in a single archive. Each password decrypts only its authorized directories using **Compartment-Based Key Wrapping** — unauthorized folders and even their filenames are **cryptographically invisible**, while shared folders are stored once with zero duplication.
 >
-> Rotating passwords, issuing new keys, resetting forgotten passwords, or revoking a key (with physical tail zero-wipe) rewrites only the ~4 KiB tail `KeyRing` in **~0.1 seconds with zero data recompression**.
+> Rotating passwords, issuing new keys, resetting forgotten passwords, or revoking temporary collaborator keys (with physical tail zero-wipe) rewrites only the ~4 KiB tail `KeyRing` in **~0.1 seconds with zero data recompression** — ideal for updating access on a **single-source NAS / shared archive** or stripping/adding keys before re-sharing multi-gigabyte archives without re-packing.
 
 <div align="center">
   <img src="assets/demo/demo-multikey.gif" alt="Multi-key per-scope encryption and instant key switching" width="880" />
