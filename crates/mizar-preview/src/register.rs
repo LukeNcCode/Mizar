@@ -296,6 +296,7 @@ pub mod win {
         icon: &str,
         items: &[(&str, &str, &str)],
     ) -> Result<(), String> {
+        delete_hkcu_tree(base_key);
         set_hkcu_sz(base_key, Some("MUIVerb"), title)?;
         set_hkcu_sz(base_key, Some("Icon"), icon)?;
         set_hkcu_sz(base_key, Some("SubCommands"), "")?;
@@ -313,12 +314,18 @@ pub mod win {
         let pack_fast = format!("\"{gui_str}\" --quick-pack fast \"%1\"");
         let pack_bal = format!("\"{gui_str}\" --quick-pack balanced \"%1\"");
         let pack_ext = format!("\"{gui_str}\" --quick-pack extreme \"%1\"");
+        let pack_zip = format!("\"{gui_str}\" --quick-pack-legacy zip \"%1\"");
+        let pack_7z = format!("\"{gui_str}\" --quick-pack-legacy 7z \"%1\"");
+        let pack_tgz = format!("\"{gui_str}\" --quick-pack-legacy targz \"%1\"");
         let pack_dlg = format!("\"{gui_str}\" --pack-dialog \"%1\"");
         let pack_items = [
             ("01_fast", "压缩为极速档 (.mzf)", pack_fast.as_str()),
             ("02_balanced", "压缩为均衡档 (.mzb · 推荐)", pack_bal.as_str()),
             ("03_extreme", "压缩为极限档 (.mzx · 极致体积)", pack_ext.as_str()),
-            ("04_dialog", "添加到 Mizar 压缩包（加密 / 选项）...", pack_dlg.as_str()),
+            ("04_zip", "压缩为传统 ZIP (.zip)", pack_zip.as_str()),
+            ("05_7z", "压缩为传统 7z (.7z)", pack_7z.as_str()),
+            ("06_targz", "压缩为传统 TAR.GZ (.tar.gz)", pack_tgz.as_str()),
+            ("07_dialog", "添加到 Mizar 压缩包（加密 / 分权限 / 选项）...", pack_dlg.as_str()),
         ];
 
         register_submenu("Software\\Classes\\*\\shell\\MizarPack", "用 Mizar 压缩", &icon, &pack_items)?;
@@ -349,14 +356,16 @@ pub mod win {
         let conv_mzb = format!("\"{gui_str}\" --quick-convert balanced \"%1\"");
         let conv_mzx = format!("\"{gui_str}\" --quick-convert extreme \"%1\"");
         let legacy_items = [
-            ("01_to_mzb", "一键转为 Mizar 均衡归档 (.mzb · 带搜索)", conv_mzb.as_str()),
-            ("02_to_mzx", "一键转为 Mizar 极限归档 (.mzx · 极致体积)", conv_mzx.as_str()),
-            ("03_open", "在 Mizar 中打开浏览 / 安全解压", open_gui.as_str()),
+            ("01_here", "解压到当前文件夹", ext_here.as_str()),
+            ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
+            ("03_open", "用 Mizar 打开浏览", open_gui.as_str()),
+            ("04_to_mzb", "一键转为 Mizar 均衡档 (.mzb · 带搜索)", conv_mzb.as_str()),
+            ("05_to_mzx", "一键转为 Mizar 极限档 (.mzx · 极致体积)", conv_mzx.as_str()),
         ];
         for ext in LEGACY_EXTENSIONS {
             register_submenu(
                 &format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\MizarLegacy"),
-                "用 Mizar 转换 / 打开",
+                "Mizar 解压 / 转换",
                 &icon,
                 &legacy_items,
             )?;

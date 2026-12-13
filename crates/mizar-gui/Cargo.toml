@@ -16,7 +16,13 @@ mizar-format = { path = "../mizar-format" }
 mizar-crypto = { path = "../mizar-crypto" }
 mizar-core = { path = "../mizar-core" }
 mizar-preview = { path = "../mizar-preview" }
-eframe.workspace = true
-egui_extras.workspace = true
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
 rfd.workspace = true
 zeroize.workspace = true
+image.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true

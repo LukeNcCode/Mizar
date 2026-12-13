@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 authors = ["Mizar Contributors"]
@@ -39,15 +39,23 @@ walkdir = "2.5"
 clap = { version = "4.5", features = ["derive"] }
 rpassword = "7.3"
 tempfile = "3.13"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-egui_extras = "0.31"
 rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
 windows = "0.58"
 windows-core = "0.58"
 zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
 tar = "0.4"
 flate2 = "1.0"
 sevenz-rust = { version = "0.6", default-features = false, features = ["aes256", "bzip2", "compress"] }
+lopdf = { version = "0.48", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+url = "2.5"
 
 [profile.release]
 opt-level = 3

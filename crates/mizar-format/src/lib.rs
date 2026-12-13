@@ -195,6 +195,8 @@ pub enum EncryptionMode {
     ContentOnly = 1,
     /// Full stealth: chunks, chunk table, filenames/manifest, and search index are all encrypted.
     FullStealth = 2,
+    /// Multi-key per-scope stealth: multiple password slots unlock strictly isolated compartments.
+    MultiScope = 3,
 }
 
 impl EncryptionMode {
@@ -203,6 +205,7 @@ impl EncryptionMode {
             0 => Ok(Self::None),
             1 => Ok(Self::ContentOnly),
             2 => Ok(Self::FullStealth),
+            3 => Ok(Self::MultiScope),
             other => Err(FormatError::InvalidEncryptionMode(other)),
         }
     }
@@ -212,7 +215,11 @@ impl EncryptionMode {
     }
 
     pub fn encrypts_metadata(self) -> bool {
-        self == Self::FullStealth
+        matches!(self, Self::FullStealth | Self::MultiScope)
+    }
+
+    pub fn is_multi_scope(self) -> bool {
+        self == Self::MultiScope
     }
 }
 
@@ -224,8 +231,9 @@ impl FromStr for EncryptionMode {
             "none" => Ok(Self::None),
             "content" | "content-only" => Ok(Self::ContentOnly),
             "stealth" | "full" | "full-stealth" => Ok(Self::FullStealth),
+            "multi" | "multi-scope" | "multiscope" => Ok(Self::MultiScope),
             other => Err(format!(
-                "unknown encryption mode '{other}' (expected: none | content | stealth)"
+                "unknown encryption mode '{other}' (expected: none | content | stealth | multi)"
             )),
         }
     }
@@ -238,6 +246,7 @@ pub enum SectionType {
     Manifest = 2,
     IndexDir = 3,
     IndexBucket = 4,
+    KeyRing = 5,
 }
 
 impl SectionType {
@@ -247,6 +256,7 @@ impl SectionType {
             2 => Ok(Self::Manifest),
             3 => Ok(Self::IndexDir),
             4 => Ok(Self::IndexBucket),
+            5 => Ok(Self::KeyRing),
             other => Err(FormatError::InvalidSectionType(other)),
         }
     }
@@ -673,10 +683,275 @@ impl IndexDirectory {
     }
 }
 
+/// One password-protected key slot inside a `MultiScope` KeyRing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySlot {
+    pub slot_id: u16,
+    pub wrap_nonce: [u8; 24],
+    pub wrapped_grant: Vec<u8>,
+}
+
+/// Collection of encrypted `KeySlot`s stored in a `SectionType::KeyRing` section.
+/// Zero plaintext role names, paths, or compartment counts are exposed outside AEAD ciphertexts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyRing {
+    pub slots: Vec<KeySlot>,
+}
+
+impl KeyRing {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.slots.len() as u16).to_le_bytes());
+        for s in &self.slots {
+            out.extend_from_slice(&s.slot_id.to_le_bytes());
+            out.extend_from_slice(&s.wrap_nonce);
+            out.extend_from_slice(&(s.wrapped_grant.len() as u32).to_le_bytes());
+            out.extend_from_slice(&s.wrapped_grant);
+        }
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
+        let mut cur = Cursor::new(data);
+        let count = read_u16(&mut cur)? as usize;
+        if count == 0 || count > 64 {
+            return Err(FormatError::Malformed(format!(
+                "invalid keyring slot count: {count}"
+            )));
+        }
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            let slot_id = read_u16(&mut cur)?;
+            let mut wrap_nonce = [0u8; 24];
+            cur.read_exact(&mut wrap_nonce)?;
+            let ct_len = read_u32(&mut cur)? as usize;
+            if ct_len < 16 || ct_len > 16 * 1024 * 1024 {
+                return Err(FormatError::Malformed(format!(
+                    "invalid wrapped grant length: {ct_len}"
+                )));
+            }
+            let mut wrapped_grant = vec![0u8; ct_len];
+            cur.read_exact(&mut wrapped_grant)?;
+            slots.push(KeySlot {
+                slot_id,
+                wrap_nonce,
+                wrapped_grant,
+            });
+        }
+        Ok(Self { slots })
+    }
+}
+
+/// Cryptographic capability granting access to one isolated Compartment inside a `MultiScope` archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompartmentGrant {
+    pub domain_id: u32,
+    pub domain_key: [u8; 32],
+    pub chunk_table_offset: u64,
+    pub chunk_table_len: u64,
+    pub manifest_offset: u64,
+    pub manifest_len: u64,
+    pub index_dir_offset: u64,
+    pub index_dir_len: u64,
+    pub domain_root_mac: [u8; 32],
+}
+
+/// Summary of one key slot stored strictly inside the Master slot's AEAD-encrypted `KeyGrant`
+/// so the Master admin can inspect, rotate, add, and revoke scoped keys in O(1) without leaking
+/// role labels or slot counts to non-master key holders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySlotSummary {
+    pub slot_id: u16,
+    pub label: String,
+    pub is_master: bool,
+    pub scopes: Vec<String>,
+}
+
+/// Decrypted payload of a single `KeySlot`, strictly accessible only to holders of that slot's password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyGrant {
+    pub label: String,
+    pub is_master: bool,
+    pub scopes: Vec<String>,
+    pub compartments: Vec<CompartmentGrant>,
+    /// Populated ONLY on the Master slot (empty on non-master slots -> zero metadata leakage).
+    pub slot_directory: Vec<KeySlotSummary>,
+}
+
+impl KeyGrant {
+    pub fn wipe_keys(&mut self) {
+        for c in &mut self.compartments {
+            c.domain_key.fill(0);
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let lb = self.label.as_bytes();
+        out.extend_from_slice(&(lb.len() as u16).to_le_bytes());
+        out.extend_from_slice(lb);
+        out.push(u8::from(self.is_master));
+        out.extend_from_slice(&(self.scopes.len() as u16).to_le_bytes());
+        for sc in &self.scopes {
+            let sb = sc.as_bytes();
+            out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+            out.extend_from_slice(sb);
+        }
+        out.extend_from_slice(&(self.compartments.len() as u16).to_le_bytes());
+        for c in &self.compartments {
+            out.extend_from_slice(&c.domain_id.to_le_bytes());
+            out.extend_from_slice(&c.domain_key);
+            out.extend_from_slice(&c.chunk_table_offset.to_le_bytes());
+            out.extend_from_slice(&c.chunk_table_len.to_le_bytes());
+            out.extend_from_slice(&c.manifest_offset.to_le_bytes());
+            out.extend_from_slice(&c.manifest_len.to_le_bytes());
+            out.extend_from_slice(&c.index_dir_offset.to_le_bytes());
+            out.extend_from_slice(&c.index_dir_len.to_le_bytes());
+            out.extend_from_slice(&c.domain_root_mac);
+        }
+        if !self.slot_directory.is_empty() {
+            out.extend_from_slice(&(self.slot_directory.len() as u16).to_le_bytes());
+            for s in &self.slot_directory {
+                out.extend_from_slice(&s.slot_id.to_le_bytes());
+                let slb = s.label.as_bytes();
+                out.extend_from_slice(&(slb.len() as u16).to_le_bytes());
+                out.extend_from_slice(slb);
+                out.push(u8::from(s.is_master));
+                out.extend_from_slice(&(s.scopes.len() as u16).to_le_bytes());
+                for sc in &s.scopes {
+                    let sb = sc.as_bytes();
+                    out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+                    out.extend_from_slice(sb);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, FormatError> {
+        let mut cur = Cursor::new(data);
+        let label_len = read_u16(&mut cur)? as usize;
+        if label_len > 512 {
+            return Err(FormatError::Malformed("excessive key label length".into()));
+        }
+        let mut lbuf = vec![0u8; label_len];
+        cur.read_exact(&mut lbuf)?;
+        let label = String::from_utf8(lbuf)
+            .map_err(|_| FormatError::Malformed("non-UTF8 key label".into()))?;
+        let is_master = read_u8(&mut cur)? != 0;
+
+        let scope_cnt = read_u16(&mut cur)? as usize;
+        if scope_cnt > 512 {
+            return Err(FormatError::Malformed("excessive scope count".into()));
+        }
+        let mut scopes = Vec::with_capacity(scope_cnt);
+        for _ in 0..scope_cnt {
+            let slen = read_u16(&mut cur)? as usize;
+            if slen > 4096 {
+                return Err(FormatError::Malformed("excessive scope path length".into()));
+            }
+            let mut sbuf = vec![0u8; slen];
+            cur.read_exact(&mut sbuf)?;
+            let s = String::from_utf8(sbuf)
+                .map_err(|_| FormatError::Malformed("non-UTF8 scope path".into()))?;
+            scopes.push(s);
+        }
+
+        let comp_cnt = read_u16(&mut cur)? as usize;
+        if comp_cnt > 512 {
+            return Err(FormatError::Malformed("excessive compartment count".into()));
+        }
+        let mut compartments = Vec::with_capacity(comp_cnt);
+        for _ in 0..comp_cnt {
+            let domain_id = read_u32(&mut cur)?;
+            let mut domain_key = [0u8; 32];
+            cur.read_exact(&mut domain_key)?;
+            let chunk_table_offset = read_u64(&mut cur)?;
+            let chunk_table_len = read_u64(&mut cur)?;
+            let manifest_offset = read_u64(&mut cur)?;
+            let manifest_len = read_u64(&mut cur)?;
+            let index_dir_offset = read_u64(&mut cur)?;
+            let index_dir_len = read_u64(&mut cur)?;
+            let mut domain_root_mac = [0u8; 32];
+            cur.read_exact(&mut domain_root_mac)?;
+            compartments.push(CompartmentGrant {
+                domain_id,
+                domain_key,
+                chunk_table_offset,
+                chunk_table_len,
+                manifest_offset,
+                manifest_len,
+                index_dir_offset,
+                index_dir_len,
+                domain_root_mac,
+            });
+        }
+
+        let mut slot_directory = Vec::new();
+        if (cur.position() as usize) < data.len() {
+            let dir_cnt = read_u16(&mut cur)? as usize;
+            if dir_cnt > 64 {
+                return Err(FormatError::Malformed(
+                    "excessive slot directory length".into(),
+                ));
+            }
+            slot_directory.reserve(dir_cnt);
+            for _ in 0..dir_cnt {
+                let slot_id = read_u16(&mut cur)?;
+                let sl_len = read_u16(&mut cur)? as usize;
+                if sl_len > 512 {
+                    return Err(FormatError::Malformed("excessive slot label length".into()));
+                }
+                let mut slbuf = vec![0u8; sl_len];
+                cur.read_exact(&mut slbuf)?;
+                let slabel = String::from_utf8(slbuf)
+                    .map_err(|_| FormatError::Malformed("non-UTF8 slot label".into()))?;
+                let sis_master = read_u8(&mut cur)? != 0;
+                let ssc_cnt = read_u16(&mut cur)? as usize;
+                if ssc_cnt > 512 {
+                    return Err(FormatError::Malformed("excessive slot scope count".into()));
+                }
+                let mut sscopes = Vec::with_capacity(ssc_cnt);
+                for _ in 0..ssc_cnt {
+                    let slen = read_u16(&mut cur)? as usize;
+                    if slen > 4096 {
+                        return Err(FormatError::Malformed("excessive slot scope length".into()));
+                    }
+                    let mut sbuf = vec![0u8; slen];
+                    cur.read_exact(&mut sbuf)?;
+                    let sc = String::from_utf8(sbuf)
+                        .map_err(|_| FormatError::Malformed("non-UTF8 slot scope".into()))?;
+                    sscopes.push(sc);
+                }
+                slot_directory.push(KeySlotSummary {
+                    slot_id,
+                    label: slabel,
+                    is_master: sis_master,
+                    scopes: sscopes,
+                });
+            }
+        }
+
+        Ok(Self {
+            label,
+            is_master,
+            scopes,
+            compartments,
+            slot_directory,
+        })
+    }
+}
+
 fn read_u8(r: &mut Cursor<&[u8]>) -> Result<u8, FormatError> {
     let mut b = [0u8; 1];
     r.read_exact(&mut b)?;
     Ok(b[0])
+}
+
+fn read_u16(r: &mut Cursor<&[u8]>) -> Result<u16, FormatError> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
 }
 
 fn read_u32(r: &mut Cursor<&[u8]>) -> Result<u32, FormatError> {

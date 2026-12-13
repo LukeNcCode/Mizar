@@ -2,15 +2,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Once;
 
-use mizar_core::{ArchiveReader, MizarArchive, MizarError, SearchHit, SearchOptions};
+use mizar_core::{
+    detect_rich_doc, is_image_file, is_native_office_or_pdf, ArchiveReader, MizarArchive,
+    MizarError, RichDocKind, SearchHit, SearchOptions,
+};
 use zeroize::Zeroizing;
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetDC, GetDeviceCaps, InvalidateRect,
-    ReleaseDC, SetBkColor, SetTextColor, UpdateWindow, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DEFAULT_QUALITY, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC, HFONT, LOGPIXELSY,
-    OUT_DEFAULT_PRECIS,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
+    GetDeviceCaps, InvalidateRect, ReleaseDC, SetBkColor, SetBrushOrgEx, SetStretchBltMode,
+    SetTextColor, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS,
+    FF_DONTCARE, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, LOGPIXELSY, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -20,11 +25,12 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     EM_SETCUEBANNER, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, LVCFMT_LEFT,
     LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMTEXTW,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMCUSTOMDRAW, NMHDR,
-    NMLISTVIEW, NM_CUSTOMDRAW, WC_LISTVIEWW,
+    LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
+    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_SELECTED, LVN_ITEMCHANGED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -33,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW, RegisterClassW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK, BS_AUTOCHECKBOX,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_PASSWORD, ES_READONLY, GWLP_USERDATA, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WINDOW_STYLE, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW, WM_SIZE,
-    WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_HSCROLL, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    ES_PASSWORD, ES_READONLY, GWLP_USERDATA, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, WINDOW_STYLE, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT,
+    WM_SETREDRAW, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_HSCROLL, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const HOST_CLASS_NAME: &str = "MizarExplorerPreviewHostV3";
@@ -169,6 +175,12 @@ impl ArchiveSource {
     }
 }
 
+struct DecodedPreviewImage {
+    bgra: Vec<u8>,
+    width: i32,
+    height: i32,
+}
+
 struct PreviewUiState {
     source: ArchiveSource,
     archive: Option<MizarArchive>,
@@ -178,6 +190,8 @@ struct PreviewUiState {
     status_is_error: bool,
     displayed_files: Vec<String>,
     search_hits: Vec<SearchHit>,
+    preview_image: Option<DecodedPreviewImage>,
+    image_rect: RECT,
 
     hwnd_host: HWND,
     hwnd_pw_edit: HWND,
@@ -518,6 +532,8 @@ pub unsafe fn create_preview_window(
         status_is_error: false,
         displayed_files: Vec::new(),
         search_hits: Vec::new(),
+        preview_image: None,
+        image_rect: RECT::default(),
         hwnd_host,
         hwnd_pw_edit,
         hwnd_pw_btn,
@@ -563,7 +579,7 @@ pub unsafe fn resize_preview_window(hwnd: HWND, rect: RECT) {
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewUiState;
-    if let Some(state) = ptr.as_ref() {
+    if let Some(state) = ptr.as_mut() {
         state.layout();
     }
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -708,6 +724,63 @@ unsafe extern "system" fn host_wnd_proc(
                 return LRESULT(1);
             }
         }
+        WM_PAINT => {
+            if let Some(state) = ptr.as_ref() {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if state.show_preview_box {
+                    if let Some(ref img) = state.preview_image {
+                        let rc = state.image_rect;
+                        let box_w = (rc.right - rc.left).max(1);
+                        let box_h = (rc.bottom - rc.top).max(1);
+                        FillRect(hdc, &rc, state.brush_preview);
+
+                        let pad = state.px(6);
+                        let avail_w = (box_w - pad * 2).max(1) as f64;
+                        let avail_h = (box_h - pad * 2).max(1) as f64;
+                        let scale = (avail_w / img.width as f64)
+                            .min(avail_h / img.height as f64)
+                            .min(1.0);
+                        let draw_w = ((img.width as f64 * scale).round() as i32).max(1);
+                        let draw_h = ((img.height as f64 * scale).round() as i32).max(1);
+                        let draw_x = rc.left + (box_w - draw_w) / 2;
+                        let draw_y = rc.top + (box_h - draw_h) / 2;
+
+                        let bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: img.width,
+                                biHeight: -img.height, // top-down DIB
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        SetStretchBltMode(hdc, HALFTONE);
+                        let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                        StretchDIBits(
+                            hdc,
+                            draw_x,
+                            draw_y,
+                            draw_w,
+                            draw_h,
+                            0,
+                            0,
+                            img.width,
+                            img.height,
+                            Some(img.bgra.as_ptr() as *const _),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+        }
         WM_CTLCOLOREDIT => {
             if let Some(state) = ptr.as_ref() {
                 let hdc = HDC(wparam.0 as *mut _);
@@ -755,10 +828,28 @@ unsafe extern "system" fn host_wnd_proc(
         WM_NOTIFY if lparam.0 != 0 => {
             if let Some(state) = ptr.as_mut() {
                 let nmhdr = &*(lparam.0 as *const NMHDR);
-                if nmhdr.idFrom == IDC_LISTVIEW as usize && nmhdr.code == LVN_ITEMCHANGED {
-                    let nmlv = &*(lparam.0 as *const NMLISTVIEW);
-                    if (nmlv.uNewState & 0x2) != 0 && (nmlv.uOldState & 0x2) == 0 && nmlv.iItem >= 0 {
-                        state.handle_row_selected(nmlv.iItem as usize);
+                if nmhdr.idFrom == IDC_LISTVIEW as usize {
+                    if nmhdr.code == LVN_ITEMCHANGED {
+                        let nmlv = &*(lparam.0 as *const NMLISTVIEW);
+                        if (nmlv.uNewState & 0x2) != 0 && (nmlv.uOldState & 0x2) == 0 && nmlv.iItem >= 0 {
+                            state.handle_row_selected(nmlv.iItem as usize);
+                        }
+                    } else if nmhdr.code == NM_DBLCLK {
+                        let nmia = &*(lparam.0 as *const NMITEMACTIVATE);
+                        if nmia.iItem >= 0 {
+                            state.handle_row_activated(nmia.iItem as usize);
+                        }
+                    } else if nmhdr.code == NM_RETURN {
+                        let sel = SendMessageW(
+                            state.hwnd_list,
+                            LVM_GETNEXTITEM,
+                            WPARAM(usize::MAX),
+                            LPARAM(LVNI_SELECTED as isize),
+                        )
+                        .0 as i32;
+                        if sel >= 0 {
+                            state.handle_row_activated(sel as usize);
+                        }
                     }
                 }
             }
@@ -1022,7 +1113,7 @@ impl PreviewUiState {
         let mut paths = Vec::with_capacity(cap);
         for (i, entry) in files.iter().take(cap).enumerate() {
             let size_s = format_bytes(entry.size);
-            let kind = if entry.is_text { "文本" } else { "二进制" };
+            let kind = preview_file_type_label(&entry.path, entry.is_text);
             self.insert_row(i as i32, &entry.path, &size_s, kind);
             paths.push(entry.path.clone());
         }
@@ -1031,7 +1122,13 @@ impl PreviewUiState {
             let _ = InvalidateRect(self.hwnd_list, None, true);
         }
         self.displayed_files = paths;
-        let lock_hint = if self.needs_password { " · 已加密" } else { "" };
+        let lock_hint = if self.needs_password {
+            " · 已加密".to_string()
+        } else if let Some(scope) = arc.access_scope() {
+            format!(" · 钥匙:{}", scope.label)
+        } else {
+            String::new()
+        };
         self.set_status(
             &format!(
                 "{} 个文件 · {} → {} ({:.1}%){}",
@@ -1080,6 +1177,7 @@ impl PreviewUiState {
     }
 
     fn preview_first_text_file(&mut self) {
+        self.preview_image = None;
         let first_text = self
             .archive
             .as_ref()
@@ -1092,14 +1190,69 @@ impl PreviewUiState {
         }
     }
 
+    fn load_image_preview(&mut self, archive_path: &str) -> bool {
+        const MAX_PREVIEW_IMG_BYTES: usize = 16 * 1024 * 1024;
+        let Some(ref arc) = self.archive else {
+            return false;
+        };
+        let Ok(bytes) = arc.read_file(archive_path) else {
+            return false;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_PREVIEW_IMG_BYTES {
+            return false;
+        }
+        let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+            return false;
+        };
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 36_000_000 {
+            return false;
+        }
+        // Alpha-blend onto theme preview background and convert RGBA -> BGRA for GDI StretchDIBits
+        let bg_r = (self.theme.bg_preview & 0xFF) as u32;
+        let bg_g = ((self.theme.bg_preview >> 8) & 0xFF) as u32;
+        let bg_b = ((self.theme.bg_preview >> 16) & 0xFF) as u32;
+        let raw = rgba.into_raw();
+        let mut bgra = Vec::with_capacity(raw.len());
+        for px in raw.chunks_exact(4) {
+            let a = px[3] as u32;
+            let inv = 255 - a;
+            let r = (px[0] as u32 * a + bg_r * inv) / 255;
+            let g = (px[1] as u32 * a + bg_g * inv) / 255;
+            let b = (px[2] as u32 * a + bg_b * inv) / 255;
+            bgra.push(b as u8);
+            bgra.push(g as u8);
+            bgra.push(r as u8);
+            bgra.push(255);
+        }
+        self.preview_image = Some(DecodedPreviewImage {
+            bgra,
+            width: w as i32,
+            height: h as i32,
+        });
+        true
+    }
+
     fn handle_row_selected(&mut self, row: usize) {
         if self.needs_password {
             return;
         }
         if self.showing_search {
             if let Some(hit) = self.search_hits.get(row).cloned() {
-                self.show_preview_box = true;
-                self.load_text_preview(&hit.path, Some(hit.line_number));
+                self.preview_image = None;
+                // Explorer preview pane stays strictly read-only in-RAM; Office/PDF opens via Mizar GUI.
+                if is_native_office_or_pdf(&hit.path) {
+                    self.show_preview_box = false;
+                    let name = hit.path.rsplit('/').next().unwrap_or(&hit.path);
+                    self.set_status(
+                        &format!("「{name}」需用本机软件打开：请双击左侧压缩包进入 Mizar 主窗口"),
+                        false,
+                    );
+                } else {
+                    self.show_preview_box = true;
+                    self.load_text_preview(&hit.path, Some(hit.line_number));
+                }
                 self.update_control_visibility();
                 self.layout();
             }
@@ -1110,15 +1263,68 @@ impl PreviewUiState {
                 .and_then(|a| a.files().iter().find(|f| f.path == path))
                 .map(|f| f.is_text)
                 .unwrap_or(false);
+            let name = path.rsplit('/').next().unwrap_or(&path);
             if is_text {
+                self.preview_image = None;
                 self.show_preview_box = true;
                 self.load_text_preview(&path, None);
+            } else if is_image_file(&path) {
+                if self.load_image_preview(&path) {
+                    self.show_preview_box = true;
+                    self.set_status(
+                        &format!("内存无痕预览「{name}」· 用本机软件打开请双击左侧压缩包进 Mizar"),
+                        false,
+                    );
+                } else {
+                    self.preview_image = None;
+                    self.show_preview_box = false;
+                    self.set_status(
+                        &format!("用本机软件查看「{name}」：请双击左侧压缩包进入 Mizar 主窗口"),
+                        false,
+                    );
+                }
+            } else if is_native_office_or_pdf(&path) {
+                self.preview_image = None;
+                self.show_preview_box = false;
+                self.set_status(
+                    &format!("「{name}」支持免解压搜正文 · 用本机软件打开请双击左侧压缩包进 Mizar"),
+                    false,
+                );
             } else {
+                self.preview_image = None;
                 self.show_preview_box = false;
             }
             self.update_control_visibility();
             self.layout();
+            unsafe {
+                let _ = InvalidateRect(self.hwnd_host, None, true);
+            }
         }
+    }
+
+    fn handle_row_activated(&mut self, row: usize) {
+        if self.needs_password {
+            self.set_status("请先输入密码解锁后再浏览", true);
+            return;
+        }
+        let path = if self.showing_search {
+            self.search_hits.get(row).map(|h| h.path.clone())
+        } else {
+            self.displayed_files.get(row).cloned()
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        // Windows Explorer hosts preview panes inside Low-IL prevhost.exe (read-only sandbox),
+        // where spawned desktop apps like Word/Excel cannot write temp/working files.
+        // Keep the preview pane 100% zero-disk read-only and guide the user to Mizar GUI.
+        self.set_status(
+            &format!(
+                "预览窗格为只读沙箱：请双击左侧压缩包进入 Mizar 主窗口，再双击打开「{name}」"
+            ),
+            false,
+        );
     }
 
     fn load_text_preview(&self, archive_path: &str, highlight_line: Option<usize>) {
@@ -1163,7 +1369,11 @@ impl PreviewUiState {
             SW_HIDE
         };
         let list_cmd = if self.archive.is_some() { SW_SHOW } else { SW_HIDE };
-        let prev_cmd = if self.show_preview_box { SW_SHOW } else { SW_HIDE };
+        let prev_cmd = if self.show_preview_box && self.preview_image.is_none() {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        };
         unsafe {
             let _ = ShowWindow(self.hwnd_pw_edit, pw_cmd);
             let _ = ShowWindow(self.hwnd_pw_btn, pw_cmd);
@@ -1190,7 +1400,7 @@ impl PreviewUiState {
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(2), LPARAM(c2 as isize));
             } else {
                 let c1 = self.px(78);
-                let c2 = self.px(54);
+                let c2 = self.px(60);
                 let c0 = (usable - c1 - c2).max(self.px(100));
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(0), LPARAM(c0 as isize));
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(1), LPARAM(c1 as isize));
@@ -1199,7 +1409,7 @@ impl PreviewUiState {
         }
     }
 
-    fn layout(&self) {
+    fn layout(&mut self) {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd_host, &mut rc);
@@ -1244,27 +1454,65 @@ impl PreviewUiState {
             let _ = MoveWindow(self.hwnd_status, pad, y, content_w, status_h, true);
             y += status_h + gap;
 
-            // 3. Main Body: full-height ListView when preview hidden, or clean 58% / 42% split when text selected
+            // 3. Main Body: full-height ListView when preview hidden, or clean 56% / 44% split when text/image selected
             let avail_h = (height - y - pad).max(60);
             if self.archive.is_some() {
                 if self.show_preview_box {
-                    let list_h = ((avail_h as f32) * 0.56).round() as i32;
+                    let list_h = ((avail_h as f32) * 0.54).round() as i32;
                     let preview_h = (avail_h - list_h - gap).max(40);
+                    let prev_y = y + list_h + gap;
                     let _ = MoveWindow(self.hwnd_list, pad, y, content_w, list_h, true);
-                    let _ = MoveWindow(
-                        self.hwnd_preview,
-                        pad,
-                        y + list_h + gap,
-                        content_w,
-                        preview_h,
-                        true,
-                    );
+                    self.image_rect = RECT {
+                        left: pad,
+                        top: prev_y,
+                        right: pad + content_w,
+                        bottom: prev_y + preview_h,
+                    };
+                    if self.preview_image.is_none() {
+                        let _ = MoveWindow(
+                            self.hwnd_preview,
+                            pad,
+                            prev_y,
+                            content_w,
+                            preview_h,
+                            true,
+                        );
+                    }
                 } else {
+                    self.image_rect = RECT::default();
                     let _ = MoveWindow(self.hwnd_list, pad, y, content_w, avail_h, true);
                 }
                 self.auto_fit_columns(content_w);
             }
         }
+    }
+}
+
+fn preview_file_type_label(path: &str, is_text: bool) -> &'static str {
+    if let Some(kind) = detect_rich_doc(path) {
+        return match kind {
+            RichDocKind::WordDocx => "Word",
+            RichDocKind::ExcelXlsx => "Excel",
+            RichDocKind::PowerPointPptx => "PPT",
+            RichDocKind::Pdf => "PDF",
+        };
+    }
+    if is_native_office_or_pdf(path) {
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        return match ext.as_str() {
+            "doc" | "wps" | "rtf" | "odt" => "Word",
+            "xls" | "et" | "ods" => "Excel",
+            "ppt" | "dps" | "odp" => "PPT",
+            _ => "文档",
+        };
+    }
+    if is_image_file(path) {
+        return "图片";
+    }
+    if is_text {
+        "文本"
+    } else {
+        "二进制"
     }
 }
 

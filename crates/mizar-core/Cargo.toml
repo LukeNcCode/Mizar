@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["remote", "mount"]
+remote = ["dep:ureq", "dep:native-tls", "dep:url", "dep:base64"]
+mount = ["dep:windows", "dep:windows-core"]
+
 [dependencies]
 mizar-format = { path = "../mizar-format" }
 mizar-crypto = { path = "../mizar-crypto" }
@@ -19,6 +24,21 @@ zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
 sevenz-rust.workspace = true
+lopdf.workspace = true
+ureq = { workspace = true, optional = true }
+native-tls = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

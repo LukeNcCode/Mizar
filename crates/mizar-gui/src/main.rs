@@ -1,98 +1,91 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText};
-use egui_extras::{Column, TableBuilder};
+use base64::Engine as _;
 use mizar_core::legacy::{
     convert_legacy_to_mizar_with_progress, detect_legacy_format, extract_legacy_with_progress,
-    list_legacy, read_legacy_file, read_legacy_file_prefix, LegacyFileEntry, LegacyFormat,
+    list_legacy, pack_legacy_with_progress, read_legacy_file, read_legacy_file_prefix,
+    LegacyFileEntry, LegacyFormat,
 };
 use mizar_core::{
-    append_paths_with_progress, compact_archive_with_progress, pack_paths_with_progress,
-    remove_paths_with_progress, AppendStats, CompactStats, DiffEntry, DiffKind, ExtractOptions,
-    ExtractStats, MizarArchive, MizarError, PackOptions, PackStats, ProgressEvent, RemoveStats,
-    SearchHit, SearchOptions, SearchReport, SnapshotSummary, VerifyReport,
+    add_multi_scope_key, add_multi_scope_key_by_domains, append_paths_with_progress,
+    change_archive_password_with_progress,
+    compact_archive_with_progress, detect_rich_doc, is_http_url, is_image_file,
+    is_native_office_or_pdf, is_split_volume_path, list_free_drive_letters, list_multi_scope_keys,
+    merge_archive_volumes_with_progress, mount_archive_drive, pack_paths_with_progress,
+    parse_split_volume_path, parse_volume_size, remove_paths_with_progress,
+    reset_multi_scope_key_password,
+    revoke_multi_scope_key, search_multiple_archives, split_archive_volumes_with_progress,
+    sweep_stale_mounts, DiffKind, ExtractOptions, MizarArchive, MizarError, MountedDrive,
+    MultiSearchOptions, PackOptions, ProgressEvent, RemoteAuth, RemoteOptions, RemoteStats,
+    RichDocKind, ScopeKeySpec, SearchOptions,
 };
 use mizar_crypto::KdfPreset;
-use mizar_format::{EncryptionMode, FileEntry, Tier};
-use zeroize::{Zeroize, Zeroizing};
+use mizar_format::{EncryptionMode, Tier};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Theme, Window, WindowEvent};
+use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
-enum StartupAction {
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StartupPayload {
     None,
-    Open(PathBuf),
-    PackDialog(PathBuf),
-    QuickPack { tier: Tier, target: PathBuf },
-    QuickExtract { archive: PathBuf, to_subfolder: bool },
-    QuickConvert { tier: Tier, input: PathBuf },
+    Open { path: String },
+    PackDialog { paths: Vec<String> },
+    QuickPack { tier: String, target: String },
+    QuickPackLegacy { format: String, target: String },
+    QuickExtract { archive: String, to_subfolder: bool },
+    QuickConvert { tier: String, input: String },
 }
 
-fn parse_startup_action() -> StartupAction {
+fn parse_startup_payload() -> StartupPayload {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        return StartupAction::None;
+        return StartupPayload::None;
     }
     match args[0].as_str() {
-        "--quick-pack" if args.len() >= 3 => {
-            let tier = args[1].parse::<Tier>().unwrap_or(Tier::Balanced);
-            StartupAction::QuickPack {
-                tier,
-                target: PathBuf::from(&args[2]),
-            }
-        }
-        "--pack-dialog" if args.len() >= 2 => StartupAction::PackDialog(PathBuf::from(&args[1])),
-        "--quick-extract-here" if args.len() >= 2 => StartupAction::QuickExtract {
-            archive: PathBuf::from(&args[1]),
+        "--quick-pack" if args.len() >= 3 => StartupPayload::QuickPack {
+            tier: args[1].clone(),
+            target: args[2].clone(),
+        },
+        "--quick-pack-legacy" if args.len() >= 3 => StartupPayload::QuickPackLegacy {
+            format: args[1].clone(),
+            target: args[2].clone(),
+        },
+        "--pack-dialog" if args.len() >= 2 => StartupPayload::PackDialog {
+            paths: args[1..].to_vec(),
+        },
+        "--quick-extract-here" if args.len() >= 2 => StartupPayload::QuickExtract {
+            archive: args[1].clone(),
             to_subfolder: false,
         },
-        "--quick-extract-folder" if args.len() >= 2 => StartupAction::QuickExtract {
-            archive: PathBuf::from(&args[1]),
+        "--quick-extract-folder" if args.len() >= 2 => StartupPayload::QuickExtract {
+            archive: args[1].clone(),
             to_subfolder: true,
         },
-        "--quick-convert" if args.len() >= 3 => {
-            let tier = args[1].parse::<Tier>().unwrap_or(Tier::Balanced);
-            StartupAction::QuickConvert {
-                tier,
-                input: PathBuf::from(&args[2]),
+        "--quick-convert" if args.len() >= 3 => StartupPayload::QuickConvert {
+            tier: args[1].clone(),
+            input: args[2].clone(),
+        },
+        _ => {
+            if args.len() == 1 {
+                let p = Path::new(&args[0]);
+                if is_http_url(&args[0])
+                    || (p.is_file() && (is_mizar_file(p) || detect_legacy_format(p).is_some()))
+                {
+                    return StartupPayload::Open {
+                        path: args[0].clone(),
+                    };
+                }
             }
+            // Dragging a folder, non-archive file, or multiple items onto the Mizar app/desktop icon
+            // opens the Pack dialog pre-filled with all dragged paths!
+            StartupPayload::PackDialog { paths: args }
         }
-        other => StartupAction::Open(PathBuf::from(other)),
     }
-}
-
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/mizar-icon-128.png");
-
-fn load_app_icon() -> Option<egui::IconData> {
-    eframe::icon_data::from_png_bytes(APP_ICON_PNG).ok()
-}
-
-fn main() -> eframe::Result<()> {
-    let action = parse_startup_action();
-    let app_icon = load_app_icon();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Mizar 开阳星 — 极速安全可检索压缩软件")
-        .with_inner_size([1060.0, 690.0])
-        .with_min_inner_size([760.0, 480.0])
-        .with_drag_and_drop(true);
-    if let Some(ref icon) = app_icon {
-        viewport = viewport.with_icon(Arc::new(icon.clone()));
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "Mizar",
-        options,
-        Box::new(move |cc| Ok(Box::new(MizarApp::new(cc, action, app_icon)))),
-    )
 }
 
 #[derive(Clone)]
@@ -103,3202 +96,2517 @@ struct LegacyArchiveView {
     password: Option<Zeroizing<String>>,
 }
 
-enum BgResult {
-    Progress(ProgressEvent),
-    Opened {
-        path: PathBuf,
-        password: Option<Zeroizing<String>>,
-        result: Result<Arc<MizarArchive>, String>,
-        needs_password: bool,
-    },
-    LegacyOpened {
-        path: PathBuf,
-        result: Result<LegacyArchiveView, String>,
-        needs_password: bool,
-    },
-    Packed(Result<PackStats, String>),
-    Converted(Result<PackStats, String>),
-    Appended(Result<AppendStats, String>),
-    Removed(Result<RemoveStats, String>),
-    Compacted(Result<CompactStats, String>),
-    Extracted(Result<(ExtractStats, PathBuf), String>),
-    SingleExtracted(Result<PathBuf, String>),
-    Searched {
-        query: String,
-        result: Result<SearchReport, String>,
-    },
-    PreviewLoaded {
-        path: String,
-        highlight_line: Option<usize>,
-        result: Result<String, String>,
-    },
-    Verified(Result<VerifyReport, String>),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StatusKind {
-    Normal,
-    Success,
-    Error,
-}
-
-struct PackModalState {
-    open: bool,
-    inputs: Vec<PathBuf>,
-    output_path: String,
-    tier: Tier,
-    enable_encrypt: bool,
-    stealth_mode: bool,
-    kdf_high: bool,
-    password: String,
-    password_confirm: String,
-    build_index: bool,
-    last_created: Option<PathBuf>,
-    error_msg: Option<String>,
-}
-
-impl Default for PackModalState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            inputs: Vec::new(),
-            output_path: String::new(),
-            tier: Tier::Balanced,
-            enable_encrypt: false,
-            stealth_mode: true,
-            kdf_high: false,
-            password: String::new(),
-            password_confirm: String::new(),
-            build_index: true,
-            last_created: None,
-            error_msg: None,
-        }
-    }
-}
-
-struct PasswordModalState {
-    open: bool,
-    target_path: PathBuf,
-    password: String,
-    show_password: bool,
-    error_msg: Option<String>,
-}
-
-impl Default for PasswordModalState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            target_path: PathBuf::new(),
-            password: String::new(),
-            show_password: false,
-            error_msg: None,
-        }
-    }
-}
-
-struct PreviewModalState {
-    open: bool,
-    archive_path: String,
-    lines: Vec<String>,
-    highlight_line: Option<usize>,
-}
-
-impl Default for PreviewModalState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            archive_path: String::new(),
-            lines: Vec::new(),
-            highlight_line: None,
-        }
-    }
-}
-
-struct InfoModalState {
-    open: bool,
-}
-
-#[derive(Default)]
-struct HistoryModalState {
-    open: bool,
-    snapshots: Vec<SnapshotSummary>,
-    active_version: usize,
-    diff_from: usize,
-    diff_to: usize,
-    diffs: Vec<DiffEntry>,
-    error_msg: Option<String>,
-}
-
-struct ActiveProgress {
-    title: String,
-    is_pack: bool,
-    started_at: Instant,
-    event: ProgressEvent,
-}
-
-struct MizarApp {
-    dark_mode: bool,
-    preview_pane_enabled: bool,
-    logo_texture: Option<egui::TextureHandle>,
+struct SessionState {
     archive_path: Option<PathBuf>,
+    remote_url: Option<String>,
+    remote_opts: Option<RemoteOptions>,
     archive_password: Option<Zeroizing<String>>,
-    /// Always points to the newest snapshot (tail footer) so History/Diff can switch freely between v1..=vN.
     latest_archive: Option<Arc<MizarArchive>>,
-    /// Currently displayed archive snapshot (equals `latest_archive` unless viewing an older snapshot).
     archive: Option<Arc<MizarArchive>>,
-    cached_raw_total: u64,
+    active_version: usize,
+    total_snapshots: usize,
     legacy: Option<LegacyArchiveView>,
-    pending_quick_extract: Option<(PathBuf, bool)>,
-    cur_dir: String,
-    selected: BTreeSet<String>,
-
-    // Inline search bar (Bandizip-integrated)
-    search_query: String,
-    search_content: bool,
-    search_regex: bool,
-    search_icase: bool,
-    last_executed_query: String,
-    search_report: Option<SearchReport>,
-
-    // Background worker channel
-    tx: Sender<BgResult>,
-    rx: Receiver<BgResult>,
-    busy_label: Option<String>,
-    active_progress: Option<ActiveProgress>,
-    status_text: String,
-    status_kind: StatusKind,
-    pending_status: Option<(String, StatusKind)>,
-
-    // Modals
-    pack_modal: PackModalState,
-    pw_modal: PasswordModalState,
-    preview_modal: PreviewModalState,
-    info_modal: InfoModalState,
-    history_modal: HistoryModalState,
+    mounted: Option<MountedDrive>,
+    ephemeral_root: PathBuf,
+    ephemeral_seq: u64,
+    ephemeral_files: Vec<PathBuf>,
 }
 
-impl MizarApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        action: StartupAction,
-        app_icon: Option<egui::IconData>,
-    ) -> Self {
-        setup_cjk_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, false);
-
-        let logo_texture = app_icon.map(|ic| {
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                [ic.width as usize, ic.height as usize],
-                &ic.rgba,
-            );
-            cc.egui_ctx
-                .load_texture("mizar_logo", color_img, egui::TextureOptions::LINEAR)
-        });
-
-        let (tx, rx) = mpsc::channel();
-        let preview_pane_enabled = is_preview_pane_registered();
-        let mut app = Self {
-            dark_mode: false,
-            preview_pane_enabled,
-            logo_texture,
+impl SessionState {
+    fn new() -> Self {
+        Self {
             archive_path: None,
+            remote_url: None,
+            remote_opts: None,
             archive_password: None,
             latest_archive: None,
             archive: None,
-            cached_raw_total: 0,
+            active_version: 1,
+            total_snapshots: 1,
             legacy: None,
-            pending_quick_extract: None,
-            cur_dir: String::new(),
-            selected: BTreeSet::new(),
-            search_query: String::new(),
-            search_content: true,
-            search_regex: false,
-            search_icase: true,
-            last_executed_query: String::new(),
-            search_report: None,
-            tx,
-            rx,
-            busy_label: None,
-            active_progress: None,
-            status_text: "就绪 · 支持 .mzf/.mzb/.mzx 及 .zip/.7z/.tar.gz（拖拽即可打开、转换或新建压缩）"
-                .to_string(),
-            status_kind: StatusKind::Normal,
-            pending_status: None,
-            pack_modal: PackModalState::default(),
-            pw_modal: PasswordModalState::default(),
-            preview_modal: PreviewModalState::default(),
-            info_modal: InfoModalState { open: false },
-            history_modal: HistoryModalState::default(),
-        };
-
-        let ctx = cc.egui_ctx.clone();
-        match action {
-            StartupAction::None => {}
-            StartupAction::Open(p) if p.exists() => {
-                app.spawn_open(ctx, p, None);
-            }
-            StartupAction::PackDialog(p) if p.exists() => {
-                app.pack_modal.open = true;
-                app.pack_modal.inputs.push(p);
-                app.refresh_default_pack_output();
-            }
-            StartupAction::QuickPack { tier, target } if target.exists() => {
-                app.spawn_quick_pack(ctx, tier, target);
-            }
-            StartupAction::QuickExtract {
-                archive,
-                to_subfolder,
-            } if archive.exists() => {
-                app.spawn_quick_extract(ctx, archive, to_subfolder, None);
-            }
-            StartupAction::QuickConvert { tier, input } if input.exists() => {
-                app.spawn_convert_legacy(ctx, input, tier, None);
-            }
-            _ => {}
+            mounted: None,
+            ephemeral_root: std::env::temp_dir().join(format!("mizar-view-{}", std::process::id())),
+            ephemeral_seq: 0,
+            ephemeral_files: Vec::new(),
         }
-        app
     }
 
-    fn set_status(&mut self, msg: impl Into<String>, kind: StatusKind) {
-        self.status_text = msg.into();
-        self.status_kind = kind;
-    }
-
-    fn spawn_open(
-        &mut self,
-        ctx: egui::Context,
-        path: PathBuf,
-        password: Option<Zeroizing<String>>,
-    ) {
-        if let Some(fmt) = detect_legacy_format(&path) {
-            self.busy_label = Some(format!("正在读取传统 {} 归档...", fmt.display_name()));
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let res = list_legacy(&path, password.as_deref().map(|s| s.as_str()));
-                let (result, needs_password) = match res {
-                    Ok(entries) => (
-                        Ok(LegacyArchiveView {
-                            path: path.clone(),
-                            format: fmt,
-                            entries,
-                            password,
-                        }),
-                        false,
-                    ),
-                    Err(MizarError::PasswordRequired) => (
-                        Err("此传统归档已加密，请输入密码打开".to_string()),
-                        true,
-                    ),
-                    Err(e) => (Err(format!("打开失败：{e}")), false),
-                };
-                let _ = tx.send(BgResult::LegacyOpened {
-                    path,
-                    result,
-                    needs_password,
-                });
-                ctx.request_repaint();
-            });
-            return;
+    fn unmount_if_active(&mut self) {
+        if let Some(mut m) = self.mounted.take() {
+            let _ = m.unmount();
         }
-
-        self.busy_label = Some("正在打开并校验归档...".to_string());
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = MizarArchive::open(&path, password.as_deref().map(|s| s.as_str()));
-            let msg = match res {
-                Ok(arc) => BgResult::Opened {
-                    path,
-                    password,
-                    result: Ok(Arc::new(arc)),
-                    needs_password: false,
-                },
-                Err(MizarError::PasswordRequired) => BgResult::Opened {
-                    path,
-                    password: None,
-                    result: Err("此归档已启用加密保护，请输入密码解锁".to_string()),
-                    needs_password: true,
-                },
-                Err(MizarError::Crypto(e)) => BgResult::Opened {
-                    path,
-                    password: None,
-                    result: Err(format!("密码错误或校验失败：{e}")),
-                    needs_password: true,
-                },
-                Err(e) => BgResult::Opened {
-                    path,
-                    password: None,
-                    result: Err(format!("打开失败：{e}")),
-                    needs_password: false,
-                },
-            };
-            let _ = tx.send(msg);
-            ctx.request_repaint();
-        });
     }
 
-    fn spawn_quick_pack(&mut self, ctx: egui::Context, tier: Tier, target: PathBuf) {
-        let stem = target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive");
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let output = unique_output_path(&parent.join(format!("{stem}.{}", tier.extension())));
-        let opts = PackOptions {
-            tier,
-            build_index: true,
-            ..Default::default()
-        };
-        let title = format!("右键快捷压缩 — {}", tier.display_name());
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false, // Show centered progress modal since pack modal isn't open
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "扫描文件".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: target.display().to_string(),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = pack_paths_with_progress(&[target], &output, &opts, Some(&on_prog))
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Packed(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_quick_extract(
-        &mut self,
-        ctx: egui::Context,
-        archive_path: PathBuf,
-        to_subfolder: bool,
-        password: Option<Zeroizing<String>>,
-    ) {
-        let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
-        let dest = if to_subfolder {
-            let stem = strip_archive_stem(&archive_path);
-            parent.join(stem)
-        } else {
-            parent.to_path_buf()
-        };
-        self.archive_path = Some(archive_path.clone());
-        self.pending_quick_extract = Some((archive_path.clone(), to_subfolder));
-        let title = format!(
-            "右键快捷解压 — {}",
-            archive_path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-        );
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "准备解压".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: dest.display().to_string(),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let opts = ExtractOptions {
-                overwrite: true,
-                ..Default::default()
-            };
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let pw_str = password.as_deref().map(|s| s.as_str());
-            let res = if detect_legacy_format(&archive_path).is_some() {
-                extract_legacy_with_progress(&archive_path, &dest, &opts, pw_str, Some(&on_prog))
-            } else {
-                MizarArchive::open(&archive_path, pw_str)
-                    .and_then(|arc| arc.extract_all_with_progress(&dest, &opts, Some(&on_prog)))
-            };
-            let _ = tx.send(BgResult::Extracted(
-                res.map(|s| (s, dest)).map_err(|e| e.to_string()),
-            ));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_convert_legacy(
-        &mut self,
-        ctx: egui::Context,
-        input: PathBuf,
-        tier: Tier,
-        input_password: Option<Zeroizing<String>>,
-    ) {
-        let stem = strip_archive_stem(&input);
-        let parent = input.parent().unwrap_or_else(|| Path::new("."));
-        let output = unique_output_path(&parent.join(format!("{stem}.{}", tier.extension())));
-        let opts = PackOptions {
-            tier,
-            build_index: true,
-            ..Default::default()
-        };
-        let title = format!("流式转换为 {}", tier.display_name());
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "零落盘流式转换".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: input.display().to_string(),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = convert_legacy_to_mizar_with_progress(
-                &input,
-                &output,
-                input_password.as_deref().map(|s| s.as_str()),
-                &opts,
-                Some(&on_prog),
-            )
-            .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Converted(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_append(&mut self, ctx: egui::Context) {
-        let Some(arc_path) = self.archive_path.clone() else {
-            return;
-        };
-        let Some(files) = rfd::FileDialog::new()
-            .set_title("选择要增量追加到归档的新增/更新文件")
-            .pick_files()
-        else {
-            return;
-        };
-        if files.is_empty() {
-            return;
-        }
-        let pw = self.archive_password.clone();
-        let title = "尾部增量追加新快照".to_string();
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "比对增量文件".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: format!("共 {} 项待追加", files.len()),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = append_paths_with_progress(
-                &arc_path,
-                &files,
-                pw.as_deref().map(|s| s.as_str()),
-                Some(&on_prog),
-            )
-            .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Appended(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_remove_selected(&mut self, ctx: egui::Context) {
-        let Some(arc_path) = self.archive_path.clone() else {
-            return;
-        };
-        if self.selected.is_empty() {
-            return;
-        }
-        let targets: Vec<String> = self.selected.iter().cloned().collect();
-        let pw = self.archive_password.clone();
-        let title = "尾部增量移除所选条目".to_string();
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "匹配待移除条目".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: format!("共选中 {} 项（零重压提交新快照）", targets.len()),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = remove_paths_with_progress(
-                &arc_path,
-                &targets,
-                pw.as_deref().map(|s| s.as_str()),
-                Some(&on_prog),
-            )
-            .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Removed(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_compact(&mut self, ctx: egui::Context) {
-        let Some(arc_path) = self.archive_path.clone() else {
-            return;
-        };
-        // Release open FileArchiveReader handles in the UI before atomic MoveFileExW replacement on Windows.
-        self.archive = None;
-        self.latest_archive = None;
-        self.history_modal.open = false;
-        self.selected.clear();
-        self.search_report = None;
-
-        let pw = self.archive_password.clone();
-        let title = "整理瘦身并回收空间".to_string();
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "分析活跃数据块".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: arc_path.display().to_string(),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = compact_archive_with_progress(
-                &arc_path,
-                pw.as_deref().map(|s| s.as_str()),
-                Some(&on_prog),
-            )
-            .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Compacted(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn open_history_modal(&mut self) {
-        let Some(ref arc) = self.latest_archive else {
-            return;
-        };
-        match arc.list_snapshots() {
-            Ok(snaps) => {
-                let n = snaps.len();
-                let to_v = n;
-                let from_v = n.saturating_sub(1).max(1);
-                let diffs = if n >= 2 {
-                    arc.diff_snapshots(from_v, to_v).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let cur_ver = if self.history_modal.active_version >= 1
-                    && self.history_modal.active_version <= n
-                {
-                    self.history_modal.active_version
-                } else {
-                    n
-                };
-                self.history_modal = HistoryModalState {
-                    open: true,
-                    snapshots: snaps,
-                    active_version: cur_ver,
-                    diff_from: from_v,
-                    diff_to: to_v,
-                    diffs,
-                    error_msg: None,
-                };
+    fn cleanup_ephemeral_views(&mut self) {
+        self.unmount_if_active();
+        for p in self.ephemeral_files.drain(..) {
+            if std::fs::remove_file(&p).is_err() && p.exists() {
+                schedule_delete_on_reboot(&p);
             }
-            Err(e) => {
-                self.set_status(format!("读取历史快照失败：{e}"), StatusKind::Error);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::remove_dir(parent);
             }
         }
+        if self.ephemeral_root.exists() {
+            let _ = std::fs::remove_dir_all(&self.ephemeral_root);
+        }
+    }
+}
+
+struct AppState {
+    session: Mutex<SessionState>,
+    startup: Mutex<StartupPayload>,
+}
+
+impl AppState {
+    fn new(startup: StartupPayload) -> Self {
+        Self {
+            session: Mutex::new(SessionState::new()),
+            startup: Mutex::new(startup),
+        }
     }
 
-    fn spawn_search(&mut self, ctx: egui::Context) {
-        let Some(arc) = self.archive.clone() else {
-            return;
-        };
-        let q = self.search_query.trim().to_string();
-        if q.is_empty() {
-            self.search_report = None;
-            self.last_executed_query.clear();
-            return;
+    fn cleanup(&self) {
+        if let Ok(mut s) = self.session.lock() {
+            s.cleanup_ephemeral_views();
         }
-        if !self.search_content {
-            self.search_report = None;
-            self.last_executed_query = q;
-            return;
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CmdError {
+    code: &'static str,
+    message: String,
+}
+
+impl CmdError {
+    fn plain(msg: impl Into<String>) -> Self {
+        Self {
+            code: "ERROR",
+            message: msg.into(),
         }
-        self.busy_label = Some("免解压检索中...".to_string());
-        self.last_executed_query = q.clone();
-        let opts = SearchOptions {
-            regex: self.search_regex,
-            case_insensitive: self.search_icase,
-            max_matches: Some(2000),
-        };
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = arc.search(&q, &opts).map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Searched {
-                query: q,
-                result: res,
-            });
-            ctx.request_repaint();
-        });
     }
 
-    fn spawn_preview(
-        &mut self,
-        ctx: egui::Context,
-        archive_path: String,
-        highlight_line: Option<usize>,
-    ) {
-        const PREVIEW_MAX_BYTES: usize = 512 * 1024;
-        if let Some(leg) = self.legacy.clone() {
-            self.busy_label = Some(format!("正在内存读取 {archive_path}..."));
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let res = read_legacy_file_prefix(
-                    &leg.path,
-                    &archive_path,
-                    leg.password.as_deref().map(|s| s.as_str()),
-                    PREVIEW_MAX_BYTES,
-                )
-                .map(|(bytes, total_sz)| {
-                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                    if total_sz > bytes.len() as u64 {
-                        text.push_str(&format!(
-                            "\n\n... [文件较大，仅按需读取前 512 KiB，完整大小 {}]",
-                            format_bytes(total_sz)
-                        ));
-                    }
-                    text
-                });
-                let _ = tx.send(BgResult::PreviewLoaded {
-                    path: archive_path,
-                    highlight_line,
-                    result: res.map_err(|e| e.to_string()),
-                });
-                ctx.request_repaint();
-            });
-            return;
-        }
-        let Some(arc) = self.archive.clone() else {
-            return;
-        };
-        self.busy_label = Some(format!("正在内存无痕读取 {archive_path}..."));
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = arc
-                .read_file_prefix(&archive_path, PREVIEW_MAX_BYTES)
-                .map(|(bytes, total_sz)| {
-                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                    if total_sz > bytes.len() as u64 {
-                        text.push_str(&format!(
-                            "\n\n... [文件较大，仅按需解密前 512 KiB，点击右上角“单独提取”可导出完整 {}]",
-                            format_bytes(total_sz)
-                        ));
-                    }
-                    text
-                });
-            let _ = tx.send(BgResult::PreviewLoaded {
-                path: archive_path,
-                highlight_line,
-                result: res.map_err(|e| e.to_string()),
-            });
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_extract_single(&mut self, ctx: egui::Context, archive_path: String) {
-        let default_name = Path::new(&archive_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("extracted_file");
-        let Some(save_to) = rfd::FileDialog::new()
-            .set_title("单独提取文件到...")
-            .set_file_name(default_name)
-            .save_file()
-        else {
-            return;
-        };
-        if let Some(leg) = self.legacy.clone() {
-            self.busy_label = Some(format!("正在提取 {archive_path}..."));
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let res = read_legacy_file(
-                    &leg.path,
-                    &archive_path,
-                    leg.password.as_deref().map(|s| s.as_str()),
-                )
-                .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    std::fs::write(&save_to, data).map_err(|e| e.to_string())?;
-                    Ok(save_to)
-                });
-                let _ = tx.send(BgResult::SingleExtracted(res));
-                ctx.request_repaint();
-            });
-            return;
-        }
-        let Some(arc) = self.archive.clone() else {
-            return;
-        };
-        self.busy_label = Some(format!("正在秒抽 {archive_path}..."));
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = arc
-                .read_file(&archive_path)
-                .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    std::fs::write(&save_to, data).map_err(|e| e.to_string())?;
-                    Ok(save_to)
-                });
-            let _ = tx.send(BgResult::SingleExtracted(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_extract(&mut self, ctx: egui::Context) {
-        if let Some(leg) = self.legacy.clone() {
-            let Some(dest) = rfd::FileDialog::new()
-                .set_title("选择安全解压目标文件夹")
-                .pick_folder()
-            else {
-                return;
-            };
-            let title = format!("正在安全解压 {} 归档", leg.format.display_name());
-            self.busy_label = Some(format!("{title}..."));
-            self.active_progress = Some(ActiveProgress {
-                title,
-                is_pack: false,
-                started_at: Instant::now(),
-                event: ProgressEvent {
-                    phase: "安全解压".to_string(),
-                    fraction: 0.0,
-                    done_bytes: 0,
-                    total_bytes: 0,
-                    detail: leg.path.display().to_string(),
-                },
-            });
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                let opts = ExtractOptions {
-                    overwrite: true,
-                    ..Default::default()
-                };
-                let tx_p = tx.clone();
-                let ctx_p = ctx.clone();
-                let on_prog = move |ev: ProgressEvent| {
-                    let _ = tx_p.send(BgResult::Progress(ev));
-                    ctx_p.request_repaint();
-                };
-                let res = extract_legacy_with_progress(
-                    &leg.path,
-                    &dest,
-                    &opts,
-                    leg.password.as_deref().map(|s| s.as_str()),
-                    Some(&on_prog),
-                );
-                let _ = tx.send(BgResult::Extracted(
-                    res.map(|s| (s, dest)).map_err(|e| e.to_string()),
-                ));
-                ctx.request_repaint();
-            });
-            return;
-        }
-        let Some(arc) = self.archive.clone() else {
-            return;
-        };
-        let Some(dest) = rfd::FileDialog::new()
-            .set_title("选择解压目标文件夹")
-            .pick_folder()
-        else {
-            return;
-        };
-        let selected: Vec<String> = self.selected.iter().cloned().collect();
-        let title = if selected.is_empty() {
-            "正在全核极速解压全部文件".to_string()
-        } else {
-            format!("正在提取已勾选的 {} 项", selected.len())
-        };
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: false,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "准备解压".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: "正在校验归档路径与安全防线...".to_string(),
+    fn from_mizar(e: MizarError) -> Self {
+        match e {
+            MizarError::PasswordRequired => Self {
+                code: "PASSWORD_REQUIRED",
+                message: "此归档已加密，请输入密码解锁".to_string(),
             },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let opts = ExtractOptions {
-                overwrite: true,
-                ..Default::default()
-            };
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = if selected.is_empty() {
-                arc.extract_all_with_progress(&dest, &opts, Some(&on_prog))
-            } else {
-                arc.extract_selected_with_progress(&selected, &dest, &opts, Some(&on_prog))
-            };
-            let _ = tx.send(BgResult::Extracted(
-                res.map(|s| (s, dest)).map_err(|e| e.to_string()),
-            ));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_verify(&mut self, ctx: egui::Context) {
-        let Some(arc) = self.archive.clone() else {
-            return;
-        };
-        self.busy_label = Some("正在逐块验证 BLAKE3 与 AEAD 完整性...".to_string());
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let res = arc.verify().map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Verified(res));
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_pack(&mut self, ctx: egui::Context) {
-        if self.pack_modal.inputs.is_empty() {
-            self.pack_modal.error_msg = Some("请先添加至少一个文件或文件夹".to_string());
-            return;
+            MizarError::Crypto(_) => Self {
+                code: "WRONG_PASSWORD",
+                message: "密码错误或归档数据校验未通过，请重新输入".to_string(),
+            },
+            other => Self {
+                code: "ERROR",
+                message: other.to_string(),
+            },
         }
-        if self.pack_modal.output_path.trim().is_empty() {
-            self.pack_modal.error_msg = Some("请指定输出压缩包路径".to_string());
-            return;
-        }
-        let encryption = if self.pack_modal.enable_encrypt {
-            if self.pack_modal.password.is_empty() {
-                self.pack_modal.error_msg = Some("启用加密时密码不能为空".to_string());
-                return;
-            }
-            if self.pack_modal.password != self.pack_modal.password_confirm {
-                self.pack_modal.error_msg = Some("两次输入的密码不一致".to_string());
-                return;
-            }
-            if self.pack_modal.stealth_mode {
-                EncryptionMode::FullStealth
-            } else {
-                EncryptionMode::ContentOnly
-            }
-        } else {
-            EncryptionMode::None
-        };
-
-        self.pack_modal.error_msg = None;
-        self.pack_modal.last_created = None;
-        let inputs = self.pack_modal.inputs.clone();
-        let output = PathBuf::from(self.pack_modal.output_path.trim());
-        let opts = PackOptions {
-            tier: self.pack_modal.tier,
-            encryption,
-            password: if encryption.is_encrypted() {
-                Some(Zeroizing::new(self.pack_modal.password.clone()))
-            } else {
-                None
-            },
-            kdf_preset: if self.pack_modal.kdf_high {
-                KdfPreset::High
-            } else {
-                KdfPreset::Standard
-            },
-            build_index: self.pack_modal.build_index,
-            ..Default::default()
-        };
-
-        let title = format!("正在压缩打包 — {}", opts.tier.display_name());
-        self.busy_label = Some(format!("{title}..."));
-        self.active_progress = Some(ActiveProgress {
-            title,
-            is_pack: true,
-            started_at: Instant::now(),
-            event: ProgressEvent {
-                phase: "扫描文件".to_string(),
-                fraction: 0.0,
-                done_bytes: 0,
-                total_bytes: 0,
-                detail: "正在扫描待压缩文件...".to_string(),
-            },
-        });
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_p = tx.clone();
-            let ctx_p = ctx.clone();
-            let on_prog = move |ev: ProgressEvent| {
-                let _ = tx_p.send(BgResult::Progress(ev));
-                ctx_p.request_repaint();
-            };
-            let res = pack_paths_with_progress(&inputs, &output, &opts, Some(&on_prog))
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BgResult::Packed(res));
-            ctx.request_repaint();
-        });
     }
+}
 
-    fn poll_bg(&mut self, ctx: &egui::Context) {
-        while let Ok(msg) = self.rx.try_recv() {
-            if let BgResult::Progress(ev) = msg {
-                if let Some(ref mut ap) = self.active_progress {
-                    ap.event = ev;
-                }
+#[derive(Serialize)]
+struct InitResponse {
+    startup: StartupPayload,
+    preview_pane_enabled: bool,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct ToggleShellResponse {
+    enabled: bool,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+struct FileEntryDto {
+    path: String,
+    size: u64,
+    is_text: bool,
+    file_kind: &'static str,
+    type_label: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+struct RemoteStatsDto {
+    total_size: u64,
+    requests: u64,
+    bytes_downloaded: u64,
+    cache_hits: u64,
+}
+
+impl From<RemoteStats> for RemoteStatsDto {
+    fn from(s: RemoteStats) -> Self {
+        Self {
+            total_size: s.total_size,
+            requests: s.requests,
+            bytes_downloaded: s.bytes_downloaded,
+            cache_hits: s.cache_hits,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenRemoteRequest {
+    url: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    http_user: Option<String>,
+    #[serde(default)]
+    http_pass: Option<String>,
+    #[serde(default)]
+    http_token: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
+    #[serde(default)]
+    reuse_session_auth: bool,
+}
+
+#[derive(Serialize)]
+struct ArchivePayload {
+    kind: &'static str, // "mizar" | "legacy"
+    path: String,
+    name: String,
+    tier: String,
+    tier_ext: String,
+    encryption: String,
+    is_encrypted: bool,
+    is_remote: bool,
+    remote_stats: Option<RemoteStatsDto>,
+    volume_count: usize,
+    mounted_drive: Option<String>,
+    is_multi_scope: bool,
+    access_label: Option<String>,
+    access_is_master: bool,
+    access_scopes: Vec<String>,
+    has_index: bool,
+    archive_size: u64,
+    raw_total: u64,
+    chunk_count: usize,
+    active_version: usize,
+    total_snapshots: usize,
+    viewing_latest: bool,
+    files: Vec<FileEntryDto>,
+}
+
+#[derive(Serialize)]
+struct ArchiveInfoDto {
+    kind: &'static str,
+    path: String,
+    name: String,
+    tier: String,
+    encryption: String,
+    is_remote: bool,
+    remote_stats: Option<RemoteStatsDto>,
+    volume_count: usize,
+    mounted_drive: Option<String>,
+    is_multi_scope: bool,
+    access_label: Option<String>,
+    access_is_master: bool,
+    access_scopes: Vec<String>,
+    has_index: bool,
+    file_count: usize,
+    chunk_count: usize,
+    raw_total: u64,
+    archive_size: u64,
+    total_snapshots: usize,
+    active_version: usize,
+}
+
+#[derive(Clone, Serialize)]
+struct ProgressPayload {
+    title: String,
+    phase: String,
+    fraction: f32,
+    done_bytes: u64,
+    total_bytes: u64,
+    detail: String,
+    elapsed_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+struct DragDropPayload {
+    kind: &'static str,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ScopeKeyReq {
+    label: String,
+    password: String,
+    scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ScopeCandidateDto {
+    path: String,
+    is_dir: bool,
+}
+
+#[derive(Serialize)]
+struct PickedScopeResult {
+    scopes: Vec<ScopeCandidateDto>,
+    ignored_outside: usize,
+}
+
+#[derive(Deserialize)]
+struct PackRequest {
+    inputs: Vec<String>,
+    output_path: String,
+    tier: String,
+    enable_encrypt: bool,
+    stealth_mode: bool,
+    #[serde(default)]
+    multi_scope: bool,
+    #[serde(default)]
+    scope_keys: Vec<ScopeKeyReq>,
+    kdf_high: bool,
+    password: String,
+    build_index: bool,
+    #[serde(default)]
+    split_size: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SplitResultDto {
+    part_paths: Vec<String>,
+    total_bytes: u64,
+    part_size: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct MergeResultDto {
+    output_path: String,
+    parts_merged: usize,
+    total_bytes: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct KeySlotSummaryDto {
+    slot_id: u16,
+    label: String,
+    is_master: bool,
+    scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CompartmentOverviewDto {
+    domain_id: u32,
+    file_count: usize,
+    top_prefixes: Vec<String>,
+    display_scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct KeyRingOverviewDto {
+    slots: Vec<KeySlotSummaryDto>,
+    compartments: Vec<CompartmentOverviewDto>,
+}
+
+#[derive(Serialize)]
+struct RekeyResultDto {
+    zero_data_rewrite: bool,
+    slot_count: usize,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct MultiArchiveHitDto {
+    archive_path: String,
+    archive_name: String,
+    path: String,
+    line_number: usize,
+    line_text: String,
+    file_kind: &'static str,
+    is_native_doc: bool,
+}
+
+#[derive(Serialize)]
+struct MultiSearchReportDto {
+    query: String,
+    archives_discovered: usize,
+    archives_searched: usize,
+    archives_matched: usize,
+    archives_skipped_locked: usize,
+    candidate_chunks: usize,
+    total_chunks: usize,
+    elapsed_ms: u64,
+    hits: Vec<MultiArchiveHitDto>,
+}
+
+#[derive(Serialize)]
+struct MountInfoDto {
+    drive_letter: String,
+    drive_root: String,
+    file_count: usize,
+    archive_label: String,
+}
+
+#[derive(Serialize)]
+struct PackResultDto {
+    output_path: String,
+    files_packed: usize,
+    raw_bytes: u64,
+    archive_bytes: u64,
+    deduplicated_refs: usize,
+    elapsed_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ExtractRequest {
+    dest_dir: Option<String>,
+    selected_paths: Vec<String>,
+    quick_archive: Option<String>,
+    quick_to_subfolder: Option<bool>,
+    password: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExtractResultDto {
+    dest_dir: String,
+    files_extracted: usize,
+    bytes_extracted: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AppendResultDto {
+    archive_path: String,
+    new_version: usize,
+    files_added: usize,
+    files_modified: usize,
+    files_unchanged: usize,
+    bytes_appended: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct RemoveResultDto {
+    archive_path: String,
+    new_version: usize,
+    files_removed: usize,
+    files_remaining: usize,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct CompactResultDto {
+    old_archive_bytes: u64,
+    new_archive_bytes: u64,
+    bytes_reclaimed: u64,
+    chunks_kept_raw: usize,
+    chunks_repacked: usize,
+    chunks_dropped: usize,
+    elapsed_ms: u64,
+    archive: ArchivePayload,
+}
+
+#[derive(Serialize)]
+struct SnapshotDto {
+    version: usize,
+    file_count: usize,
+    raw_bytes: u64,
+    chunk_count: usize,
+}
+
+#[derive(Serialize)]
+struct SnapshotListDto {
+    snapshots: Vec<SnapshotDto>,
+    active_version: usize,
+}
+
+#[derive(Serialize)]
+struct DiffEntryDto {
+    kind: &'static str,
+    path: String,
+    old_size: Option<u64>,
+    new_size: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct VerifyResultDto {
+    chunks_checked: usize,
+    files_checked: usize,
+    tier: String,
+    encryption: String,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct SearchHitDto {
+    path: String,
+    line_number: usize,
+    line_text: String,
+    file_kind: &'static str,
+    is_native_doc: bool,
+}
+
+#[derive(Serialize)]
+struct SearchReportDto {
+    query: String,
+    used_index: bool,
+    candidate_chunks: usize,
+    total_chunks: usize,
+    elapsed_us: u64,
+    hits: Vec<SearchHitDto>,
+}
+
+#[derive(Serialize)]
+struct TextPreviewDto {
+    path: String,
+    lines: Vec<String>,
+    total_size: u64,
+    truncated: bool,
+    highlight_line: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ImagePreviewDto {
+    path: String,
+    data_uri: String,
+    width: u32,
+    height: u32,
+    file_bytes: usize,
+}
+
+fn classify_file_kind(path: &str, is_text: bool) -> &'static str {
+    if let Some(kind) = detect_rich_doc(path) {
+        return match kind {
+            RichDocKind::WordDocx => "word",
+            RichDocKind::ExcelXlsx => "excel",
+            RichDocKind::PowerPointPptx => "ppt",
+            RichDocKind::Pdf => "pdf",
+        };
+    }
+    if is_native_office_or_pdf(path) {
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        return match ext.as_str() {
+            "doc" | "wps" | "rtf" | "odt" => "word",
+            "xls" | "et" | "ods" => "excel",
+            "ppt" | "dps" | "odp" => "ppt",
+            _ => "doc",
+        };
+    }
+    if is_image_file(path) {
+        return "image";
+    }
+    if is_text {
+        "text"
+    } else {
+        "binary"
+    }
+}
+
+fn file_type_label(path: &str, is_text: bool) -> &'static str {
+    if let Some(kind) = detect_rich_doc(path) {
+        return kind.display_name();
+    }
+    if is_native_office_or_pdf(path) {
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        return match ext.as_str() {
+            "doc" | "wps" | "rtf" | "odt" => "Word 文档",
+            "xls" | "et" | "ods" => "Excel 表格",
+            "ppt" | "dps" | "odp" => "PPT 演示",
+            _ => "办公文档",
+        };
+    }
+    if is_image_file(path) {
+        return "图片";
+    }
+    if is_text {
+        "文本"
+    } else {
+        "二进制"
+    }
+}
+
+fn encryption_display(mode: EncryptionMode) -> String {
+    match mode {
+        EncryptionMode::None => "未加密".to_string(),
+        EncryptionMode::ContentOnly => "内容加密".to_string(),
+        EncryptionMode::FullStealth => "隐身加密".to_string(),
+        EncryptionMode::MultiScope => "多密码分权限".to_string(),
+    }
+}
+
+fn build_mizar_payload(
+    path: &Path,
+    arc: &MizarArchive,
+    active_version: usize,
+    total_snapshots: usize,
+    viewing_latest: bool,
+) -> ArchivePayload {
+    let display_path = path.to_string_lossy().into_owned();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    build_mizar_payload_named(
+        display_path,
+        name,
+        arc,
+        active_version,
+        total_snapshots,
+        viewing_latest,
+    )
+}
+
+fn build_mizar_payload_named(
+    display_path: String,
+    name: String,
+    arc: &MizarArchive,
+    active_version: usize,
+    total_snapshots: usize,
+    viewing_latest: bool,
+) -> ArchivePayload {
+    let h = arc.header();
+    let scope_info = arc.access_scope();
+    let remote_stats = arc.remote_stats().map(RemoteStatsDto::from);
+    let is_remote = remote_stats.is_some();
+    let files: Vec<FileEntryDto> = arc
+        .files()
+        .iter()
+        .map(|f| FileEntryDto {
+            path: f.path.clone(),
+            size: f.size,
+            is_text: f.is_text,
+            file_kind: classify_file_kind(&f.path, f.is_text),
+            type_label: file_type_label(&f.path, f.is_text),
+        })
+        .collect();
+    let raw_total: u64 = files.iter().map(|f| f.size).sum();
+
+    ArchivePayload {
+        kind: "mizar",
+        path: display_path,
+        name,
+        tier: h.tier.display_name().to_string(),
+        tier_ext: format!(".{}", h.tier.extension()),
+        encryption: encryption_display(h.encryption_mode),
+        is_encrypted: h.encryption_mode.is_encrypted(),
+        is_remote,
+        remote_stats,
+        volume_count: arc.volume_count(),
+        mounted_drive: None,
+        is_multi_scope: h.encryption_mode.is_multi_scope(),
+        access_label: scope_info.map(|s| s.label.clone()),
+        access_is_master: scope_info.map(|s| s.is_master).unwrap_or(false),
+        access_scopes: scope_info.map(|s| s.scopes.clone()).unwrap_or_default(),
+        has_index: h.has_search_index(),
+        archive_size: arc.archive_size(),
+        raw_total,
+        chunk_count: arc.chunk_count(),
+        active_version,
+        total_snapshots,
+        viewing_latest,
+        files,
+    }
+}
+
+fn remote_display_name(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let seg = without_query
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("remote.mzb");
+    let decoded = percent_decode_str(seg);
+    if decoded.is_empty() {
+        "remote.mzb".to_string()
+    } else {
+        decoded
+    }
+}
+
+fn percent_decode_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h = (bytes[i + 1] as char).to_digit(16);
+            let l = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hv), Some(lv)) = (h, l) {
+                out.push(((hv << 4) | lv) as u8);
+                i += 3;
                 continue;
             }
-            self.busy_label = None;
-            self.active_progress = None;
-            match msg {
-                BgResult::Progress(_) => unreachable!(),
-                BgResult::Opened {
-                    path,
-                    password,
-                    result,
-                    needs_password,
-                } => match result {
-                    Ok(arc) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("archive")
-                            .to_string();
-                        let fcount = arc.files().len();
-                        let tier_name = arc.header().tier.display_name();
-                        let snap_cnt = arc.list_snapshots().map(|s| s.len()).unwrap_or(1);
-                        let raw_total: u64 = arc.files().iter().map(|f| f.size).sum();
-                        self.latest_archive = Some(arc.clone());
-                        self.archive = Some(arc);
-                        self.cached_raw_total = raw_total;
-                        self.legacy = None;
-                        self.archive_path = Some(path);
-                        self.archive_password = password;
-                        self.pending_quick_extract = None;
-                        self.history_modal.active_version = snap_cnt;
-                        self.cur_dir.clear();
-                        self.selected.clear();
-                        self.search_query.clear();
-                        self.search_report = None;
-                        self.pw_modal.open = false;
-                        self.pw_modal.password.zeroize();
-                        self.pw_modal.error_msg = None;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                            "{name} — Mizar 开阳星"
-                        )));
-                        let snap_tag = if snap_cnt > 1 {
-                            format!(" · {snap_cnt} 个历史快照")
-                        } else {
-                            String::new()
-                        };
-                        if let Some((msg, kind)) = self.pending_status.take() {
-                            self.set_status(msg, kind);
-                        } else {
-                            self.set_status(
-                                format!("已打开 {name}（{fcount} 个文件 · {tier_name}{snap_tag}）"),
-                                StatusKind::Success,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if needs_password {
-                            self.pw_modal.open = true;
-                            self.pw_modal.target_path = path;
-                            self.pw_modal.error_msg = Some(e.clone());
-                        }
-                        self.set_status(e, StatusKind::Error);
-                    }
-                },
-                BgResult::LegacyOpened {
-                    path,
-                    result,
-                    needs_password,
-                } => match result {
-                    Ok(view) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("archive")
-                            .to_string();
-                        let fcount = view.entries.len();
-                        let fmt_name = view.format.display_name();
-                        self.latest_archive = None;
-                        self.archive = None;
-                        self.cached_raw_total = 0;
-                        self.archive_password = None;
-                        self.legacy = Some(view);
-                        self.archive_path = Some(path);
-                        self.pending_quick_extract = None;
-                        self.cur_dir.clear();
-                        self.selected.clear();
-                        self.search_query.clear();
-                        self.search_content = false;
-                        self.search_report = None;
-                        self.pw_modal.open = false;
-                        self.pw_modal.password.zeroize();
-                        self.pw_modal.error_msg = None;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                            "{name} [{fmt_name}] — Mizar 开阳星"
-                        )));
-                        self.set_status(
-                            format!("已打开传统 {fmt_name} 归档 {name}（{fcount} 个文件）· 可安全解压或一键转为 Mizar 格式开启全文秒搜"),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => {
-                        if needs_password {
-                            self.pw_modal.open = true;
-                            self.pw_modal.target_path = path;
-                            self.pw_modal.error_msg = Some(e.clone());
-                        }
-                        self.set_status(e, StatusKind::Error);
-                    }
-                },
-                BgResult::Converted(res) => match res {
-                    Ok(stats) => {
-                        let ratio = if stats.raw_bytes > 0 {
-                            (stats.archive_bytes as f64 / stats.raw_bytes as f64) * 100.0
-                        } else {
-                            100.0
-                        };
-                        let out = stats.output_path.clone();
-                        let msg = format!(
-                            "零落盘转换成功：{}（{} → {}，{:.1}% · 耗时 {} ms）",
-                            out.display(),
-                            format_bytes(stats.raw_bytes),
-                            format_bytes(stats.archive_bytes),
-                            ratio,
-                            stats.elapsed_ms
-                        );
-                        self.set_status(msg.clone(), StatusKind::Success);
-                        self.pending_status = Some((msg, StatusKind::Success));
-                        self.spawn_open(ctx.clone(), out, None);
-                    }
-                    Err(e) => self.set_status(format!("转换失败：{e}"), StatusKind::Error),
-                },
-                BgResult::Appended(res) => match res {
-                    Ok(stats) => {
-                        let p = stats.archive_path.clone();
-                        let pw = self.archive_password.clone();
-                        let msg = format!(
-                            "增量快照 v{} 提交成功（新增 {} / 修改 {} / 未变免重压 {} · 仅追加 {} · {} ms）",
-                            stats.new_version,
-                            stats.files_added,
-                            stats.files_modified,
-                            stats.files_unchanged,
-                            format_bytes(stats.bytes_appended),
-                            stats.elapsed_ms
-                        );
-                        self.set_status(msg.clone(), StatusKind::Success);
-                        self.pending_status = Some((msg, StatusKind::Success));
-                        self.spawn_open(ctx.clone(), p, pw);
-                    }
-                    Err(e) => {
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("此归档已加密，请先输入密码解锁后再增量追加".to_string());
-                            }
-                        }
-                        self.set_status(format!("增量追加失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::Removed(res) => match res {
-                    Ok(stats) => {
-                        let p = stats.archive_path.clone();
-                        let pw = self.archive_password.clone();
-                        self.selected.clear();
-                        let msg = format!(
-                            "增量移除成功（快照 v{} · 已移除 {} 个文件 · 剩余 {} 个 · 零重压 {} ms · 可在「历史 / Diff」回溯或整理瘦身）",
-                            stats.new_version,
-                            stats.files_removed,
-                            stats.files_remaining,
-                            stats.elapsed_ms
-                        );
-                        self.set_status(msg.clone(), StatusKind::Success);
-                        self.pending_status = Some((msg, StatusKind::Success));
-                        self.spawn_open(ctx.clone(), p, pw);
-                    }
-                    Err(e) => {
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("此归档已加密，请先输入密码解锁后再移除文件".to_string());
-                            }
-                        }
-                        self.set_status(format!("增量移除失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::Compacted(res) => match res {
-                    Ok(stats) => {
-                        let p = stats.archive_path.clone();
-                        let pw = self.archive_password.clone();
-                        let msg = format!(
-                            "整理瘦身完成：{} → {}（释放 {} · 直拷 {} 块 / 重排 {} 块 / 回收 {} 死块 · {} ms）",
-                            format_bytes(stats.old_archive_bytes),
-                            format_bytes(stats.new_archive_bytes),
-                            format_bytes(stats.bytes_reclaimed),
-                            stats.chunks_kept_raw,
-                            stats.chunks_repacked,
-                            stats.chunks_dropped,
-                            stats.elapsed_ms
-                        );
-                        self.set_status(msg.clone(), StatusKind::Success);
-                        self.pending_status = Some((msg, StatusKind::Success));
-                        self.spawn_open(ctx.clone(), p, pw);
-                    }
-                    Err(e) => {
-                        let msg = format!("整理瘦身失败：{e}");
-                        self.set_status(msg.clone(), StatusKind::Error);
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("此归档已加密，请先输入密码解锁后再整理瘦身".to_string());
-                            }
-                        } else if let Some(p) = self.archive_path.clone() {
-                            let pw = self.archive_password.clone();
-                            self.pending_status = Some((msg, StatusKind::Error));
-                            self.spawn_open(ctx.clone(), p, pw);
-                        }
-                    }
-                },
-                BgResult::Packed(res) => match res {
-                    Ok(stats) => {
-                        let ratio = if stats.raw_bytes > 0 {
-                            (stats.archive_bytes as f64 / stats.raw_bytes as f64) * 100.0
-                        } else {
-                            100.0
-                        };
-                        self.pack_modal.last_created = Some(stats.output_path.clone());
-                        self.set_status(
-                            format!(
-                                "打包完成：{}（{} → {}，{:.1}% · 去重 {} 块 · 耗时 {} ms）",
-                                stats.output_path.display(),
-                                format_bytes(stats.raw_bytes),
-                                format_bytes(stats.archive_bytes),
-                                ratio,
-                                stats.deduplicated_refs,
-                                stats.elapsed_ms
-                            ),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => {
-                        self.pack_modal.error_msg = Some(e.clone());
-                        self.set_status(format!("打包失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::Extracted(res) => match res {
-                    Ok((stats, dest)) => {
-                        self.pending_quick_extract = None;
-                        self.pw_modal.open = false;
-                        self.pw_modal.password.zeroize();
-                        self.pw_modal.error_msg = None;
-                        self.set_status(
-                            format!(
-                                "解压成功：{} 个文件（{}）→ {}（耗时 {} ms）",
-                                stats.files_extracted,
-                                format_bytes(stats.bytes_extracted),
-                                dest.display(),
-                                stats.elapsed_ms
-                            ),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => {
-                        if e.contains("password required") || e.contains("wrong password") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg = Some(
-                                    if e.contains("wrong password") {
-                                        "密码错误，请重新输入后继续解压".to_string()
-                                    } else {
-                                        "此归档文件内容已加密，请输入密码解锁后继续解压".to_string()
-                                    },
-                                );
-                            }
-                        } else {
-                            self.pending_quick_extract = None;
-                        }
-                        self.set_status(format!("解压失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::SingleExtracted(res) => match res {
-                    Ok(saved) => {
-                        self.set_status(
-                            format!("单文件秒抽成功 → {}", saved.display()),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => self.set_status(format!("提取失败：{e}"), StatusKind::Error),
-                },
-                BgResult::Searched { query, result } => match result {
-                    Ok(report) => {
-                        let ms = report.elapsed_us as f64 / 1000.0;
-                        let mode = if report.used_index {
-                            "索引剪枝"
-                        } else {
-                            "全量文本扫描"
-                        };
-                        self.set_status(
-                            format!(
-                                "搜索「{}」命中 {} 处 · 仅扫描 {}/{} 数据块（{}）· 耗时 {:.2} ms",
-                                query,
-                                report.hits.len(),
-                                report.candidate_chunks,
-                                report.total_chunks,
-                                mode,
-                                ms
-                            ),
-                            StatusKind::Success,
-                        );
-                        self.search_report = Some(report);
-                    }
-                    Err(e) => {
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("此归档文件内容已加密，请输入密码解锁后再搜索".to_string());
-                            }
-                        }
-                        self.set_status(format!("搜索失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::PreviewLoaded {
-                    path,
-                    highlight_line,
-                    result,
-                } => match result {
-                    Ok(text) => {
-                        self.preview_modal.open = true;
-                        self.preview_modal.archive_path = path;
-                        self.preview_modal.lines = text.lines().map(|l| l.to_string()).collect();
-                        self.preview_modal.highlight_line = highlight_line;
-                    }
-                    Err(e) => {
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("此归档文件内容已加密，请输入密码解锁后预览".to_string());
-                            }
-                        }
-                        self.set_status(format!("预览失败：{e}"), StatusKind::Error);
-                    }
-                },
-                BgResult::Verified(res) => match res {
-                    Ok(report) => {
-                        self.set_status(
-                            format!(
-                                "校验全部通过：{}/{} 块与 {} 个文件 100% 完整无篡改（{} | {:?} · 耗时 {} ms）",
-                                report.chunks_checked,
-                                report.chunks_checked,
-                                report.files_checked,
-                                report.tier.display_name(),
-                                report.encryption,
-                                report.elapsed_ms
-                            ),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => {
-                        if e.contains("password required") {
-                            if let Some(p) = self.archive_path.clone() {
-                                self.pw_modal.open = true;
-                                self.pw_modal.target_path = p;
-                                self.pw_modal.error_msg =
-                                    Some("请输入密码解锁后进行全量完整性校验".to_string());
-                            }
-                        }
-                        self.set_status(format!("校验警报：{e}"), StatusKind::Error);
-                    }
-                },
-            }
         }
+        out.push(bytes[i]);
+        i += 1;
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if dropped.is_empty() {
-            return;
-        }
-        if self.busy_label.is_some() {
-            self.set_status("当前任务正在执行，请等待完成后再拖入文件", StatusKind::Normal);
-            return;
-        }
-        // Single Mizar or Legacy archive dropped -> open directly (unless Pack modal is open)
-        if !self.pack_modal.open
-            && dropped.len() == 1
-            && (is_mizar_file(&dropped[0]) || detect_legacy_format(&dropped[0]).is_some())
-        {
-            self.spawn_open(ctx.clone(), dropped[0].clone(), None);
-            return;
-        }
-        // Otherwise open Pack modal with dropped inputs!
-        self.pack_modal.open = true;
-        self.pack_modal.last_created = None;
-        self.pack_modal.error_msg = None;
-        for p in dropped {
-            if !self.pack_modal.inputs.contains(&p) {
-                self.pack_modal.inputs.push(p);
-            }
-        }
-        self.refresh_default_pack_output();
-    }
+fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
+    let name = view
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    let files: Vec<FileEntryDto> = view
+        .entries
+        .iter()
+        .map(|e| FileEntryDto {
+            path: e.path.clone(),
+            size: e.size,
+            is_text: e.is_text,
+            file_kind: classify_file_kind(&e.path, e.is_text),
+            type_label: file_type_label(&e.path, e.is_text),
+        })
+        .collect();
+    let raw_total: u64 = files.iter().map(|f| f.size).sum();
+    let archive_size = std::fs::metadata(&view.path).map(|m| m.len()).unwrap_or(0);
 
-    fn refresh_default_pack_output(&mut self) {
-        if self.pack_modal.inputs.is_empty() {
-            return;
-        }
-        let first = &self.pack_modal.inputs[0];
-        let ext = self.pack_modal.tier.extension();
-        if self.pack_modal.output_path.trim().is_empty() {
-            let stem = first
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("archive");
-            let parent = first.parent().unwrap_or_else(|| Path::new("."));
-            self.pack_modal.output_path = parent
-                .join(format!("{stem}.{ext}"))
-                .to_string_lossy()
-                .into_owned();
+    ArchivePayload {
+        kind: "legacy",
+        path: view.path.to_string_lossy().into_owned(),
+        name,
+        tier: format!("传统 {}", view.format.display_name()),
+        tier_ext: view.format.display_name().to_string(),
+        encryption: if view.password.is_some() {
+            "已解锁".to_string()
         } else {
-            self.sync_pack_output_ext();
-        }
+            "传统格式".to_string()
+        },
+        is_encrypted: view.password.is_some(),
+        is_remote: false,
+        remote_stats: None,
+        volume_count: 1,
+        mounted_drive: None,
+        is_multi_scope: false,
+        access_label: None,
+        access_is_master: false,
+        access_scopes: Vec::new(),
+        has_index: false,
+        archive_size,
+        raw_total,
+        chunk_count: 0,
+        active_version: 1,
+        total_snapshots: 1,
+        viewing_latest: true,
+        files,
     }
+}
 
-    fn sync_pack_output_ext(&mut self) {
-        if self.pack_modal.output_path.trim().is_empty() {
-            return;
-        }
-        let p = PathBuf::from(self.pack_modal.output_path.trim());
-        let new_ext = self.pack_modal.tier.extension();
-        let replaced = match p.extension().and_then(|e| e.to_str()) {
-            Some(e) if matches!(e.to_ascii_lowercase().as_str(), "mzf" | "mzb" | "mzx") => {
-                p.with_extension(new_ext)
+fn emit_progress_factory(
+    app: AppHandle,
+    title: String,
+    started_at: Instant,
+) -> impl Fn(ProgressEvent) + Send + Sync + 'static {
+    let last_emit = Mutex::new(Instant::now() - std::time::Duration::from_millis(100));
+    move |ev: ProgressEvent| {
+        let now = Instant::now();
+        let should_send = {
+            let mut guard = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            if ev.fraction >= 0.999 || now.duration_since(*guard).as_millis() >= 45 {
+                *guard = now;
+                true
+            } else {
+                false
             }
-            _ => self.pack_modal.tier.resolve_output_path(&p),
         };
-        self.pack_modal.output_path = replaced.to_string_lossy().into_owned();
-    }
-
-    fn go_up_dir(&mut self) {
-        if self.cur_dir.is_empty() {
-            return;
-        }
-        let mut parts: Vec<&str> = self.cur_dir.split('/').filter(|s| !s.is_empty()).collect();
-        parts.pop();
-        self.cur_dir = parts.join("/");
-        self.selected.clear();
-    }
-
-    fn toggle_preview_pane(&mut self) {
-        #[cfg(windows)]
-        {
-            use mizar_preview::register::win::{
-                register_current_user, unregister_current_user,
-            };
-            if self.preview_pane_enabled {
-                match unregister_current_user() {
-                    Ok(()) => {
-                        self.preview_pane_enabled = false;
-                        self.set_status("已关闭 Windows 资源管理器预览窗格与右键菜单集成", StatusKind::Normal);
-                    }
-                    Err(e) => self.set_status(format!("关闭系统集成失败：{e}"), StatusKind::Error),
-                }
-            } else {
-                let exe = std::env::current_exe().unwrap_or_default();
-                let dir = exe.parent().unwrap_or_else(|| Path::new("."));
-                let dll = dir.join("mizar_preview.dll");
-                match register_current_user(&dll, Some(&exe)) {
-                    Ok(()) => {
-                        self.preview_pane_enabled = true;
-                        self.set_status(
-                            "已开启系统集成（资源管理器右侧预览窗格 + 右键压缩/解压/转换菜单，免管理员权限）",
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => self.set_status(format!("启用系统集成失败：{e}"), StatusKind::Error),
-                }
-            }
+        if should_send {
+            let _ = app.emit(
+                "mizar-progress",
+                ProgressPayload {
+                    title: title.clone(),
+                    phase: ev.phase,
+                    fraction: ev.fraction.clamp(0.0, 1.0),
+                    done_bytes: ev.done_bytes,
+                    total_bytes: ev.total_bytes,
+                    detail: ev.detail,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                },
+            );
         }
     }
+}
 
-    fn render_toolbar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let is_busy = self.busy_label.is_some();
-        let has_arc = self.archive.is_some();
-        let has_legacy = self.legacy.is_some();
-        let pal = Palette::for_mode(self.dark_mode);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(7.0, 6.0);
-
-            let new_pack_btn = if has_arc || has_legacy {
-                egui::Button::new("  新建压缩  ").min_size(egui::vec2(84.0, 32.0))
-            } else {
-                primary_button(&pal, "  新建压缩  ", egui::vec2(84.0, 32.0))
-            };
-            if ui.add_enabled(!is_busy, new_pack_btn).clicked() {
-                self.pack_modal.open = true;
-                self.pack_modal.error_msg = None;
-                self.pack_modal.last_created = None;
-            }
-
-            if ui
-                .add_enabled(!is_busy, egui::Button::new("  打开归档  ").min_size(egui::vec2(84.0, 32.0)))
-                .clicked()
-            {
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("打开压缩归档")
-                    .add_filter(
-                        "所有支持的归档 (*.mzf, *.mzb, *.mzx, *.zip, *.7z, *.tar.gz)",
-                        &["mzf", "mzb", "mzx", "zip", "7z", "tar", "gz", "tgz"],
-                    )
-                    .add_filter("Mizar 归档 (*.mzf, *.mzb, *.mzx)", &["mzf", "mzb", "mzx"])
-                    .add_filter("传统归档 (*.zip, *.7z, *.tar.gz)", &["zip", "7z", "tar", "gz", "tgz"])
-                    .add_filter("所有文件", &["*"])
-                    .pick_file()
-                {
-                    self.spawn_open(ctx.clone(), file, None);
-                }
-            }
-
-            ui.separator();
-
-            let extract_label = if has_legacy || self.selected.is_empty() {
-                "  全部解压  ".to_string()
-            } else {
-                format!("  提取已选 ({})  ", self.selected.len())
-            };
-            let extract_btn = if has_arc || has_legacy {
-                primary_button(&pal, extract_label, egui::vec2(92.0, 32.0))
-            } else {
-                egui::Button::new(extract_label).min_size(egui::vec2(92.0, 32.0))
-            };
-            if ui
-                .add_enabled(!is_busy && (has_arc || has_legacy), extract_btn)
-                .clicked()
-            {
-                self.spawn_extract(ctx.clone());
-            }
-
-            if has_legacy {
-                if let Some(leg) = self.legacy.clone() {
-                    if ui
-                        .add_enabled(
-                            !is_busy,
-                            egui::Button::new("  转为 .mzb  ").min_size(egui::vec2(86.0, 32.0)),
-                        )
-                        .on_hover_text("零临时文件流式转换为 Mizar 均衡归档，自动建立免解压全文索引")
-                        .clicked()
-                    {
-                        self.spawn_convert_legacy(ctx.clone(), leg.path.clone(), Tier::Balanced, leg.password.clone());
-                    }
-                    if ui
-                        .add_enabled(
-                            !is_busy,
-                            egui::Button::new("  转为 .mzx  ").min_size(egui::vec2(84.0, 32.0)),
-                        )
-                        .on_hover_text("零临时文件流式转换为 Mizar 极限归档（超越 7z 体积）")
-                        .clicked()
-                    {
-                        self.spawn_convert_legacy(ctx.clone(), leg.path, Tier::Extreme, leg.password);
-                    }
-                }
-            } else {
-                let viewing_latest = match (&self.archive, &self.latest_archive) {
-                    (Some(cur), Some(lat)) => Arc::ptr_eq(cur, lat),
-                    _ => false,
-                };
-                let append_tip = if has_arc && !viewing_latest {
-                    "当前正在查看历史只读快照，请先在「历史 / Diff」中切回最新版本再追加"
-                } else {
-                    "仅向尾部追加新增或修改的文件，未变动文件零重压并保留历史快照"
-                };
-                if ui
-                    .add_enabled(
-                        !is_busy && has_arc && viewing_latest,
-                        egui::Button::new("  增量追加  ").min_size(egui::vec2(80.0, 32.0)),
-                    )
-                    .on_hover_text(append_tip)
-                    .clicked()
-                {
-                    self.spawn_append(ctx.clone());
-                }
-
-                let remove_label = if self.selected.is_empty() {
-                    "  移除已选  ".to_string()
-                } else {
-                    format!("  移除已选 ({})  ", self.selected.len())
-                };
-                let remove_tip = if has_arc && !viewing_latest {
-                    "当前正在查看历史只读快照，请先在「历史 / Diff」中切回最新版本再移除"
-                } else if self.selected.is_empty() {
-                    "先勾选下方列表中的文件或文件夹，即可瞬时增量移除（零重压提交新快照，历史版本仍可回溯）"
-                } else {
-                    "将勾选的文件/文件夹从最新版本中增量移除（零重压，可在「历史 / Diff」中回溯或整理释放空间）"
-                };
-                let can_remove = !is_busy && has_arc && viewing_latest && !self.selected.is_empty();
-                let remove_text = if can_remove {
-                    RichText::new(remove_label).color(pal.danger)
-                } else {
-                    RichText::new(remove_label)
-                };
-                if ui
-                    .add_enabled(can_remove, egui::Button::new(remove_text).min_size(egui::vec2(84.0, 32.0)))
-                    .on_hover_text(remove_tip)
-                    .clicked()
-                {
-                    self.spawn_remove_selected(ctx.clone());
-                }
-
-                if ui
-                    .add_enabled(
-                        !is_busy && has_arc,
-                        egui::Button::new("  历史 / Diff  ").min_size(egui::vec2(86.0, 32.0)),
-                    )
-                    .on_hover_text("查看多版本快照历史、跨版本文件差异对比、回溯历史版本或整理瘦身释放空间")
-                    .clicked()
-                {
-                    self.open_history_modal();
-                }
-
-                if ui
-                    .add_enabled(
-                        !is_busy && has_arc,
-                        egui::Button::new("  校验  ").min_size(egui::vec2(60.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    self.spawn_verify(ctx.clone());
-                }
-
-                if ui
-                    .add_enabled(
-                        !is_busy && has_arc,
-                        egui::Button::new("  属性  ").min_size(egui::vec2(60.0, 32.0)),
-                    )
-                    .clicked()
-                {
-                    self.info_modal.open = true;
-                }
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let theme_btn = if self.dark_mode { "浅色" } else { "深色" };
-                if ui.add(egui::Button::new(theme_btn).min_size(egui::vec2(54.0, 28.0))).clicked() {
-                    self.dark_mode = !self.dark_mode;
-                    apply_theme(ctx, self.dark_mode);
-                }
-                let prev_label = if self.preview_pane_enabled {
-                    RichText::new("系统集成: 开").color(pal.success)
-                } else {
-                    RichText::new("启用系统集成")
-                };
-                if ui
-                    .add(egui::Button::new(prev_label).min_size(egui::vec2(94.0, 28.0)))
-                    .on_hover_text("一键开关 Windows 资源管理器右侧预览窗格（Alt+P）与右键压缩/解压/转换菜单")
-                    .clicked()
-                {
-                    self.toggle_preview_pane();
-                }
-                if self.active_progress.is_none() {
-                    if let Some(ref label) = self.busy_label {
-                        ui.spinner();
-                        ui.label(RichText::new(label).color(pal.accent));
-                    }
-                }
-            });
-        });
+#[tauri::command]
+fn get_init_state(state: State<'_, AppState>) -> InitResponse {
+    let startup = state
+        .startup
+        .lock()
+        .map(|mut g| std::mem::replace(&mut *g, StartupPayload::None))
+        .unwrap_or(StartupPayload::None);
+    InitResponse {
+        startup,
+        preview_pane_enabled: is_preview_pane_registered(),
+        version: env!("CARGO_PKG_VERSION"),
     }
+}
 
-    fn render_address_and_search_bar(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let pal = Palette::for_mode(self.dark_mode);
-        ui.horizontal(|ui| {
-            // Left: Up button + native address bar
-            if ui
-                .add_enabled(!self.cur_dir.is_empty(), egui::Button::new("↑ 上一级"))
-                .clicked()
-            {
-                self.go_up_dir();
-            }
+#[tauri::command]
+fn set_window_theme(window: Window, dark: bool) -> Result<(), CmdError> {
+    let theme = if dark { Theme::Dark } else { Theme::Light };
+    window
+        .set_theme(Some(theme))
+        .map_err(|e| CmdError::plain(e.to_string()))
+}
 
-            let crumb = if self.cur_dir.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}/", self.cur_dir)
-            };
-            egui::Frame::new()
-                .fill(pal.input_bg)
-                .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                .corner_radius(egui::CornerRadius::same(4))
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(crumb).monospace().color(pal.text));
-                });
-
-            // Right: Bandizip-style clean search bar
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let is_busy = self.busy_label.is_some();
-                if ui
-                    .add_enabled(
-                        !is_busy && self.archive.is_some(),
-                        egui::Button::new("  搜索  ").min_size(egui::vec2(58.0, 24.0)),
-                    )
-                    .clicked()
-                {
-                    self.spawn_search(ctx.clone());
-                }
-                if !self.search_query.is_empty() && ui.button("清空").clicked() {
-                    self.search_query.clear();
-                    self.last_executed_query.clear();
-                    self.search_report = None;
-                }
-                ui.checkbox(&mut self.search_icase, "忽略大小写");
-                ui.checkbox(&mut self.search_regex, "正则");
-                let prev_content = self.search_content;
-                ui.checkbox(&mut self.search_content, "搜正文");
-                if prev_content != self.search_content && !self.search_query.trim().is_empty() {
-                    self.spawn_search(ctx.clone());
-                }
-
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.search_query)
-                        .desired_width(240.0)
-                        .hint_text("免解压搜正文 / 文件名 (回车搜索)"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    self.spawn_search(ctx.clone());
-                }
-                if self.search_query.is_empty() && self.search_report.is_some() {
-                    self.search_report = None;
-                    self.last_executed_query.clear();
-                }
-            });
-        });
-    }
-
-    fn render_main_body(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        if let Some(leg) = self.legacy.clone() {
-            self.render_legacy_body(ctx, ui, &leg);
-            return;
-        }
-        let pal = Palette::for_mode(self.dark_mode);
-        let Some(arc) = self.archive.clone() else {
-            // Open, airy Bandizip-style native welcome canvas (no boxed cards or neon badges)
-            let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    let top_pad = ((ui.available_height() - 280.0) * 0.42).max(36.0);
-                    ui.add_space(top_pad);
-                    if let Some(ref tex) = self.logo_texture {
-                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(76.0, 76.0)));
-                        ui.add_space(12.0);
-                    }
-                    ui.heading(RichText::new("Mizar 开阳星").size(22.0).strong().color(pal.text));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("支持 .mzf / .mzb / .mzx 以及 .zip / .7z / .tar.gz")
-                            .color(pal.muted_text),
-                    );
-                    ui.add_space(12.0);
-                    let hint = if hovering_files {
-                        RichText::new("松开鼠标即可打开压缩包或新建压缩")
-                            .strong()
-                            .color(pal.accent)
-                    } else {
-                        RichText::new("将压缩包拖入窗口打开，或将文件 / 文件夹拖入此处新建压缩")
-                            .color(pal.muted_text)
-                    };
-                    ui.label(hint);
-                    ui.add_space(20.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(((ui.available_width() - 252.0) * 0.5).max(0.0));
-                        if ui
-                            .add(egui::Button::new("  打开压缩包  ").min_size(egui::vec2(120.0, 34.0)))
-                            .clicked()
-                        {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .add_filter(
-                                    "支持的归档",
-                                    &["mzf", "mzb", "mzx", "zip", "7z", "tar", "gz", "tgz"],
-                                )
-                                .add_filter("所有文件", &["*"])
-                                .pick_file()
-                            {
-                                self.spawn_open(ctx.clone(), file, None);
-                            }
-                        }
-                        ui.add_space(6.0);
-                        if ui
-                            .add(primary_button(&pal, "  新建压缩  ", egui::vec2(120.0, 34.0)))
-                            .clicked()
-                        {
-                            self.pack_modal.open = true;
-                        }
-                    });
-                });
-            });
-            return;
-        };
-
-        // Mode A: Full-text zero-extract search results table
-        if self.search_content && self.search_report.is_some() {
-            let hits: Vec<SearchHit> = self.search_report.as_ref().unwrap().hits.clone();
-            if hits.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label("未命中任何正文内容（已通过倒排索引毫秒剪枝）");
-                });
-                return;
-            }
-
-            let mut action_preview: Option<(String, usize)> = None;
-            let mut action_extract: Option<String> = None;
-
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(260.0).at_least(140.0))
-                .column(Column::exact(68.0))
-                .column(Column::remainder().at_least(200.0))
-                .column(Column::exact(118.0))
-                .header(26.0, |mut header| {
-                    header.col(|ui| {
-                        ui.strong("命中文件");
-                    });
-                    header.col(|ui| {
-                        ui.strong("行号");
-                    });
-                    header.col(|ui| {
-                        ui.strong("命中正文内容（免解压内存直出）");
-                    });
-                    header.col(|ui| {
-                        ui.strong("操作");
-                    });
-                })
-                .body(|body| {
-                    body.rows(28.0, hits.len(), |mut row| {
-                        let hit = &hits[row.index()];
-                        row.col(|ui| {
-                            ui.label(RichText::new(&hit.path).monospace());
-                        });
-                        row.col(|ui| {
-                            ui.label(
-                                RichText::new(format!(":{}", hit.line_number))
-                                    .monospace()
-                                    .color(Color32::from_rgb(100, 185, 255)),
-                            );
-                        });
-                        row.col(|ui| {
-                            let snippet: String = hit.line_text.chars().take(120).collect();
-                            ui.label(RichText::new(snippet).monospace());
-                        });
-                        row.col(|ui| {
-                            if ui.small_button("预览").clicked() {
-                                action_preview = Some((hit.path.clone(), hit.line_number));
-                            }
-                            if ui.small_button("提取").clicked() {
-                                action_extract = Some(hit.path.clone());
-                            }
-                        });
-                    });
-                });
-
-            if let Some((p, line)) = action_preview {
-                self.spawn_preview(ctx.clone(), p, Some(line));
-            }
-            if let Some(p) = action_extract {
-                self.spawn_extract_single(ctx.clone(), p);
-            }
-            return;
-        }
-
-        // Mode B: Filename filter or standard Bandizip directory browser
-        let filter_q = if !self.search_content {
-            self.search_query.trim().to_lowercase()
-        } else {
-            String::new()
-        };
-
-        enum BrowserRow<'a> {
-            Folder { name: String, full_path: String },
-            File { name: String, entry: &'a FileEntry },
-        }
-
-        let mut rows: Vec<BrowserRow<'_>> = Vec::new();
-        if !filter_q.is_empty() {
-            for e in arc.files() {
-                if e.path.to_lowercase().contains(&filter_q) {
-                    rows.push(BrowserRow::File {
-                        name: e.path.clone(),
-                        entry: e,
-                    });
-                }
-            }
-        } else {
-            let prefix = if self.cur_dir.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", self.cur_dir)
-            };
-            let mut subdirs = BTreeSet::new();
-            let mut files_here = Vec::new();
-            for e in arc.files() {
-                if !e.path.starts_with(&prefix) {
-                    continue;
-                }
-                let rest = &e.path[prefix.len()..];
-                if let Some(slash) = rest.find('/') {
-                    subdirs.insert(rest[..slash].to_string());
-                } else {
-                    files_here.push((rest.to_string(), e));
-                }
-            }
-            for d in subdirs {
-                let full_path = format!("{prefix}{d}");
-                rows.push(BrowserRow::Folder { name: d, full_path });
-            }
-            for (name, entry) in files_here {
-                rows.push(BrowserRow::File { name, entry });
-            }
-        }
-
-        let mut enter_dir: Option<String> = None;
-        let mut preview_file: Option<String> = None;
-        let mut extract_single: Option<String> = None;
-
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(32.0))
-            .column(Column::remainder().at_least(260.0))
-            .column(Column::exact(105.0))
-            .column(Column::exact(76.0))
-            .column(Column::exact(120.0))
-            .header(26.0, |mut header| {
-                header.col(|ui| {
-                    let all_sel = !rows.is_empty() && self.selected.len() >= rows.len();
-                    let mut chk = all_sel;
-                    if ui.checkbox(&mut chk, "").changed() {
-                        self.selected.clear();
-                        if chk {
-                            for r in &rows {
-                                match r {
-                                    BrowserRow::Folder { full_path, .. } => {
-                                        self.selected.insert(full_path.clone());
-                                    }
-                                    BrowserRow::File { entry, .. } => {
-                                        self.selected.insert(entry.path.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                header.col(|ui| {
-                    ui.strong("名称");
-                });
-                header.col(|ui| {
-                    ui.strong("原始大小");
-                });
-                header.col(|ui| {
-                    ui.strong("类型");
-                });
-                header.col(|ui| {
-                    ui.strong("快捷操作");
-                });
+#[tauri::command]
+fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
+    #[cfg(windows)]
+    {
+        use mizar_preview::register::win::{register_current_user, unregister_current_user};
+        if is_preview_pane_registered() {
+            unregister_current_user().map_err(CmdError::plain)?;
+            Ok(ToggleShellResponse {
+                enabled: false,
+                message: "已关闭 Windows 资源管理器预览窗格与右键菜单集成".to_string(),
             })
-            .body(|body| {
-                body.rows(28.0, rows.len(), |mut row| {
-                    match &rows[row.index()] {
-                        BrowserRow::Folder { name, full_path } => {
-                            let fp = full_path.clone();
-                            row.col(|ui| {
-                                let mut chk = self.selected.contains(&fp);
-                                if ui.checkbox(&mut chk, "").changed() {
-                                    if chk {
-                                        self.selected.insert(fp.clone());
-                                    } else {
-                                        self.selected.remove(&fp);
-                                    }
-                                }
-                            });
-                            row.col(|ui| {
-                                let resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("▸ {name}/"))
-                                            .strong()
-                                            .color(pal.folder_color),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                );
-                                if resp.double_clicked() || resp.clicked() {
-                                    enter_dir = Some(fp.clone());
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new("—").color(pal.muted_text));
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new("文件夹").color(pal.folder_color));
-                            });
-                            row.col(|ui| {
-                                if ui.small_button("进入").clicked() {
-                                    enter_dir = Some(fp.clone());
-                                }
-                            });
-                        }
-                        BrowserRow::File { name, entry } => {
-                            let ep = entry.path.clone();
-                            row.col(|ui| {
-                                let mut chk = self.selected.contains(&ep);
-                                if ui.checkbox(&mut chk, "").changed() {
-                                    if chk {
-                                        self.selected.insert(ep.clone());
-                                    } else {
-                                        self.selected.remove(&ep);
-                                    }
-                                }
-                            });
-                            row.col(|ui| {
-                                let resp = ui.add(
-                                    egui::Label::new(RichText::new(name).monospace())
-                                        .sense(egui::Sense::click()),
-                                );
-                                if resp.double_clicked() && entry.is_text {
-                                    preview_file = Some(ep.clone());
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.label(RichText::new(format_bytes(entry.size)).monospace());
-                            });
-                            row.col(|ui| {
-                                ui.label(
-                                    RichText::new(if entry.is_text { "文本" } else { "二进制" })
-                                        .color(pal.muted_text),
-                                );
-                            });
-                            row.col(|ui| {
-                                if entry.is_text && ui.small_button("预览").clicked() {
-                                    preview_file = Some(ep.clone());
-                                }
-                                if ui.small_button("提取").clicked() {
-                                    extract_single = Some(ep.clone());
-                                }
-                            });
+        } else {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+            let dll = dir.join("mizar_preview.dll");
+            register_current_user(&dll, Some(&exe)).map_err(CmdError::plain)?;
+            Ok(ToggleShellResponse {
+                enabled: true,
+                message: "已开启系统集成（资源管理器右侧预览窗格 + 右键菜单 + 三挡文件图标）"
+                    .to_string(),
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(CmdError::plain("系统预览窗格集成仅支持 Windows"))
+    }
+}
+
+#[tauri::command]
+async fn pick_open_archive() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("打开压缩归档")
+            .add_filter(
+                "所有支持的归档 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.tar.gz)",
+                &["mzf", "mzb", "mzx", "001", "zip", "7z", "tar", "gz", "tgz"],
+            )
+            .add_filter(
+                "Mizar 归档与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
+                &["mzf", "mzb", "mzx", "001"],
+            )
+            .add_filter("传统归档 (*.zip, *.7z, *.tar.gz)", &["zip", "7z", "tar", "gz", "tgz"])
+            .add_filter("所有文件", &["*"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn pick_pack_files() -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择要添加的文件")
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn pick_pack_folder() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择要添加的文件夹")
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn pick_save_archive(tier: String, suggested: Option<String>) -> Option<String> {
+    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let ext = parsed_tier.extension().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("选择输出归档路径")
+            .add_filter("Mizar 归档", &[ext.as_str()]);
+        if let Some(ref s) = suggested {
+            let p = Path::new(s);
+            if let Some(dir) = p.parent() {
+                if dir.exists() {
+                    dlg = dlg.set_directory(dir);
+                }
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                dlg = dlg.set_file_name(name);
+            }
+        }
+        dlg.save_file()
+            .map(|p| parsed_tier.resolve_output_path(&p).to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn pick_extract_dir() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择解压目标文件夹")
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+fn default_pack_output(first_input: String, tier: String) -> String {
+    let p = Path::new(&first_input);
+    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let ext = parsed_tier.extension();
+    let stem = if p.is_dir() { p.file_name() } else { p.file_stem() }
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{stem}.{ext}")).to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+fn sync_output_tier_ext(current_output: String, tier: String) -> String {
+    let trimmed = current_output.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let p = PathBuf::from(trimmed);
+    let new_ext = parsed_tier.extension();
+    let replaced = match p.extension().and_then(|e| e.to_str()) {
+        Some(e) if matches!(e.to_ascii_lowercase().as_str(), "mzf" | "mzb" | "mzx") => {
+            p.with_extension(new_ext)
+        }
+        _ => parsed_tier.resolve_output_path(&p),
+    };
+    replaced.to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+fn is_supported_archive_path(path: String) -> bool {
+    let p = Path::new(&path);
+    p.is_file() && (is_mizar_file(p) || detect_legacy_format(p).is_some())
+}
+
+#[tauri::command]
+fn preview_pack_scope_candidates(inputs: Vec<String>) -> Vec<ScopeCandidateDto> {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<String, bool> = BTreeMap::new();
+    let paths: Vec<PathBuf> = inputs
+        .into_iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+        .collect();
+
+    if paths.len() == 1 {
+        let p = &paths[0];
+        if p.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for ent in rd.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if !name.is_empty() {
+                            let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                            map.insert(name.to_string(), is_dir);
                         }
                     }
-                });
-            });
-
-        if let Some(d) = enter_dir {
-            self.cur_dir = d;
-            self.selected.clear();
-        }
-        if let Some(p) = preview_file {
-            self.spawn_preview(ctx.clone(), p, None);
-        }
-        if let Some(p) = extract_single {
-            self.spawn_extract_single(ctx.clone(), p);
-        }
-    }
-
-    fn render_status_bar(&self, ui: &mut egui::Ui) {
-        let pal = Palette::for_mode(self.dark_mode);
-        ui.horizontal(|ui| {
-            let color = match self.status_kind {
-                StatusKind::Normal => pal.muted_text,
-                StatusKind::Success => pal.success,
-                StatusKind::Error => pal.danger,
-            };
-            ui.label(RichText::new(&self.status_text).color(color));
-
-            if let Some(ref arc) = self.archive {
-                let h = arc.header();
-                let raw_total = self.cached_raw_total;
-                let ratio = if raw_total > 0 {
-                    (arc.archive_size() as f64 / raw_total as f64) * 100.0
-                } else {
-                    100.0
-                };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} → {} ({:.1}%)  |  {}  |  {:?}  |  索引:{}",
-                            format_bytes(raw_total),
-                            format_bytes(arc.archive_size()),
-                            ratio,
-                            h.tier.display_name(),
-                            h.encryption_mode,
-                            if h.has_search_index() { "开" } else { "关" }
-                        ))
-                        .monospace()
-                        .color(pal.muted_text),
-                    );
-                });
+                }
             }
-        });
+        } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            map.insert(name.to_string(), false);
+        }
+    } else {
+        for p in &paths {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if !name.is_empty() {
+                    map.insert(name.to_string(), p.is_dir());
+                }
+            }
+        }
     }
 
-    fn render_pack_modal(&mut self, ctx: &egui::Context) {
-        if !self.pack_modal.open {
-            return;
+    let mut out: Vec<ScopeCandidateDto> = map
+        .into_iter()
+        .map(|(path, is_dir)| ScopeCandidateDto { path, is_dir })
+        .collect();
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
+    out.truncate(60);
+    out
+}
+
+fn rel_path_to_slash(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_str()?;
+            if !s.is_empty() {
+                parts.push(s);
+            }
         }
-        let mut open = self.pack_modal.open;
-        let mut close_clicked = false;
-        let is_busy = self.busy_label.is_some();
-        let mut trigger_pack = false;
-        let mut open_created: Option<(PathBuf, Option<Zeroizing<String>>)> = None;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
 
-        egui::Window::new("新建压缩文件 — Mizar")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(580.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+#[tauri::command]
+async fn pick_scope_targets(
+    inputs: Vec<String>,
+    pick_folders: bool,
+) -> Result<PickedScopeResult, CmdError> {
+    let input_paths: Vec<PathBuf> = inputs
+        .into_iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+        .collect();
+    if input_paths.is_empty() {
+        return Err(CmdError::plain(
+            "请先在上方添加至少一个待压缩的文件夹或文件，再通过资源管理器选择授权范围",
+        ));
+    }
 
-                // Input list controls
-                ui.horizontal(|ui| {
-                    ui.strong("待压缩文件 / 目录（可直接拖入窗口）：");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("清空").clicked() {
-                            self.pack_modal.inputs.clear();
-                        }
-                        if ui.button("+ 添加文件夹").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                if !self.pack_modal.inputs.contains(&dir) {
-                                    self.pack_modal.inputs.push(dir);
-                                    self.refresh_default_pack_output();
-                                }
-                            }
-                        }
-                        if ui.button("+ 添加文件").clicked() {
-                            if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                for f in files {
-                                    if !self.pack_modal.inputs.contains(&f) {
-                                        self.pack_modal.inputs.push(f);
-                                    }
-                                }
-                                self.refresh_default_pack_output();
-                            }
-                        }
-                    });
-                });
+    let initial_dir: Option<PathBuf> = if input_paths.len() == 1 {
+        let p = &input_paths[0];
+        if p.is_dir() {
+            Some(p.clone())
+        } else {
+            p.parent().map(Path::to_path_buf)
+        }
+    } else {
+        input_paths
+            .first()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    };
 
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                        if self.pack_modal.inputs.is_empty() {
-                            ui.label(RichText::new("尚未添加文件，点击上方按钮或直接把文件/文件夹拖进窗口").weak());
-                        } else {
-                            let mut remove_idx = None;
-                            for (i, p) in self.pack_modal.inputs.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let kind = if p.is_dir() { "[目录]" } else { "[文件]" };
-                                    ui.label(RichText::new(format!("{kind} {}", p.display())).monospace());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("移除").clicked() {
-                                            remove_idx = Some(i);
-                                        }
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(ref dir) = initial_dir {
+            if dir.is_dir() {
+                dlg = dlg.set_directory(dir);
+            }
+        }
+        if pick_folders {
+            dlg.set_title("选择授权给该钥匙的文件夹（可按 Ctrl 多选）")
+                .pick_folders()
+        } else {
+            dlg.set_title("选择授权给该钥匙的文件（可按 Ctrl 多选）")
+                .pick_files()
+        }
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    let Some(picked_list) = picked else {
+        return Ok(PickedScopeResult {
+            scopes: Vec::new(),
+            ignored_outside: 0,
+        });
+    };
+
+    let canon_inputs: Vec<(PathBuf, PathBuf)> = input_paths
+        .iter()
+        .map(|p| {
+            let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            (p.clone(), c)
+        })
+        .collect();
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut scopes = Vec::new();
+    let mut ignored_outside = 0usize;
+
+    for p in picked_list {
+        let c_p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let is_dir = p.is_dir();
+        let mut matched = false;
+
+        if canon_inputs.len() == 1 {
+            let (orig_inp, c_inp) = &canon_inputs[0];
+            if orig_inp.is_dir() {
+                if c_p == *c_inp {
+                    // User picked the root input directory itself: expand to its direct entries
+                    if let Ok(rd) = std::fs::read_dir(orig_inp) {
+                        for ent in rd.flatten() {
+                            if let Some(name) = ent.file_name().to_str() {
+                                if !name.is_empty() && seen.insert(name.to_string()) {
+                                    let ent_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                                    scopes.push(ScopeCandidateDto {
+                                        path: name.to_string(),
+                                        is_dir: ent_dir,
                                     });
-                                });
-                            }
-                            if let Some(i) = remove_idx {
-                                self.pack_modal.inputs.remove(i);
+                                }
                             }
                         }
-                    });
-                });
-
-                // Output path
-                ui.horizontal(|ui| {
-                    ui.label("输出路径：");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.pack_modal.output_path)
-                            .desired_width(390.0)
-                            .hint_text("例如 D:\\Backup\\archive.mzb"),
-                    );
-                    if ui.button("浏览...").clicked() {
-                        let ext = self.pack_modal.tier.extension();
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Mizar 归档", &[ext])
-                            .save_file()
-                        {
-                            self.pack_modal.output_path =
-                                self.pack_modal.tier.resolve_output_path(&path).to_string_lossy().into_owned();
+                    }
+                    matched = true;
+                } else if let Ok(rel) = c_p.strip_prefix(c_inp) {
+                    if let Some(rel_str) = rel_path_to_slash(rel) {
+                        if seen.insert(rel_str.clone()) {
+                            scopes.push(ScopeCandidateDto {
+                                path: rel_str,
+                                is_dir,
+                            });
                         }
+                        matched = true;
                     }
-                });
-
-                // 3-tier selector (.mzf / .mzb / .mzx)
-                ui.horizontal(|ui| {
-                    ui.label("压缩挡位：");
-                    let old_tier = self.pack_modal.tier;
-                    ui.selectable_value(&mut self.pack_modal.tier, Tier::Fast, "极速 (.mzf · LZ4)");
-                    ui.selectable_value(
-                        &mut self.pack_modal.tier,
-                        Tier::Balanced,
-                        "均衡 (.mzb · 默认推荐)",
-                    );
-                    ui.selectable_value(
-                        &mut self.pack_modal.tier,
-                        Tier::Extreme,
-                        "极限 (.mzx · LZMA2)",
-                    );
-                    if old_tier != self.pack_modal.tier {
-                        self.sync_pack_output_ext();
-                    }
-                });
-
-                // Encryption & Search Index
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.checkbox(
-                        &mut self.pack_modal.enable_encrypt,
-                        "启用核心加密保护（Argon2id + XChaCha20-Poly1305）",
-                    );
-                    if self.pack_modal.enable_encrypt {
-                        ui.horizontal(|ui| {
-                            ui.label("设置密码：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.pack_modal.password)
-                                    .password(true)
-                                    .desired_width(170.0),
-                            );
-                            ui.label("确认密码：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.pack_modal.password_confirm)
-                                    .password(true)
-                                    .desired_width(170.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(
-                                &mut self.pack_modal.stealth_mode,
-                                "全包隐身加密（同时隐藏文件名与搜索索引）",
-                            );
-                            ui.checkbox(&mut self.pack_modal.kdf_high, "高密强度 (256 MiB)");
+                }
+            } else if c_p == *c_inp {
+                if let Some(name) = orig_inp.file_name().and_then(|n| n.to_str()) {
+                    if seen.insert(name.to_string()) {
+                        scopes.push(ScopeCandidateDto {
+                            path: name.to_string(),
+                            is_dir: false,
                         });
                     }
-                    ui.separator();
-                    ui.checkbox(
-                        &mut self.pack_modal.build_index,
-                        "建立免解压全文检索索引（默认开启，自动跳过图片/视频）",
-                    );
-                });
-
-                if let Some(ref err) = self.pack_modal.error_msg {
-                    ui.label(RichText::new(err).color(Color32::from_rgb(240, 100, 100)));
-                }
-                if let Some(ref ap) = self.active_progress {
-                    if ap.is_pack {
-                        render_progress_card(ui, ap);
-                    }
-                }
-                if let Some(ref created) = self.pack_modal.last_created {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("已生成：{}", created.display()))
-                                .color(Color32::from_rgb(76, 200, 120)),
-                        );
-                        if ui.button("立即打开查看").clicked() {
-                            let pw = if self.pack_modal.enable_encrypt {
-                                Some(Zeroizing::new(self.pack_modal.password.clone()))
-                            } else {
-                                None
-                            };
-                            open_created = Some((created.clone(), pw));
-                        }
-                    });
-                }
-
-                let pal = Palette::for_mode(self.dark_mode);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !is_busy,
-                            primary_button(&pal, "  开始压缩  ", egui::vec2(106.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        trigger_pack = true;
-                    }
-                    if ui.button("关闭").clicked() {
-                        close_clicked = true;
-                    }
-                });
-            });
-
-        self.pack_modal.open = open && !close_clicked;
-        if !self.pack_modal.open {
-            self.pack_modal.password.zeroize();
-            self.pack_modal.password_confirm.zeroize();
-        }
-        if trigger_pack {
-            self.spawn_pack(ctx.clone());
-        }
-        if let Some((path, pw)) = open_created {
-            self.pack_modal.open = false;
-            self.pack_modal.password.zeroize();
-            self.pack_modal.password_confirm.zeroize();
-            self.spawn_open(ctx.clone(), path, pw);
-        }
-    }
-
-    fn render_password_modal(&mut self, ctx: &egui::Context) {
-        if !self.pw_modal.open {
-            return;
-        }
-        let mut open = self.pw_modal.open;
-        let mut close_clicked = false;
-        let mut submit = false;
-
-        egui::Window::new("解锁加密归档")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "文件：{}",
-                        self.pw_modal
-                            .target_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                    ))
-                    .monospace(),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.pw_modal.password)
-                            .password(!self.pw_modal.show_password)
-                            .desired_width(240.0)
-                            .hint_text("请输入解密密码"),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
-                    ui.checkbox(&mut self.pw_modal.show_password, "显示");
-                });
-                if let Some(ref err) = self.pw_modal.error_msg {
-                    ui.label(RichText::new(err).color(Color32::from_rgb(240, 100, 100)));
-                }
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("解锁").clicked() {
-                        submit = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        close_clicked = true;
-                    }
-                });
-            });
-
-        self.pw_modal.open = open && !close_clicked;
-        if !self.pw_modal.open {
-            self.pw_modal.password.zeroize();
-            self.pending_quick_extract = None;
-        }
-        if submit {
-            let p = self.pw_modal.target_path.clone();
-            let pw = Zeroizing::new(std::mem::take(&mut self.pw_modal.password));
-            if let Some((qe_path, to_sub)) = self.pending_quick_extract.clone() {
-                if qe_path == p {
-                    self.spawn_quick_extract(ctx.clone(), qe_path, to_sub, Some(pw));
-                    return;
-                }
-            }
-            self.spawn_open(ctx.clone(), p, Some(pw));
-        }
-    }
-
-    fn render_preview_modal(&mut self, ctx: &egui::Context) {
-        if !self.preview_modal.open {
-            return;
-        }
-        let mut open = self.preview_modal.open;
-        let mut do_extract = false;
-        let title = format!("内存无痕预览 — {}", self.preview_modal.archive_path);
-
-        egui::Window::new(title)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([740.0, 460.0])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("直接在内存中按需解密展示，硬盘不落任何明文临时文件")
-                            .color(Color32::from_rgb(76, 200, 120)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("单独提取此文件").clicked() {
-                            do_extract = true;
-                        }
-                    });
-                });
-                ui.separator();
-
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-                let total_lines = self.preview_modal.lines.len();
-                egui::ScrollArea::both().show_rows(ui, row_h, total_lines, |ui, row_range| {
-                    for idx in row_range {
-                        let line_no = idx + 1;
-                        let line = &self.preview_modal.lines[idx];
-                        let is_hl = self.preview_modal.highlight_line == Some(line_no);
-                        let row_text = format!("{line_no:>6} | {line}");
-                        if is_hl {
-                            ui.label(
-                                RichText::new(row_text)
-                                    .monospace()
-                                    .background_color(Color32::from_rgb(35, 95, 165))
-                                    .color(Color32::WHITE),
-                            );
-                        } else {
-                            ui.label(RichText::new(row_text).monospace());
-                        }
-                    }
-                });
-            });
-
-        self.preview_modal.open = open;
-        if do_extract {
-            let p = self.preview_modal.archive_path.clone();
-            self.spawn_extract_single(ctx.clone(), p);
-        }
-    }
-
-    fn render_info_modal(&mut self, ctx: &egui::Context) {
-        if !self.info_modal.open {
-            return;
-        }
-        let Some(ref arc) = self.archive else {
-            self.info_modal.open = false;
-            return;
-        };
-        let mut open = self.info_modal.open;
-        let h = arc.header();
-        let raw_total = self.cached_raw_total;
-
-        egui::Window::new("归档属性与安全信息")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                egui::Grid::new("info_grid").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                    ui.strong("文件路径");
-                    ui.label(
-                        self.archive_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default(),
-                    );
-                    ui.end_row();
-
-                    ui.strong("格式版本");
-                    ui.label(format!("MZAR v{}.{}", h.version_major, h.version_minor));
-                    ui.end_row();
-
-                    ui.strong("压缩挡位");
-                    ui.label(h.tier.display_name());
-                    ui.end_row();
-
-                    ui.strong("加密模式");
-                    ui.label(format!("{:?}", h.encryption_mode));
-                    ui.end_row();
-
-                    if h.encryption_mode.is_encrypted() {
-                        ui.strong("口令派生");
-                        ui.label(format!(
-                            "Argon2id ({} MiB / {} iters / {} lanes)",
-                            h.kdf_mem_kib / 1024,
-                            h.kdf_iters,
-                            h.kdf_parallel
-                        ));
-                        ui.end_row();
-                    }
-
-                    ui.strong("免解压索引");
-                    ui.label(if h.has_search_index() { "已内置启用" } else { "未启用" });
-                    ui.end_row();
-
-                    ui.strong("文件 / 块数");
-                    ui.label(format!("{} 文件 / {} 独立去重块", arc.files().len(), arc.chunk_count()));
-                    ui.end_row();
-
-                    ui.strong("体积变化");
-                    ui.label(format!(
-                        "{} → {}",
-                        format_bytes(raw_total),
-                        format_bytes(arc.archive_size())
-                    ));
-                    ui.end_row();
-                });
-            });
-        self.info_modal.open = open;
-    }
-
-    fn render_progress_modal(&self, ctx: &egui::Context) {
-        let Some(ref ap) = self.active_progress else {
-            return;
-        };
-        // If packing and the Pack modal is open, progress is already embedded inside Pack modal!
-        if ap.is_pack && self.pack_modal.open {
-            return;
-        }
-        egui::Window::new(&ap.title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                render_progress_card(ui, ap);
-            });
-    }
-}
-
-fn render_progress_card(ui: &mut egui::Ui, ap: &ActiveProgress) {
-    let elapsed_s = ap.started_at.elapsed().as_secs_f64();
-    let speed_str = if ap.event.done_bytes > 0 && elapsed_s > 0.05 {
-        let bps = (ap.event.done_bytes as f64 / elapsed_s) as u64;
-        format!("{}/s", format_bytes(bps))
-    } else {
-        "—".to_string()
-    };
-
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.strong(&ap.event.phase);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("已用 {:.1}s · 速度 {}", elapsed_s, speed_str))
-                        .monospace()
-                        .weak(),
-                );
-            });
-        });
-        ui.add_space(6.0);
-        ui.add(
-            egui::ProgressBar::new(ap.event.fraction)
-                .desired_width(ui.available_width())
-                .fill(Color32::from_rgb(0, 103, 192))
-                .show_percentage()
-                .animate(true),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let detail = if ap.event.detail.chars().count() > 48 {
-                let tail: String = ap
-                    .event
-                    .detail
-                    .chars()
-                    .rev()
-                    .take(45)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("...{tail}")
-            } else {
-                ap.event.detail.clone()
-            };
-            ui.label(RichText::new(detail).monospace().weak());
-            if ap.event.total_bytes > 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            format_bytes(ap.event.done_bytes),
-                            format_bytes(ap.event.total_bytes)
-                        ))
-                        .monospace()
-                        .weak(),
-                    );
-                });
-            }
-        });
-    });
-}
-
-impl MizarApp {
-    fn render_legacy_body(
-        &mut self,
-        ctx: &egui::Context,
-        ui: &mut egui::Ui,
-        leg: &LegacyArchiveView,
-    ) {
-        let filter_q = self.search_query.trim().to_lowercase();
-        enum LegacyRow<'a> {
-            Folder { name: String, full_path: String },
-            File { name: String, entry: &'a LegacyFileEntry },
-        }
-        let mut rows: Vec<LegacyRow<'_>> = Vec::new();
-        if !filter_q.is_empty() {
-            for e in &leg.entries {
-                if e.path.to_lowercase().contains(&filter_q) {
-                    rows.push(LegacyRow::File {
-                        name: e.path.clone(),
-                        entry: e,
-                    });
+                    matched = true;
                 }
             }
         } else {
-            let prefix = if self.cur_dir.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", self.cur_dir)
-            };
-            let mut subdirs = BTreeSet::new();
-            let mut files_here = Vec::new();
-            for e in &leg.entries {
-                if !e.path.starts_with(&prefix) {
+            for (orig_inp, c_inp) in &canon_inputs {
+                let Some(base_name) = orig_inp.file_name().and_then(|n| n.to_str()) else {
                     continue;
+                };
+                if orig_inp.is_dir() {
+                    if c_p == *c_inp {
+                        if seen.insert(base_name.to_string()) {
+                            scopes.push(ScopeCandidateDto {
+                                path: base_name.to_string(),
+                                is_dir: true,
+                            });
+                        }
+                        matched = true;
+                        break;
+                    } else if let Ok(rel) = c_p.strip_prefix(c_inp) {
+                        if let Some(rel_str) = rel_path_to_slash(rel) {
+                            let full = format!("{base_name}/{rel_str}");
+                            if seen.insert(full.clone()) {
+                                scopes.push(ScopeCandidateDto {
+                                    path: full,
+                                    is_dir,
+                                });
+                            }
+                            matched = true;
+                            break;
+                        }
+                    }
+                } else if c_p == *c_inp {
+                    if seen.insert(base_name.to_string()) {
+                        scopes.push(ScopeCandidateDto {
+                            path: base_name.to_string(),
+                            is_dir: false,
+                        });
+                    }
+                    matched = true;
+                    break;
                 }
-                let rest = &e.path[prefix.len()..];
-                if let Some(slash) = rest.find('/') {
-                    subdirs.insert(rest[..slash].to_string());
-                } else {
-                    files_here.push((rest.to_string(), e));
-                }
-            }
-            for d in subdirs {
-                let full_path = format!("{prefix}{d}");
-                rows.push(LegacyRow::Folder { name: d, full_path });
-            }
-            for (name, entry) in files_here {
-                rows.push(LegacyRow::File { name, entry });
             }
         }
 
-        let mut enter_dir: Option<String> = None;
-        let mut preview_file: Option<String> = None;
-        let mut extract_single: Option<String> = None;
+        if !matched {
+            ignored_outside += 1;
+        }
+    }
 
-        TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(260.0))
-            .column(Column::exact(105.0))
-            .column(Column::exact(76.0))
-            .column(Column::exact(120.0))
-            .header(26.0, |mut header| {
-                header.col(|ui| {
-                    ui.strong(format!("名称 [传统 {} 归档]", leg.format.display_name()));
-                });
-                header.col(|ui| {
-                    ui.strong("原始大小");
-                });
-                header.col(|ui| {
-                    ui.strong("类型");
-                });
-                header.col(|ui| {
-                    ui.strong("快捷操作");
-                });
+    Ok(PickedScopeResult {
+        scopes,
+        ignored_outside,
+    })
+}
+
+#[tauri::command]
+async fn open_archive(
+    window: Window,
+    state: State<'_, AppState>,
+    path: String,
+    password: Option<String>,
+) -> Result<ArchivePayload, CmdError> {
+    let path_buf = PathBuf::from(path.trim());
+    let pw_zero = password
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new);
+
+    if !is_mizar_file(&path_buf) {
+        if let Some(fmt) = detect_legacy_format(&path_buf) {
+            let p_clone = path_buf.clone();
+            let pw_clone = pw_zero.clone();
+            let entries = tauri::async_runtime::spawn_blocking(move || {
+                list_legacy(&p_clone, pw_clone.as_deref().map(|s| s.as_str()))
             })
-            .body(|body| {
-                body.rows(28.0, rows.len(), |mut row| match &rows[row.index()] {
-                    LegacyRow::Folder { name, full_path } => {
-                        let fp = full_path.clone();
-                        row.col(|ui| {
-                            let resp = ui.add(
-                                egui::Label::new(RichText::new(format!("[目录] {name}/")).strong())
-                                    .sense(egui::Sense::click()),
-                            );
-                            if resp.double_clicked() || resp.clicked() {
-                                enter_dir = Some(fp.clone());
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label("—");
-                        });
-                        row.col(|ui| {
-                            ui.label("文件夹");
-                        });
-                        row.col(|ui| {
-                            if ui.small_button("进入").clicked() {
-                                enter_dir = Some(fp.clone());
-                            }
-                        });
-                    }
-                    LegacyRow::File { name, entry } => {
-                        let ep = entry.path.clone();
-                        row.col(|ui| {
-                            let resp = ui.add(
-                                egui::Label::new(RichText::new(name).monospace())
-                                    .sense(egui::Sense::click()),
-                            );
-                            if resp.double_clicked() && entry.is_text {
-                                preview_file = Some(ep.clone());
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(RichText::new(format_bytes(entry.size)).monospace());
-                        });
-                        row.col(|ui| {
-                            ui.label(if entry.is_text { "文本" } else { "二进制" });
-                        });
-                        row.col(|ui| {
-                            if entry.is_text && ui.small_button("预览").clicked() {
-                                preview_file = Some(ep.clone());
-                            }
-                            if ui.small_button("提取").clicked() {
-                                extract_single = Some(ep.clone());
-                            }
-                        });
-                    }
-                });
-            });
+            .await
+            .map_err(|e| CmdError::plain(e.to_string()))?
+            .map_err(CmdError::from_mizar)?;
 
-        if let Some(d) = enter_dir {
-            self.cur_dir = d;
-        }
-        if let Some(p) = preview_file {
-            self.spawn_preview(ctx.clone(), p, None);
-        }
-        if let Some(p) = extract_single {
-            self.spawn_extract_single(ctx.clone(), p);
+            let view = LegacyArchiveView {
+                path: path_buf.clone(),
+                format: fmt,
+                entries,
+                password: pw_zero,
+            };
+            let payload = build_legacy_payload(&view);
+            let title = format!("{} [{}] — Mizar 开阳星", payload.name, fmt.display_name());
+            let _ = window.set_title(&title);
+
+            let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+            guard.unmount_if_active();
+            guard.archive = None;
+            guard.latest_archive = None;
+            guard.archive_password = None;
+            guard.archive_path = Some(path_buf);
+            guard.remote_url = None;
+            guard.remote_opts = None;
+            guard.active_version = 1;
+            guard.total_snapshots = 1;
+            guard.legacy = Some(view);
+            return Ok(payload);
         }
     }
 
-    fn render_history_modal(&mut self, ctx: &egui::Context) {
-        if !self.history_modal.open {
-            return;
+    let p_clone = path_buf.clone();
+    let pw_clone = pw_zero.clone();
+    let (arc, snap_cnt) = tauri::async_runtime::spawn_blocking(move || {
+        let arc = MizarArchive::open(&p_clone, pw_clone.as_deref().map(|s| s.as_str()))?;
+        let snaps = arc.list_snapshots().map(|s| s.len()).unwrap_or(1);
+        Ok::<_, MizarError>((Arc::new(arc), snaps))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let payload = build_mizar_payload(&path_buf, &arc, snap_cnt, snap_cnt, true);
+    let win_title = match payload.access_label.as_deref() {
+        Some(lbl) => format!("{} [钥匙: {}] — Mizar 开阳星", payload.name, lbl),
+        None => format!("{} — Mizar 开阳星", payload.name),
+    };
+    let _ = window.set_title(&win_title);
+
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    guard.unmount_if_active();
+    guard.latest_archive = Some(arc.clone());
+    guard.archive = Some(arc);
+    guard.legacy = None;
+    guard.archive_path = Some(path_buf);
+    guard.remote_url = None;
+    guard.remote_opts = None;
+    guard.archive_password = pw_zero;
+    guard.active_version = snap_cnt;
+    guard.total_snapshots = snap_cnt;
+    Ok(payload)
+}
+
+#[tauri::command]
+async fn open_remote_archive(
+    window: Window,
+    state: State<'_, AppState>,
+    req: OpenRemoteRequest,
+) -> Result<ArchivePayload, CmdError> {
+    let url_trimmed = req.url.trim().to_string();
+    if !is_http_url(&url_trimmed) {
+        return Err(CmdError::plain(
+            "请输入有效的 http:// 或 https:// 归档直链 URL",
+        ));
+    }
+    let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+
+    let remote_opts = if req.reuse_session_auth {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.as_deref() == Some(url_trimmed.as_str()) {
+            guard.remote_opts.clone().unwrap_or_default()
+        } else {
+            RemoteOptions::default()
         }
-        let Some(arc) = self.latest_archive.clone() else {
-            self.history_modal.open = false;
-            return;
+    } else {
+        RemoteOptions {
+            auth: RemoteAuth {
+                username: req.http_user.filter(|s| !s.trim().is_empty()),
+                password: req.http_pass.filter(|s| !s.is_empty()).map(Zeroizing::new),
+                bearer_token: req
+                    .http_token
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Zeroizing::new),
+                extra_headers: Vec::new(),
+            },
+            proxy: req.proxy.filter(|s| !s.trim().is_empty()),
+            ..Default::default()
+        }
+    };
+
+    // Remember remote URL + credentials before probing so if the archive requests a password
+    // (FullStealth / MultiScope), unlocking reuses the same NAS/WebDAV credentials smoothly!
+    {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remote_url = Some(url_trimmed.clone());
+        guard.remote_opts = Some(remote_opts.clone());
+    }
+
+    let u_clone = url_trimmed.clone();
+    let pw_clone = pw_zero.clone();
+    let opts_clone = remote_opts.clone();
+    let (arc, snap_cnt) = tauri::async_runtime::spawn_blocking(move || {
+        let arc = MizarArchive::open_url(
+            &u_clone,
+            pw_clone.as_deref().map(|s| s.as_str()),
+            &opts_clone,
+        )?;
+        let snaps = arc.list_snapshots().map(|s| s.len()).unwrap_or(1);
+        Ok::<_, MizarError>((Arc::new(arc), snaps))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let name = remote_display_name(&url_trimmed);
+    let payload = build_mizar_payload_named(
+        url_trimmed.clone(),
+        name,
+        &arc,
+        snap_cnt,
+        snap_cnt,
+        true,
+    );
+    let win_title = match payload.access_label.as_deref() {
+        Some(lbl) => format!("{} [网络直读 · 钥匙: {}] — Mizar 开阳星", payload.name, lbl),
+        None => format!("{} [网络直读] — Mizar 开阳星", payload.name),
+    };
+    let _ = window.set_title(&win_title);
+
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    guard.unmount_if_active();
+    guard.latest_archive = Some(arc.clone());
+    guard.archive = Some(arc);
+    guard.legacy = None;
+    guard.archive_path = None;
+    guard.remote_url = Some(url_trimmed);
+    guard.remote_opts = Some(remote_opts);
+    guard.archive_password = pw_zero;
+    guard.active_version = snap_cnt;
+    guard.total_snapshots = snap_cnt;
+    Ok(payload)
+}
+
+#[tauri::command]
+fn get_remote_stats(state: State<'_, AppState>) -> Option<RemoteStatsDto> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .archive
+        .as_ref()
+        .and_then(|arc| arc.remote_stats())
+        .map(RemoteStatsDto::from)
+}
+
+#[tauri::command]
+async fn reload_archive(state: State<'_, AppState>) -> Result<ArchivePayload, CmdError> {
+    let (path_buf, pw_zero) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = guard.archive_path.clone() else {
+            return Err(CmdError::plain("当前尚未打开归档"));
         };
-        let mut open = self.history_modal.open;
-        let mut switch_to_ver: Option<usize> = None;
-        let mut recompute_diff = false;
-        let mut do_compact = false;
-        let is_busy = self.busy_label.is_some();
+        (p, guard.archive_password.clone())
+    };
 
-        egui::Window::new("历史快照与跨版本 Diff")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([660.0, 460.0])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "共 {} 个不可变历史快照（尾部追加/移除，旧版本可回溯）",
-                            self.history_modal.snapshots.len()
-                        ))
-                        .weak(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let compact_text = if self.history_modal.snapshots.len() >= 2 {
-                            RichText::new("整理瘦身 (释放空间)")
-                                .strong()
-                                .color(Color32::from_rgb(240, 185, 70))
-                        } else {
-                            RichText::new("整理瘦身 (释放空间)")
-                        };
-                        if ui
-                            .add_enabled(!is_busy, egui::Button::new(compact_text))
-                            .on_hover_text("丢弃已删除文件、废弃块与历史旧快照，直拷活跃块并重排部分废弃固实块，物理缩小压缩包体积")
-                            .clicked()
-                        {
-                            do_compact = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
+    let p_clone = path_buf.clone();
+    let pw_clone = pw_zero.clone();
+    let (arc, snap_cnt) = tauri::async_runtime::spawn_blocking(move || {
+        let arc = MizarArchive::open(&p_clone, pw_clone.as_deref().map(|s| s.as_str()))?;
+        let snaps = arc.list_snapshots().map(|s| s.len()).unwrap_or(1);
+        Ok::<_, MizarError>((Arc::new(arc), snaps))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
 
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("snap_list").max_height(140.0).show(ui, |ui| {
-                        for s in &self.history_modal.snapshots {
-                            ui.horizontal(|ui| {
-                                let is_cur = s.version == self.history_modal.active_version;
-                                let tag = if is_cur {
-                                    RichText::new(format!("● v{}", s.version))
-                                        .strong()
-                                        .color(Color32::from_rgb(76, 200, 120))
-                                } else {
-                                    RichText::new(format!("  v{}", s.version)).strong()
-                                };
-                                ui.label(tag);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} 文件 · {} · {} 块",
-                                        s.file_count,
-                                        format_bytes(s.raw_bytes),
-                                        s.chunk_count
-                                    ))
-                                    .monospace(),
-                                );
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if !is_cur && ui.small_button("切换到此版本浏览/提取").clicked() {
-                                        switch_to_ver = Some(s.version);
-                                    }
-                                });
-                            });
-                        }
-                    });
-                });
+    let payload = build_mizar_payload(&path_buf, &arc, snap_cnt, snap_cnt, true);
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    guard.latest_archive = Some(arc.clone());
+    guard.archive = Some(arc);
+    guard.active_version = snap_cnt;
+    guard.total_snapshots = snap_cnt;
+    Ok(payload)
+}
 
-                ui.add_space(8.0);
-                if self.history_modal.snapshots.len() >= 2 {
-                    let max_v = self.history_modal.snapshots.len();
-                    ui.horizontal(|ui| {
-                        ui.strong("版本差异对比：");
-                        egui::ComboBox::from_id_salt("diff_from")
-                            .selected_text(format!("v{}", self.history_modal.diff_from))
-                            .width(64.0)
-                            .show_ui(ui, |ui| {
-                                for v in 1..=max_v {
-                                    if ui.selectable_value(&mut self.history_modal.diff_from, v, format!("v{v}")).changed() {
-                                        recompute_diff = true;
-                                    }
-                                }
-                            });
-                        ui.label("→");
-                        egui::ComboBox::from_id_salt("diff_to")
-                            .selected_text(format!("v{}", self.history_modal.diff_to))
-                            .width(64.0)
-                            .show_ui(ui, |ui| {
-                                for v in 1..=max_v {
-                                    if ui.selectable_value(&mut self.history_modal.diff_to, v, format!("v{v}")).changed() {
-                                        recompute_diff = true;
-                                    }
-                                }
-                            });
-                        ui.label(RichText::new(format!("共 {} 处变更", self.history_modal.diffs.len())).weak());
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::vertical().id_salt("diff_list").show(ui, |ui| {
-                        if self.history_modal.diffs.is_empty() {
-                            ui.label(RichText::new("这两个版本之间文件完全一致，无差异").weak());
-                        } else {
-                            for d in &self.history_modal.diffs {
-                                ui.horizontal(|ui| {
-                                    match d.kind {
-                                        DiffKind::Added => {
-                                            ui.label(
-                                                RichText::new("+ 新增")
-                                                    .strong()
-                                                    .color(Color32::from_rgb(76, 200, 120)),
-                                            );
-                                            ui.label(RichText::new(&d.path).monospace());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({})",
-                                                    format_bytes(d.new_size.unwrap_or(0))
-                                                ))
-                                                .weak(),
-                                            );
-                                        }
-                                        DiffKind::Modified => {
-                                            ui.label(
-                                                RichText::new("~ 修改")
-                                                    .strong()
-                                                    .color(Color32::from_rgb(240, 185, 70)),
-                                            );
-                                            ui.label(RichText::new(&d.path).monospace());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({} → {})",
-                                                    format_bytes(d.old_size.unwrap_or(0)),
-                                                    format_bytes(d.new_size.unwrap_or(0))
-                                                ))
-                                                .weak(),
-                                            );
-                                        }
-                                        DiffKind::Removed => {
-                                            ui.label(
-                                                RichText::new("- 删除")
-                                                    .strong()
-                                                    .color(Color32::from_rgb(240, 100, 100)),
-                                            );
-                                            ui.label(RichText::new(&d.path).monospace());
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "({})",
-                                                    format_bytes(d.old_size.unwrap_or(0))
-                                                ))
-                                                .weak(),
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new("当前归档仅有 1 个快照（v1）。点击工具栏「增量追加」或勾选文件点击「移除已选」后，即可在此对比版本变化、回溯旧版本或整理瘦身。")
-                            .weak(),
-                    );
-                }
-
-                if let Some(ref err) = self.history_modal.error_msg {
-                    ui.label(RichText::new(err).color(Color32::from_rgb(240, 100, 100)));
-                }
-            });
-
-        self.history_modal.open = open;
-        if do_compact {
-            self.history_modal.open = false;
-            self.spawn_compact(ctx.clone());
-            return;
-        }
-        if recompute_diff {
-            match arc.diff_snapshots(self.history_modal.diff_from, self.history_modal.diff_to) {
-                Ok(d) => {
-                    self.history_modal.diffs = d;
-                    self.history_modal.error_msg = None;
-                }
-                Err(e) => self.history_modal.error_msg = Some(e.to_string()),
-            }
-        }
-        if let Some(ver) = switch_to_ver {
-            let max_v = self.history_modal.snapshots.len();
-            if ver == max_v {
-                let raw_total: u64 = arc.files().iter().map(|f| f.size).sum();
-                self.archive = Some(arc);
-                self.cached_raw_total = raw_total;
-                self.history_modal.active_version = ver;
-                self.cur_dir.clear();
-                self.selected.clear();
-                self.search_report = None;
-                self.set_status(format!("已切回最新快照 v{ver}"), StatusKind::Success);
+#[tauri::command]
+fn get_archive_info(state: State<'_, AppState>) -> Result<ArchiveInfoDto, CmdError> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref arc) = guard.archive {
+        let (path_str, name) = if let Some(ref url) = guard.remote_url {
+            (url.clone(), remote_display_name(url))
+        } else {
+            let path = guard.archive_path.as_deref().unwrap_or(Path::new(""));
+            let n = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive")
+                .to_string();
+            (path.to_string_lossy().into_owned(), n)
+        };
+        let h = arc.header();
+        let scope_info = arc.access_scope();
+        let remote_stats = arc.remote_stats().map(RemoteStatsDto::from);
+        let raw_total: u64 = arc.files().iter().map(|f| f.size).sum();
+        Ok(ArchiveInfoDto {
+            kind: "mizar",
+            path: path_str,
+            name,
+            tier: h.tier.display_name().to_string(),
+            encryption: encryption_display(h.encryption_mode),
+            is_remote: remote_stats.is_some(),
+            remote_stats,
+            volume_count: arc.volume_count(),
+            mounted_drive: guard.mounted.as_ref().map(|m| m.info().drive_root.clone()),
+            is_multi_scope: h.encryption_mode.is_multi_scope(),
+            access_label: scope_info.map(|s| s.label.clone()),
+            access_is_master: scope_info.map(|s| s.is_master).unwrap_or(false),
+            access_scopes: scope_info.map(|s| s.scopes.clone()).unwrap_or_default(),
+            has_index: h.has_search_index(),
+            file_count: arc.files().len(),
+            chunk_count: arc.chunk_count(),
+            raw_total,
+            archive_size: arc.archive_size(),
+            total_snapshots: guard.total_snapshots,
+            active_version: guard.active_version,
+        })
+    } else if let Some(ref leg) = guard.legacy {
+        let name = leg
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive")
+            .to_string();
+        let raw_total: u64 = leg.entries.iter().map(|e| e.size).sum();
+        let archive_size = std::fs::metadata(&leg.path).map(|m| m.len()).unwrap_or(0);
+        Ok(ArchiveInfoDto {
+            kind: "legacy",
+            path: leg.path.to_string_lossy().into_owned(),
+            name,
+            tier: format!("传统 {}", leg.format.display_name()),
+            encryption: if leg.password.is_some() {
+                "已解锁".to_string()
             } else {
-                match arc.open_snapshot(ver) {
-                    Ok(hist_arc) => {
-                        let raw_total: u64 = hist_arc.files().iter().map(|f| f.size).sum();
-                        self.archive = Some(Arc::new(hist_arc));
-                        self.cached_raw_total = raw_total;
-                        self.history_modal.active_version = ver;
-                        self.cur_dir.clear();
-                        self.selected.clear();
-                        self.search_report = None;
-                        self.set_status(
-                            format!("已切换到历史快照 v{ver}（支持只读浏览、搜索与回溯提取）"),
-                            StatusKind::Success,
-                        );
-                    }
-                    Err(e) => self.history_modal.error_msg = Some(e.to_string()),
-                }
-            }
-        }
+                "传统格式".to_string()
+            },
+            is_remote: false,
+            remote_stats: None,
+            volume_count: 1,
+            mounted_drive: None,
+            is_multi_scope: false,
+            access_label: None,
+            access_is_master: false,
+            access_scopes: Vec::new(),
+            has_index: false,
+            file_count: leg.entries.len(),
+            chunk_count: 0,
+            raw_total,
+            archive_size,
+            total_snapshots: 1,
+            active_version: 1,
+        })
+    } else {
+        Err(CmdError::plain("当前尚未打开任何归档"))
     }
 }
 
-impl eframe::App for MizarApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_bg(ctx);
-        self.handle_dropped_files(ctx);
-
-        let pal = Palette::for_mode(self.dark_mode);
-        egui::TopBottomPanel::top("toolbar_panel")
-            .frame(
-                egui::Frame::new()
-                    .fill(pal.surface_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                self.render_toolbar(ctx, ui);
-                ui.add_space(3.0);
-                ui.separator();
-                ui.add_space(3.0);
-                self.render_address_and_search_bar(ctx, ui);
-            });
-
-        egui::TopBottomPanel::bottom("status_panel")
-            .frame(
-                egui::Frame::new()
-                    .fill(pal.surface_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
-            .show(ctx, |ui| {
-                self.render_status_bar(ui);
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(pal.canvas_bg)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                self.render_main_body(ctx, ui);
-            });
-
-        self.render_pack_modal(ctx);
-        self.render_password_modal(ctx);
-        self.render_preview_modal(ctx);
-        self.render_info_modal(ctx);
-        self.render_history_modal(ctx);
-        self.render_progress_modal(ctx);
-
-        if self.active_progress.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
+#[tauri::command]
+async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto, CmdError> {
+    if req.inputs.is_empty() {
+        return Err(CmdError::plain("请先添加至少一个文件或文件夹"));
     }
-}
-
-fn setup_cjk_fonts(ctx: &egui::Context) {
-    let candidates = [
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    let mut fonts = egui::FontDefinitions::default();
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk".to_owned());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("cjk".to_owned());
-            break;
-        }
+    if req.output_path.trim().is_empty() {
+        return Err(CmdError::plain("请指定输出压缩包路径"));
     }
-    ctx.set_fonts(fonts);
-}
-
-struct Palette {
-    canvas_bg: Color32,
-    surface_bg: Color32,
-    border: Color32,
-    input_bg: Color32,
-    accent: Color32,
-    accent_border: Color32,
-    success: Color32,
-    danger: Color32,
-    folder_color: Color32,
-    text: Color32,
-    muted_text: Color32,
-}
-
-impl Palette {
-    fn for_mode(dark: bool) -> Self {
-        if dark {
-            // Native Windows 11 Fluent Dark (crisp neutral layers, zero neon)
-            Self {
-                canvas_bg: Color32::from_rgb(24, 24, 24),
-                surface_bg: Color32::from_rgb(34, 34, 34),
-                border: Color32::from_rgb(52, 52, 52),
-                input_bg: Color32::from_rgb(20, 20, 20),
-                accent: Color32::from_rgb(0, 120, 212),
-                accent_border: Color32::from_rgb(24, 138, 226),
-                success: Color32::from_rgb(84, 196, 120),
-                danger: Color32::from_rgb(240, 108, 108),
-                folder_color: Color32::from_rgb(232, 185, 76),
-                text: Color32::from_rgb(242, 242, 242),
-                muted_text: Color32::from_rgb(158, 158, 158),
-            }
+    let tier = req.tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let encryption = if req.enable_encrypt {
+        if req.password.is_empty() {
+            return Err(CmdError::plain(if req.multi_scope {
+                "启用多密码分权限时，管理员主密码不能为空"
+            } else {
+                "启用加密时密码不能为空"
+            }));
+        }
+        if req.multi_scope {
+            EncryptionMode::MultiScope
+        } else if req.stealth_mode {
+            EncryptionMode::FullStealth
         } else {
-            // Native Windows 11 Fluent Light (pure white canvas, Bandizip clarity)
-            Self {
-                canvas_bg: Color32::from_rgb(255, 255, 255),
-                surface_bg: Color32::from_rgb(243, 243, 243),
-                border: Color32::from_rgb(224, 224, 224),
-                input_bg: Color32::from_rgb(255, 255, 255),
-                accent: Color32::from_rgb(0, 103, 192),
-                accent_border: Color32::from_rgb(0, 90, 170),
-                success: Color32::from_rgb(16, 124, 65),
-                danger: Color32::from_rgb(196, 43, 28),
-                folder_color: Color32::from_rgb(194, 125, 14),
-                text: Color32::from_rgb(26, 26, 26),
-                muted_text: Color32::from_rgb(96, 96, 96),
-            }
+            EncryptionMode::ContentOnly
         }
-    }
-}
-
-fn primary_button(pal: &Palette, label: impl Into<String>, min_size: egui::Vec2) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(Color32::WHITE))
-        .fill(pal.accent)
-        .stroke(egui::Stroke::new(1.0_f32, pal.accent_border))
-        .corner_radius(egui::CornerRadius::same(4))
-        .min_size(min_size)
-}
-
-fn apply_theme(ctx: &egui::Context, dark: bool) {
-    let mut style = (*ctx.style()).clone();
-    let pal = Palette::for_mode(dark);
-
-    let mut v = if dark {
-        egui::Visuals::dark()
     } else {
-        egui::Visuals::light()
+        EncryptionMode::None
     };
 
-    v.panel_fill = pal.canvas_bg;
-    v.window_fill = pal.surface_bg;
-    v.window_stroke = egui::Stroke::new(1.0_f32, pal.border);
-    v.window_corner_radius = egui::CornerRadius::same(8);
-    v.extreme_bg_color = pal.input_bg;
-    v.faint_bg_color = if dark {
-        Color32::from_rgb(30, 30, 30)
+    let scope_keys: Vec<ScopeKeySpec> = if encryption.is_multi_scope() {
+        req.scope_keys
+            .into_iter()
+            .map(|sk| ScopeKeySpec {
+                label: sk.label,
+                password: Zeroizing::new(sk.password),
+                scopes: sk.scopes,
+            })
+            .collect()
     } else {
-        Color32::from_rgb(248, 248, 248)
+        Vec::new()
     };
-    v.override_text_color = Some(pal.text);
 
-    v.selection.bg_fill = if dark {
-        Color32::from_rgb(0, 103, 192)
-    } else {
-        Color32::from_rgb(204, 232, 255)
-    };
-    v.selection.stroke = egui::Stroke::new(1.0_f32, pal.accent);
-
-    let r = egui::CornerRadius::same(4);
-    v.widgets.noninteractive.bg_fill = pal.surface_bg;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
-    v.widgets.noninteractive.corner_radius = r;
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
-
-    v.widgets.inactive.bg_fill = if dark {
-        Color32::from_rgb(45, 45, 45)
-    } else {
-        Color32::from_rgb(255, 255, 255)
-    };
-    v.widgets.inactive.weak_bg_fill = v.widgets.inactive.bg_fill;
-    v.widgets.inactive.bg_stroke = egui::Stroke::new(
-        1.0_f32,
-        if dark {
-            Color32::from_rgb(64, 64, 64)
+    let inputs: Vec<PathBuf> = req.inputs.into_iter().map(PathBuf::from).collect();
+    let output = PathBuf::from(req.output_path.trim());
+    let opts = PackOptions {
+        tier,
+        encryption,
+        password: if encryption.is_encrypted() {
+            Some(Zeroizing::new(req.password))
         } else {
-            Color32::from_rgb(212, 212, 212)
+            None
         },
-    );
-    v.widgets.inactive.corner_radius = r;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
-
-    v.widgets.hovered.bg_fill = if dark {
-        Color32::from_rgb(56, 56, 56)
-    } else {
-        Color32::from_rgb(244, 244, 244)
-    };
-    v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(
-        1.0_f32,
-        if dark {
-            Color32::from_rgb(84, 84, 84)
+        scope_keys,
+        kdf_preset: if req.kdf_high {
+            KdfPreset::High
         } else {
-            Color32::from_rgb(184, 184, 184)
+            KdfPreset::Standard
         },
-    );
-    v.widgets.hovered.corner_radius = r;
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
-
-    v.widgets.active.bg_fill = if dark {
-        Color32::from_rgb(66, 66, 66)
-    } else {
-        Color32::from_rgb(232, 232, 232)
+        build_index: req.build_index,
+        ..Default::default()
     };
-    v.widgets.active.weak_bg_fill = v.widgets.active.bg_fill;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, pal.accent);
-    v.widgets.active.corner_radius = r;
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
 
-    v.widgets.open.bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, pal.accent);
-    v.widgets.open.corner_radius = r;
+    let split_bytes = match req.split_size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => Some(parse_volume_size(spec).map_err(CmdError::from_mizar)?),
+        None => None,
+    };
 
-    style.visuals = v;
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
-    ctx.set_style(style);
+    let title = format!("正在压缩打包 — {}", tier.display_name());
+    let on_prog = emit_progress_factory(app.clone(), title, Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        pack_paths_with_progress(&inputs, &output, &opts, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let final_output = if let Some(part_sz) = split_bytes {
+        let src_arc = stats.output_path.clone();
+        let sp_prog = emit_progress_factory(app, "智能切分分卷".to_string(), Instant::now());
+        let sp = tauri::async_runtime::spawn_blocking(move || {
+            split_archive_volumes_with_progress(&src_arc, part_sz, true, Some(&sp_prog))
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+        sp.part_paths
+            .first()
+            .cloned()
+            .unwrap_or(stats.output_path)
+    } else {
+        stats.output_path
+    };
+
+    Ok(PackResultDto {
+        output_path: final_output.to_string_lossy().into_owned(),
+        files_packed: stats.file_count,
+        raw_bytes: stats.raw_bytes,
+        archive_bytes: stats.archive_bytes,
+        deduplicated_refs: stats.deduplicated_refs,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
 }
+
+#[tauri::command]
+async fn quick_pack(
+    app: AppHandle,
+    tier: String,
+    target: String,
+) -> Result<PackResultDto, CmdError> {
+    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let target_pb = PathBuf::from(target.trim());
+    let parent = target_pb.parent().unwrap_or_else(|| Path::new("."));
+    let stem = if target_pb.is_dir() {
+        target_pb.file_name()
+    } else {
+        target_pb.file_stem().or_else(|| target_pb.file_name())
+    }
+    .and_then(|s| s.to_str())
+    .unwrap_or("archive");
+    let desired = parent.join(format!("{stem}.{}", parsed_tier.extension()));
+    let output = unique_output_path(&desired);
+
+    let opts = PackOptions {
+        tier: parsed_tier,
+        encryption: EncryptionMode::None,
+        password: None,
+        build_index: true,
+        ..Default::default()
+    };
+    let title = format!("右键快捷压缩 — {}", parsed_tier.display_name());
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        pack_paths_with_progress(&[target_pb], &output, &opts, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(PackResultDto {
+        output_path: stats.output_path.to_string_lossy().into_owned(),
+        files_packed: stats.file_count,
+        raw_bytes: stats.raw_bytes,
+        archive_bytes: stats.archive_bytes,
+        deduplicated_refs: stats.deduplicated_refs,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn quick_pack_legacy(
+    app: AppHandle,
+    format: String,
+    target: String,
+) -> Result<PackResultDto, CmdError> {
+    let fmt = LegacyFormat::parse(&format)
+        .ok_or_else(|| CmdError::plain(format!("不支持的传统归档格式：{format}")))?;
+    let target_pb = PathBuf::from(target.trim());
+    let parent = target_pb.parent().unwrap_or_else(|| Path::new("."));
+    let stem = if target_pb.is_dir() {
+        target_pb.file_name()
+    } else {
+        target_pb.file_stem().or_else(|| target_pb.file_name())
+    }
+    .and_then(|s| s.to_str())
+    .unwrap_or("archive");
+    let desired = parent.join(format!("{stem}.{}", fmt.extension()));
+    let output = unique_output_path(&desired);
+
+    let title = format!("右键快捷压缩 — 传统 {}", fmt.display_name());
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        pack_legacy_with_progress(&[target_pb], &output, fmt, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(PackResultDto {
+        output_path: stats.output_path.to_string_lossy().into_owned(),
+        files_packed: stats.file_count,
+        raw_bytes: stats.raw_bytes,
+        archive_bytes: stats.archive_bytes,
+        deduplicated_refs: 0,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn convert_legacy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tier: String,
+    input_path: Option<String>,
+) -> Result<PackResultDto, CmdError> {
+    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let (src_path, legacy_pw) = if let Some(p) = input_path {
+        (PathBuf::from(p), None)
+    } else {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref leg) = guard.legacy else {
+            return Err(CmdError::plain("当前未打开传统格式归档"));
+        };
+        (leg.path.clone(), leg.password.clone())
+    };
+
+    let stem = strip_archive_stem(&src_path);
+    let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
+    let desired = parent.join(format!("{stem}.{}", parsed_tier.extension()));
+    let out_path = unique_output_path(&desired);
+    let opts = PackOptions {
+        tier: parsed_tier,
+        encryption: EncryptionMode::None,
+        password: None,
+        build_index: true,
+        ..Default::default()
+    };
+
+    let title = format!("零临时文件流式转换 — {}", parsed_tier.display_name());
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        convert_legacy_to_mizar_with_progress(
+            &src_path,
+            &out_path,
+            legacy_pw.as_deref().map(|s| s.as_str()),
+            &opts,
+            Some(&on_prog),
+        )
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(PackResultDto {
+        output_path: stats.output_path.to_string_lossy().into_owned(),
+        files_packed: stats.file_count,
+        raw_bytes: stats.raw_bytes,
+        archive_bytes: stats.archive_bytes,
+        deduplicated_refs: stats.deduplicated_refs,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn extract_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ExtractRequest,
+) -> Result<ExtractResultDto, CmdError> {
+    // Mode 1: Quick extract launched from Explorer context menu
+    if let Some(qpath) = req.quick_archive {
+        let arc_pb = PathBuf::from(qpath);
+        let to_sub = req.quick_to_subfolder.unwrap_or(true);
+        let parent = arc_pb.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let dest = if to_sub {
+            unique_output_path(&parent.join(strip_archive_stem(&arc_pb)))
+        } else {
+            parent
+        };
+        let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let title = if to_sub {
+            "快捷解压到文件夹".to_string()
+        } else {
+            "快捷解压到当前位置".to_string()
+        };
+        let on_prog = emit_progress_factory(app, title, Instant::now());
+
+        let (stats, final_dest) = tauri::async_runtime::spawn_blocking(move || {
+            let opts = ExtractOptions::default();
+            if is_mizar_file(&arc_pb) {
+                let arc = MizarArchive::open(&arc_pb, pw_zero.as_deref().map(|s| s.as_str()))?;
+                let st = arc.extract_all_with_progress(&dest, &opts, Some(&on_prog))?;
+                Ok::<_, MizarError>((st, dest))
+            } else {
+                let st = extract_legacy_with_progress(
+                    &arc_pb,
+                    &dest,
+                    &opts,
+                    pw_zero.as_deref().map(|s| s.as_str()),
+                    Some(&on_prog),
+                )?;
+                Ok((st, dest))
+            }
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+
+        return Ok(ExtractResultDto {
+            dest_dir: final_dest.to_string_lossy().into_owned(),
+            files_extracted: stats.files_extracted,
+            bytes_extracted: stats.bytes_extracted,
+            elapsed_ms: stats.elapsed_ms as u64,
+        });
+    }
+
+    // Mode 2: Interactive extract of currently open archive
+    let dest_dir = match req.dest_dir {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d),
+        _ => {
+            let picked = pick_extract_dir().await;
+            let Some(d) = picked else {
+                return Err(CmdError {
+                    code: "CANCELLED",
+                    message: "已取消解压".to_string(),
+                });
+            };
+            PathBuf::from(d)
+        }
+    };
+
+    let (arc_opt, leg_opt) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.archive.clone(), guard.legacy.clone())
+    };
+
+    if let Some(leg) = leg_opt {
+        let title = format!("安全解压传统 {} 归档", leg.format.display_name());
+        let on_prog = emit_progress_factory(app, title, Instant::now());
+        let dest_clone = dest_dir.clone();
+        let stats = tauri::async_runtime::spawn_blocking(move || {
+            extract_legacy_with_progress(
+                &leg.path,
+                &dest_clone,
+                &ExtractOptions::default(),
+                leg.password.as_deref().map(|s| s.as_str()),
+                Some(&on_prog),
+            )
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+
+        return Ok(ExtractResultDto {
+            dest_dir: dest_dir.to_string_lossy().into_owned(),
+            files_extracted: stats.files_extracted,
+            bytes_extracted: stats.bytes_extracted,
+            elapsed_ms: stats.elapsed_ms as u64,
+        });
+    }
+
+    let Some(arc) = arc_opt else {
+        return Err(CmdError::plain("请先打开一个压缩包"));
+    };
+
+    let selected = req.selected_paths;
+    let title = if !selected.is_empty() {
+        format!("并行提取已选 {} 项", selected.len())
+    } else {
+        "并行解压全部文件".to_string()
+    };
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+    let dest_clone = dest_dir.clone();
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        let opts = ExtractOptions::default();
+        if selected.is_empty() {
+            arc.extract_all_with_progress(&dest_clone, &opts, Some(&on_prog))
+        } else {
+            arc.extract_selected_with_progress(&selected, &dest_clone, &opts, Some(&on_prog))
+        }
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(ExtractResultDto {
+        dest_dir: dest_dir.to_string_lossy().into_owned(),
+        files_extracted: stats.files_extracted,
+        bytes_extracted: stats.bytes_extracted,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn extract_single_file(
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> Result<String, CmdError> {
+    let default_name = Path::new(&archive_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extracted.bin")
+        .to_string();
+
+    let save_to = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("单文件秒抽另存为")
+            .set_file_name(&default_name)
+            .save_file()
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    let Some(save_to) = save_to else {
+        return Err(CmdError {
+            code: "CANCELLED",
+            message: "已取消保存".to_string(),
+        });
+    };
+
+    let (arc_opt, leg_opt) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.archive.clone(), guard.legacy.clone())
+    };
+
+    let out_path = save_to.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = if let Some(leg) = leg_opt {
+            read_legacy_file(
+                &leg.path,
+                &archive_path,
+                leg.password.as_deref().map(|s| s.as_str()),
+            )?
+        } else if let Some(arc) = arc_opt {
+            arc.read_file(&archive_path)?
+        } else {
+            return Err(MizarError::InvalidInput("当前未打开归档".to_string()));
+        };
+        std::fs::write(&out_path, data)?;
+        Ok::<_, MizarError>(())
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(save_to.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn append_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    inputs: Vec<String>,
+) -> Result<AppendResultDto, CmdError> {
+    if inputs.is_empty() {
+        return Err(CmdError::plain("未选择任何待追加的文件或文件夹"));
+    }
+    let (arc_path, pw) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.is_some() {
+            return Err(CmdError::plain("网络直读归档为只读视图，不支持尾部增量追加"));
+        }
+        let Some(ref p) = guard.archive_path else {
+            return Err(CmdError::plain("请先打开 Mizar 归档"));
+        };
+        if guard.archive.is_none() {
+            return Err(CmdError::plain("仅 Mizar 格式支持零重压增量追加"));
+        }
+        if is_split_volume_path(p) {
+            return Err(CmdError::plain("分卷归档暂不支持原地增量追加，请先合并为单包"));
+        }
+        (p.clone(), guard.archive_password.clone())
+    };
+
+    let file_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
+    let on_prog = emit_progress_factory(app, "尾部增量追加文件".to_string(), Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        append_paths_with_progress(
+            &arc_path,
+            &file_paths,
+            pw.as_deref().map(|s| s.as_str()),
+            Some(&on_prog),
+        )
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(AppendResultDto {
+        archive_path: stats.archive_path.to_string_lossy().into_owned(),
+        new_version: stats.new_version,
+        files_added: stats.files_added,
+        files_modified: stats.files_modified,
+        files_unchanged: stats.files_unchanged,
+        bytes_appended: stats.bytes_appended,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn remove_selected(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    targets: Vec<String>,
+) -> Result<RemoveResultDto, CmdError> {
+    if targets.is_empty() {
+        return Err(CmdError::plain("请先勾选要移除的文件或文件夹"));
+    }
+    let (arc_path, pw) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.is_some() {
+            return Err(CmdError::plain("网络直读归档为只读视图，不支持增量移除"));
+        }
+        let Some(ref p) = guard.archive_path else {
+            return Err(CmdError::plain("请先打开 Mizar 归档"));
+        };
+        if guard.archive.is_none() {
+            return Err(CmdError::plain("仅 Mizar 格式支持增量移除"));
+        }
+        if is_split_volume_path(p) {
+            return Err(CmdError::plain("分卷归档暂不支持原地增量移除，请先合并为单包"));
+        }
+        (p.clone(), guard.archive_password.clone())
+    };
+
+    let on_prog = emit_progress_factory(app, "尾部增量移除所选条目".to_string(), Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        remove_paths_with_progress(
+            &arc_path,
+            &targets,
+            pw.as_deref().map(|s| s.as_str()),
+            Some(&on_prog),
+        )
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(RemoveResultDto {
+        archive_path: stats.archive_path.to_string_lossy().into_owned(),
+        new_version: stats.new_version,
+        files_removed: stats.files_removed,
+        files_remaining: stats.files_remaining,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+fn list_snapshots(state: State<'_, AppState>) -> Result<SnapshotListDto, CmdError> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ref arc) = guard.latest_archive else {
+        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+    };
+    let snaps = arc
+        .list_snapshots()
+        .map_err(CmdError::from_mizar)?
+        .into_iter()
+        .map(|s| SnapshotDto {
+            version: s.version,
+            file_count: s.file_count,
+            raw_bytes: s.raw_bytes,
+            chunk_count: s.chunk_count,
+        })
+        .collect();
+    Ok(SnapshotListDto {
+        snapshots: snaps,
+        active_version: guard.active_version,
+    })
+}
+
+#[tauri::command]
+fn diff_snapshots(
+    state: State<'_, AppState>,
+    from_ver: usize,
+    to_ver: usize,
+) -> Result<Vec<DiffEntryDto>, CmdError> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ref arc) = guard.latest_archive else {
+        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+    };
+    let diffs = arc
+        .diff_snapshots(from_ver, to_ver)
+        .map_err(CmdError::from_mizar)?
+        .into_iter()
+        .map(|d| DiffEntryDto {
+            kind: match d.kind {
+                DiffKind::Added => "added",
+                DiffKind::Modified => "modified",
+                DiffKind::Removed => "removed",
+            },
+            path: d.path,
+            old_size: d.old_size,
+            new_size: d.new_size,
+        })
+        .collect();
+    Ok(diffs)
+}
+
+#[tauri::command]
+fn switch_snapshot(
+    state: State<'_, AppState>,
+    version: usize,
+) -> Result<ArchivePayload, CmdError> {
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(latest) = guard.latest_archive.clone() else {
+        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+    };
+    let (display_path, display_name) = if let Some(ref url) = guard.remote_url {
+        (url.clone(), remote_display_name(url))
+    } else {
+        let p = guard
+            .archive_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("archive.mzb"));
+        let n = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+        (p.to_string_lossy().into_owned(), n)
+    };
+    let total = guard.total_snapshots;
+    guard.unmount_if_active();
+
+    if version >= total {
+        guard.archive = Some(latest.clone());
+        guard.active_version = total;
+        Ok(build_mizar_payload_named(
+            display_path,
+            display_name,
+            &latest,
+            total,
+            total,
+            true,
+        ))
+    } else {
+        let hist = Arc::new(latest.open_snapshot(version).map_err(CmdError::from_mizar)?);
+        guard.archive = Some(hist.clone());
+        guard.active_version = version;
+        Ok(build_mizar_payload_named(
+            display_path,
+            display_name,
+            &hist,
+            version,
+            total,
+            false,
+        ))
+    }
+}
+
+#[tauri::command]
+async fn compact_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CompactResultDto, CmdError> {
+    // Release open file handles before atomic replacement on Windows!
+    let (arc_path, pw) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.is_some() {
+            return Err(CmdError::plain("网络直读归档为只读视图，不支持整理瘦身"));
+        }
+        let Some(p) = guard.archive_path.clone() else {
+            return Err(CmdError::plain("当前未打开 Mizar 归档"));
+        };
+        if is_split_volume_path(&p) {
+            return Err(CmdError::plain("分卷归档请先合并为单包后再整理瘦身"));
+        }
+        guard.unmount_if_active();
+        guard.archive = None;
+        guard.latest_archive = None;
+        (p, guard.archive_password.clone())
+    };
+
+    let p_clone = arc_path.clone();
+    let pw_clone = pw.clone();
+    let on_prog = emit_progress_factory(app, "整理瘦身并回收空间".to_string(), Instant::now());
+
+    let compact_res = tauri::async_runtime::spawn_blocking(move || {
+        compact_archive_with_progress(&p_clone, pw_clone.as_deref().map(|s| s.as_str()), Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    // Reopen archive whether compact succeeded or failed
+    let p_reopen = arc_path.clone();
+    let pw_reopen = pw.clone();
+    let reopened = tauri::async_runtime::spawn_blocking(move || {
+        let arc = MizarArchive::open(&p_reopen, pw_reopen.as_deref().map(|s| s.as_str()))?;
+        let snaps = arc.list_snapshots().map(|s| s.len()).unwrap_or(1);
+        Ok::<_, MizarError>((Arc::new(arc), snaps))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    if let Ok((ref arc, snaps)) = reopened {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_archive = Some(arc.clone());
+        guard.archive = Some(arc.clone());
+        guard.active_version = snaps;
+        guard.total_snapshots = snaps;
+    }
+
+    let stats = compact_res.map_err(CmdError::from_mizar)?;
+    let (arc, snaps) = reopened.map_err(CmdError::from_mizar)?;
+    let payload = build_mizar_payload(&arc_path, &arc, snaps, snaps, true);
+
+    Ok(CompactResultDto {
+        old_archive_bytes: stats.old_archive_bytes,
+        new_archive_bytes: stats.new_archive_bytes,
+        bytes_reclaimed: stats.bytes_reclaimed,
+        chunks_kept_raw: stats.chunks_kept_raw,
+        chunks_repacked: stats.chunks_repacked,
+        chunks_dropped: stats.chunks_dropped,
+        elapsed_ms: stats.elapsed_ms as u64,
+        archive: payload,
+    })
+}
+
+#[tauri::command]
+async fn verify_archive(state: State<'_, AppState>) -> Result<VerifyResultDto, CmdError> {
+    let arc = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.archive.clone()
+    };
+    let Some(arc) = arc else {
+        return Err(CmdError::plain("请先打开 Mizar 归档"));
+    };
+    let report = tauri::async_runtime::spawn_blocking(move || arc.verify())
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+
+    Ok(VerifyResultDto {
+        chunks_checked: report.chunks_checked,
+        files_checked: report.files_checked,
+        tier: report.tier.display_name().to_string(),
+        encryption: encryption_display(report.encryption),
+        elapsed_ms: report.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn search_archive(
+    state: State<'_, AppState>,
+    query: String,
+    regex: bool,
+    case_insensitive: bool,
+) -> Result<SearchReportDto, CmdError> {
+    let arc = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.archive.clone()
+    };
+    let Some(arc) = arc else {
+        return Err(CmdError::plain("仅 Mizar 归档支持免解压全文检索"));
+    };
+    let q_clone = query.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let opts = SearchOptions {
+            regex,
+            case_insensitive,
+            max_matches: Some(2000),
+        };
+        arc.search(&q_clone, &opts)
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let hits = report
+        .hits
+        .into_iter()
+        .map(|h| SearchHitDto {
+            file_kind: classify_file_kind(&h.path, true),
+            is_native_doc: is_native_office_or_pdf(&h.path),
+            path: h.path,
+            line_number: h.line_number,
+            line_text: h.line_text,
+        })
+        .collect();
+
+    Ok(SearchReportDto {
+        query,
+        used_index: report.used_index,
+        candidate_chunks: report.candidate_chunks,
+        total_chunks: report.total_chunks,
+        elapsed_us: report.elapsed_us as u64,
+        hits,
+    })
+}
+
+#[tauri::command]
+async fn preview_text(
+    state: State<'_, AppState>,
+    archive_path: String,
+    highlight_line: Option<usize>,
+) -> Result<TextPreviewDto, CmdError> {
+    const PREVIEW_MAX_BYTES: usize = 512 * 1024;
+    let (arc_opt, leg_opt) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.archive.clone(), guard.legacy.clone())
+    };
+    let ap = archive_path.clone();
+    let (bytes, total_size) = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(leg) = leg_opt {
+            read_legacy_file_prefix(
+                &leg.path,
+                &ap,
+                leg.password.as_deref().map(|s| s.as_str()),
+                PREVIEW_MAX_BYTES,
+            )
+        } else if let Some(arc) = arc_opt {
+            arc.read_file_prefix(&ap, PREVIEW_MAX_BYTES)
+        } else {
+            Err(MizarError::InvalidInput("当前未打开归档".to_string()))
+        }
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let truncated = total_size > bytes.len() as u64;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+
+    Ok(TextPreviewDto {
+        path: archive_path,
+        lines,
+        total_size,
+        truncated,
+        highlight_line,
+    })
+}
+
+#[tauri::command]
+async fn preview_image(
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> Result<ImagePreviewDto, CmdError> {
+    const MAX_IMG_BYTES: usize = 32 * 1024 * 1024;
+    let (arc_opt, leg_opt) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.archive.clone(), guard.legacy.clone())
+    };
+    let ap = archive_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = if let Some(leg) = leg_opt {
+            read_legacy_file(&leg.path, &ap, leg.password.as_deref().map(|s| s.as_str()))
+                .map_err(CmdError::from_mizar)?
+        } else if let Some(arc) = arc_opt {
+            arc.read_file(&ap).map_err(CmdError::from_mizar)?
+        } else {
+            return Err(CmdError::plain("当前未打开归档"));
+        };
+        if bytes.len() > MAX_IMG_BYTES {
+            return Err(CmdError::plain(
+                "图片超过 32 MiB 内存无痕看图上限，请双击调用本机看图软件或单独提取",
+            ));
+        }
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| CmdError::plain(format!("图片解码失败：{e}")))?;
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
+            return Err(CmdError::plain("图片分辨率异常，已安全拦截"));
+        }
+
+        let ext = ap.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let (mime, payload_bytes) = match ext.as_str() {
+            "png" => ("image/png", bytes.as_slice()),
+            "jpg" | "jpeg" => ("image/jpeg", bytes.as_slice()),
+            "webp" => ("image/webp", bytes.as_slice()),
+            "gif" => ("image/gif", bytes.as_slice()),
+            "bmp" => ("image/bmp", bytes.as_slice()),
+            "ico" => ("image/x-icon", bytes.as_slice()),
+            _ => ("image/png", bytes.as_slice()),
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload_bytes);
+        Ok(ImagePreviewDto {
+            path: ap,
+            data_uri: format!("data:{mime};base64,{b64}"),
+            width: w,
+            height: h,
+            file_bytes: bytes.len(),
+        })
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+}
+
+#[tauri::command]
+async fn open_native(
+    state: State<'_, AppState>,
+    archive_path: String,
+) -> Result<String, CmdError> {
+    let (arc_opt, leg_opt, sandbox_root, seq) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ephemeral_seq = guard.ephemeral_seq.wrapping_add(1);
+        (
+            guard.archive.clone(),
+            guard.legacy.clone(),
+            guard.ephemeral_root.clone(),
+            guard.ephemeral_seq,
+        )
+    };
+
+    let ap = archive_path.clone();
+    let temp_file = tauri::async_runtime::spawn_blocking(move || {
+        let bytes = if let Some(leg) = leg_opt {
+            read_legacy_file(&leg.path, &ap, leg.password.as_deref().map(|s| s.as_str()))
+                .map_err(CmdError::from_mizar)?
+        } else if let Some(arc) = arc_opt {
+            arc.read_file(&ap).map_err(CmdError::from_mizar)?
+        } else {
+            return Err(CmdError::plain("当前未打开归档"));
+        };
+        write_and_launch_ephemeral(&sandbox_root, seq, &ap, &bytes).map_err(CmdError::plain)
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))??;
+
+    if let Ok(mut guard) = state.session.lock() {
+        guard.ephemeral_files.push(temp_file);
+    }
+    Ok(archive_path)
+}
+
+fn write_and_launch_ephemeral(
+    sandbox_root: &Path,
+    seq: u64,
+    archive_path: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let raw_name = archive_path.rsplit('/').next().unwrap_or("preview_file");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe_name = safe_name.trim().trim_matches('.').to_string();
+    let final_name = if safe_name.is_empty() {
+        format!("file_{seq}.bin")
+    } else {
+        safe_name
+    };
+    let slot_dir = sandbox_root.join(format!("{seq}"));
+    std::fs::create_dir_all(&slot_dir).map_err(|e| format!("创建临时沙箱目录失败：{e}"))?;
+    let temp_file = slot_dir.join(final_name);
+    std::fs::write(&temp_file, bytes).map_err(|e| format!("写入临时查看文件失败：{e}"))?;
+    open_with_os_default(&temp_file)?;
+    Ok(temp_file)
+}
+
+#[cfg(windows)]
+fn open_with_os_default(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    let com_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let should_uninit = com_hr == 0 || com_hr == 1;
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("系统未找到该文件类型的默认关联软件（错误码 {rc}）"))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_with_os_default(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd = "xdg-open";
+    std::process::Command::new(cmd)
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("调用本机默认程序失败：{e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
+fn sweep_stale_ephemeral_roots() {
+    let my_pid = std::process::id();
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = std::fs::read_dir(&temp) {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(pid_str) = name_str.strip_prefix("mizar-view-") else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid != my_pid && !is_process_alive(pid) {
+                let _ = std::fs::remove_dir_all(ent.path());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn schedule_delete_on_reboot(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
+    let file_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MoveFileExW(file_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+#[cfg(not(windows))]
+fn schedule_delete_on_reboot(_path: &Path) {}
 
 fn is_preview_pane_registered() -> bool {
     #[cfg(windows)]
@@ -3336,6 +2644,13 @@ fn unique_output_path(desired: &Path) -> PathBuf {
 }
 
 fn strip_archive_stem(path: &Path) -> String {
+    if let Some((base, _, _)) = parse_split_volume_path(path) {
+        return base
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+    }
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -3352,23 +2667,608 @@ fn strip_archive_stem(path: &Path) -> String {
 }
 
 fn is_mizar_file(path: &Path) -> bool {
+    if is_split_volume_path(path) {
+        return true;
+    }
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mzf" | "mzb" | "mzx"))
         .unwrap_or(false)
 }
 
-fn format_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = n as f64;
-    let mut idx = 0;
-    while v >= 1024.0 && idx < UNITS.len() - 1 {
-        v /= 1024.0;
-        idx += 1;
+#[tauri::command]
+async fn split_current_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    size_spec: String,
+    keep_original: bool,
+) -> Result<SplitResultDto, CmdError> {
+    let part_sz = parse_volume_size(&size_spec).map_err(CmdError::from_mizar)?;
+    let (arc_path, cached_pw) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.is_some() {
+            return Err(CmdError::plain("网络直读归档不支持本地切分分卷"));
+        }
+        let Some(p) = guard.archive_path.clone() else {
+            return Err(CmdError::plain("请先打开一个本地 Mizar 归档"));
+        };
+        if is_split_volume_path(&p) {
+            return Err(CmdError::plain("当前归档已经是分卷格式"));
+        }
+        if !keep_original {
+            guard.unmount_if_active();
+            guard.archive = None;
+            guard.latest_archive = None;
+        }
+        (p, guard.archive_password.clone())
+    };
+    let on_prog = emit_progress_factory(app, "智能切分分卷".to_string(), Instant::now());
+    let p_split = arc_path.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        split_archive_volumes_with_progress(&p_split, part_sz, !keep_original, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    let st = match res {
+        Ok(s) => s,
+        Err(e) => {
+            if !keep_original && arc_path.exists() {
+                let p_re = arc_path.clone();
+                if let Ok(Ok((arc, snaps))) = tauri::async_runtime::spawn_blocking(move || {
+                    let a = MizarArchive::open(&p_re, cached_pw.as_deref().map(|s| s.as_str()))?;
+                    let s = a.list_snapshots().map(|v| v.len()).unwrap_or(1);
+                    Ok::<_, MizarError>((Arc::new(a), s))
+                })
+                .await
+                {
+                    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.latest_archive = Some(arc.clone());
+                    guard.archive = Some(arc);
+                    guard.active_version = snaps;
+                    guard.total_snapshots = snaps;
+                }
+            }
+            return Err(CmdError::from_mizar(e));
+        }
+    };
+
+    Ok(SplitResultDto {
+        part_paths: st
+            .part_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        total_bytes: st.total_bytes,
+        part_size: st.part_size,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn merge_volume_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    part_path: Option<String>,
+) -> Result<MergeResultDto, CmdError> {
+    let target_part = match part_path.filter(|s| !s.trim().is_empty()) {
+        Some(s) => PathBuf::from(s),
+        None => {
+            let open_part = {
+                let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .archive_path
+                    .clone()
+                    .filter(|p| is_split_volume_path(p))
+            };
+            match open_part {
+                Some(p) => p,
+                None => {
+                    let picked = tauri::async_runtime::spawn_blocking(|| {
+                        rfd::FileDialog::new()
+                            .set_title("选择任意分卷文件（如 *.part001.mzb 或 *.mzb.001）")
+                            .add_filter(
+                                "Mizar 分卷文件 (*.part001.mzf/.mzb/.mzx, *.001)",
+                                &["mzf", "mzb", "mzx", "001", "002", "003"],
+                            )
+                            .add_filter("所有文件", &["*"])
+                            .pick_file()
+                    })
+                    .await
+                    .map_err(|e| CmdError::plain(e.to_string()))?;
+                    let Some(p) = picked else {
+                        return Err(CmdError {
+                            code: "CANCELLED",
+                            message: "已取消合卷".to_string(),
+                        });
+                    };
+                    p
+                }
+            }
+        }
+    };
+
+    let on_prog = emit_progress_factory(app, "合并分卷归档".to_string(), Instant::now());
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        merge_archive_volumes_with_progress(&target_part, None, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(MergeResultDto {
+        output_path: st.output_path.to_string_lossy().into_owned(),
+        parts_merged: st.parts_merged,
+        total_bytes: st.total_bytes,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn change_archive_password(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    old_password: Option<String>,
+    new_password: String,
+) -> Result<RekeyResultDto, CmdError> {
+    let (arc_path, old_pw, cached_pw) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.remote_url.is_some() {
+            return Err(CmdError::plain("网络直读归档不支持远程改密"));
+        }
+        let Some(p) = guard.archive_path.clone() else {
+            return Err(CmdError::plain("请先打开一个本地加密归档"));
+        };
+        if is_split_volume_path(&p) {
+            return Err(CmdError::plain("分卷归档请先合卷后再修改密码"));
+        }
+        let pw = old_password
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new)
+            .or_else(|| guard.archive_password.clone())
+            .ok_or_else(|| CmdError::plain("请输入原密码"))?;
+        let cached = guard.archive_password.clone();
+        guard.unmount_if_active();
+        guard.archive = None;
+        guard.latest_archive = None;
+        (p, pw, cached)
+    };
+
+    let new_pw = Zeroizing::new(new_password);
+    let p_clone = arc_path.clone();
+    let new_pw_clone = new_pw.clone();
+    let on_prog = emit_progress_factory(app, "极速更换密码".to_string(), Instant::now());
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        change_archive_password_with_progress(&p_clone, &old_pw, &new_pw_clone, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?;
+
+    let st = match res {
+        Ok(s) => s,
+        Err(e) => {
+            // Restore the previously open archive handle so the session stays intact.
+            let p_re = arc_path.clone();
+            if let Ok(Ok((arc, snaps))) = tauri::async_runtime::spawn_blocking(move || {
+                let a = MizarArchive::open(&p_re, cached_pw.as_deref().map(|s| s.as_str()))?;
+                let s = a.list_snapshots().map(|v| v.len()).unwrap_or(1);
+                Ok::<_, MizarError>((Arc::new(a), s))
+            })
+            .await
+            {
+                let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+                guard.latest_archive = Some(arc.clone());
+                guard.archive = Some(arc);
+                guard.active_version = snaps;
+                guard.total_snapshots = snaps;
+            }
+            return Err(CmdError::from_mizar(e));
+        }
+    };
+
+    // Reopen seamlessly with the new password!
+    let p_reopen = arc_path.clone();
+    let npw_reopen = new_pw.clone();
+    if let Ok(Ok((arc, snaps))) = tauri::async_runtime::spawn_blocking(move || {
+        let a = MizarArchive::open(&p_reopen, Some(&npw_reopen))?;
+        let s = a.list_snapshots().map(|v| v.len()).unwrap_or(1);
+        Ok::<_, MizarError>((Arc::new(a), s))
+    })
+    .await
+    {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest_archive = Some(arc.clone());
+        guard.archive = Some(arc);
+        guard.archive_password = Some(new_pw);
+        guard.active_version = snaps;
+        guard.total_snapshots = snaps;
     }
-    if idx == 0 {
-        format!("{n} B")
+
+    Ok(RekeyResultDto {
+        zero_data_rewrite: st.zero_data_rewrite,
+        slot_count: st.slot_count,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+fn resolve_local_master_pw(
+    state: &State<'_, AppState>,
+    explicit: Option<String>,
+) -> Result<(PathBuf, Zeroizing<String>), CmdError> {
+    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.remote_url.is_some() {
+        return Err(CmdError::plain("网络直读归档不支持远程修改钥匙环"));
+    }
+    let Some(p) = guard.archive_path.clone() else {
+        return Err(CmdError::plain("请先打开一个本地多密码分权限归档"));
+    };
+    if is_split_volume_path(&p) {
+        return Err(CmdError::plain("分卷归档请先合卷后再管理钥匙环"));
+    }
+    let pw = explicit
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new)
+        .or_else(|| guard.archive_password.clone())
+        .ok_or_else(|| CmdError::plain("需要管理员主密码才能管理钥匙环"))?;
+    Ok((p, pw))
+}
+
+#[tauri::command]
+async fn list_archive_keys(
+    state: State<'_, AppState>,
+    master_password: Option<String>,
+) -> Result<KeyRingOverviewDto, CmdError> {
+    let (p, pw) = resolve_local_master_pw(&state, master_password)?;
+    let ov = tauri::async_runtime::spawn_blocking(move || list_multi_scope_keys(&p, &pw))
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+    Ok(KeyRingOverviewDto {
+        slots: ov
+            .slots
+            .into_iter()
+            .map(|s| KeySlotSummaryDto {
+                slot_id: s.slot_id,
+                label: s.label,
+                is_master: s.is_master,
+                scopes: s.scopes,
+            })
+            .collect(),
+        compartments: ov
+            .compartments
+            .into_iter()
+            .map(|c| CompartmentOverviewDto {
+                domain_id: c.domain_id,
+                file_count: c.file_count,
+                top_prefixes: c.top_prefixes,
+                display_scopes: c.display_scopes,
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+async fn add_archive_key(
+    state: State<'_, AppState>,
+    master_password: Option<String>,
+    label: String,
+    password: String,
+    scopes: Option<Vec<String>>,
+    domain_ids: Option<Vec<u32>>,
+) -> Result<RekeyResultDto, CmdError> {
+    let (p, mpw) = resolve_local_master_pw(&state, master_password)?;
+    let st = if let Some(dids) = domain_ids.filter(|v| !v.is_empty()) {
+        let pw_z = Zeroizing::new(password);
+        tauri::async_runtime::spawn_blocking(move || {
+            add_multi_scope_key_by_domains(&p, &mpw, label, pw_z, &dids)
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?
     } else {
-        format!("{v:.2} {}", UNITS[idx])
+        let spec = ScopeKeySpec {
+            label,
+            password: Zeroizing::new(password),
+            scopes: scopes.unwrap_or_default(),
+        };
+        tauri::async_runtime::spawn_blocking(move || add_multi_scope_key(&p, &mpw, spec))
+            .await
+            .map_err(|e| CmdError::plain(e.to_string()))?
+            .map_err(CmdError::from_mizar)?
+    };
+    Ok(RekeyResultDto {
+        zero_data_rewrite: st.zero_data_rewrite,
+        slot_count: st.slot_count,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn revoke_archive_key(
+    state: State<'_, AppState>,
+    master_password: Option<String>,
+    slot_id: u16,
+) -> Result<RekeyResultDto, CmdError> {
+    let (p, mpw) = resolve_local_master_pw(&state, master_password)?;
+    let st = tauri::async_runtime::spawn_blocking(move || revoke_multi_scope_key(&p, &mpw, slot_id))
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+    Ok(RekeyResultDto {
+        zero_data_rewrite: st.zero_data_rewrite,
+        slot_count: st.slot_count,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn reset_archive_key_password(
+    state: State<'_, AppState>,
+    master_password: Option<String>,
+    slot_id: u16,
+    new_password: String,
+) -> Result<RekeyResultDto, CmdError> {
+    let (p, mpw) = resolve_local_master_pw(&state, master_password)?;
+    let npw = Zeroizing::new(new_password);
+    let st = tauri::async_runtime::spawn_blocking(move || {
+        reset_multi_scope_key_password(&p, &mpw, slot_id, &npw)
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+    Ok(RekeyResultDto {
+        zero_data_rewrite: st.zero_data_rewrite,
+        slot_count: st.slot_count,
+        elapsed_ms: st.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
+async fn multi_search_archives(
+    targets: Vec<String>,
+    query: String,
+    regex: bool,
+    case_insensitive: bool,
+    recursive: bool,
+    passwords: Vec<String>,
+) -> Result<MultiSearchReportDto, CmdError> {
+    let paths: Vec<PathBuf> = targets
+        .into_iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+        .collect();
+    if paths.is_empty() {
+        return Err(CmdError::plain("请先选择至少一个包含 Mizar 归档的文件夹或压缩包"));
     }
+    let q_clone = query.clone();
+    let opts = MultiSearchOptions {
+        regex,
+        case_insensitive,
+        recursive,
+        max_matches: Some(2000),
+        passwords: passwords
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new)
+            .collect(),
+    };
+    let rep = tauri::async_runtime::spawn_blocking(move || {
+        search_multiple_archives(&paths, &q_clone, &opts)
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let hits = rep
+        .hits
+        .into_iter()
+        .map(|h| MultiArchiveHitDto {
+            file_kind: classify_file_kind(&h.path, true),
+            is_native_doc: is_native_office_or_pdf(&h.path),
+            archive_path: h.archive_path.to_string_lossy().into_owned(),
+            archive_name: h.archive_name,
+            path: h.path,
+            line_number: h.line_number,
+            line_text: h.line_text,
+        })
+        .collect();
+
+    Ok(MultiSearchReportDto {
+        query,
+        archives_discovered: rep.archives_discovered,
+        archives_searched: rep.archives_searched,
+        archives_matched: rep.archives_matched,
+        archives_skipped_locked: rep.archives_skipped_locked,
+        candidate_chunks: rep.candidate_chunks,
+        total_chunks: rep.total_chunks,
+        elapsed_ms: rep.elapsed_ms as u64,
+        hits,
+    })
+}
+
+#[tauri::command]
+fn list_free_drives() -> Vec<String> {
+    list_free_drive_letters()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
+#[tauri::command]
+async fn mount_current_archive(
+    state: State<'_, AppState>,
+    drive_letter: Option<String>,
+) -> Result<MountInfoDto, CmdError> {
+    let (arc, label) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.unmount_if_active();
+        let Some(arc) = guard.archive.clone() else {
+            return Err(CmdError::plain("请先打开一个 Mizar 归档"));
+        };
+        let lbl = if let Some(ref url) = guard.remote_url {
+            remote_display_name(url)
+        } else {
+            guard
+                .archive_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("archive.mzb")
+                .to_string()
+        };
+        (arc, lbl)
+    };
+
+    let pref = drive_letter
+        .as_deref()
+        .and_then(|s| s.trim().chars().next())
+        .filter(|c| c.is_ascii_alphabetic());
+
+    let mounted = tauri::async_runtime::spawn_blocking(move || {
+        mount_archive_drive(arc, &label, pref)
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    let info = mounted.info().clone();
+    let dto = MountInfoDto {
+        drive_letter: info.drive_letter.to_string(),
+        drive_root: info.drive_root.clone(),
+        file_count: info.file_count,
+        archive_label: info.archive_label.clone(),
+    };
+    {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mounted = Some(mounted);
+    }
+    let _ = open_with_os_default(Path::new(&dto.drive_root));
+    Ok(dto)
+}
+
+#[tauri::command]
+async fn unmount_current_archive(state: State<'_, AppState>) -> Result<(), CmdError> {
+    let mounted_opt = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mounted.take()
+    };
+    if let Some(mut m) = mounted_opt {
+        tauri::async_runtime::spawn_blocking(move || m.unmount())
+            .await
+            .map_err(|e| CmdError::plain(e.to_string()))?
+            .map_err(CmdError::from_mizar)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_drive_in_explorer(drive_root: String) -> Result<(), CmdError> {
+    open_with_os_default(Path::new(&drive_root)).map_err(CmdError::plain)
+}
+
+fn main() {
+    sweep_stale_ephemeral_roots();
+    sweep_stale_mounts();
+    let startup = parse_startup_payload();
+
+    let app = tauri::Builder::default()
+        .manage(AppState::new(startup))
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(dd) = event {
+                match dd {
+                    DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
+                        let _ = window.emit(
+                            "mizar-drag-drop",
+                            DragDropPayload {
+                                kind: "over",
+                                paths: Vec::new(),
+                            },
+                        );
+                    }
+                    DragDropEvent::Leave => {
+                        let _ = window.emit(
+                            "mizar-drag-drop",
+                            DragDropPayload {
+                                kind: "leave",
+                                paths: Vec::new(),
+                            },
+                        );
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        let list = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        let _ = window.emit(
+                            "mizar-drag-drop",
+                            DragDropPayload {
+                                kind: "drop",
+                                paths: list,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_init_state,
+            set_window_theme,
+            toggle_preview_pane,
+            pick_open_archive,
+            pick_pack_files,
+            pick_pack_folder,
+            pick_save_archive,
+            pick_extract_dir,
+            default_pack_output,
+            sync_output_tier_ext,
+            is_supported_archive_path,
+            preview_pack_scope_candidates,
+            pick_scope_targets,
+            open_archive,
+            open_remote_archive,
+            get_remote_stats,
+            reload_archive,
+            get_archive_info,
+            pack_archive,
+            quick_pack,
+            quick_pack_legacy,
+            convert_legacy,
+            extract_archive,
+            extract_single_file,
+            append_files,
+            remove_selected,
+            list_snapshots,
+            diff_snapshots,
+            switch_snapshot,
+            compact_archive,
+            verify_archive,
+            search_archive,
+            preview_text,
+            preview_image,
+            open_native,
+            split_current_archive,
+            merge_volume_archive,
+            change_archive_password,
+            list_archive_keys,
+            add_archive_key,
+            revoke_archive_key,
+            reset_archive_key_password,
+            multi_search_archives,
+            list_free_drives,
+            mount_current_archive,
+            unmount_current_archive,
+            open_drive_in_explorer,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build Mizar Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.cleanup();
+            }
+        }
+    });
 }

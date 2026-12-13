@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mizar 开阳星</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Row 1: Win11 Borderless Command Bar -->
+    <header id="command-bar" class="command-bar"></header>
+
+    <!-- Row 2: Address Breadcrumb + Integrated Zero-Extract Search Bar -->
+    <div id="nav-bar" class="nav-bar hidden"></div>
+
+    <!-- Row 3: Main Workspace (Sidebar Tree + File/Search Area OR Welcome View) -->
+    <main id="workspace" class="workspace"></main>
+
+    <!-- Row 4: Compact Win11 Status Bar -->
+    <footer id="status-bar" class="status-bar">
+      <div id="status-left" class="status-left">就绪</div>
+      <div id="status-right" class="status-right mono"></div>
+    </footer>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <div class="drop-icon" id="drop-icon"></div>
+      <div class="drop-title">松开鼠标以打开或新建压缩</div>
+      <div class="drop-sub">拖入单个归档文件将直接打开；拖入其他文件或文件夹将进入新建压缩</div>
+    </div>
+  </div>
+
+  <!-- Native-Style Context Menu -->
+  <div id="context-menu" class="context-menu hidden" role="menu"></div>
+
+  <!-- Modal Layer -->
+  <div id="modal-backdrop" class="modal-backdrop hidden"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

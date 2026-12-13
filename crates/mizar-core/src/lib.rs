@@ -1,6 +1,38 @@
+pub mod doc_extract;
 pub mod legacy;
+pub mod mount;
+pub mod multi_search;
+pub mod rekey;
+#[cfg(feature = "remote")]
+pub mod remote;
+pub mod volumes;
 
-use std::collections::{BTreeSet, HashMap};
+pub use doc_extract::{
+    detect_rich_doc, extract_document_text, is_image_file, is_native_office_or_pdf,
+    is_rich_document, RichDocKind, MAX_RICH_DOC_BYTES,
+};
+pub use mount::{
+    list_free_drive_letters, mount_archive_drive, sweep_stale_mounts, MountInfo, MountedDrive,
+};
+pub use multi_search::{
+    discover_mizar_archives, search_multiple_archives, MultiArchiveHit, MultiSearchOptions,
+    MultiSearchReport,
+};
+pub use rekey::{
+    add_multi_scope_key, add_multi_scope_key_by_domains, change_archive_password_with_progress,
+    list_multi_scope_keys, reset_multi_scope_key_password, revoke_multi_scope_key,
+    CompartmentOverview, KeyRingOverview, RekeyStats,
+};
+#[cfg(feature = "remote")]
+pub use remote::{is_http_url, HttpArchiveReader, RemoteAuth, RemoteOptions};
+pub use volumes::{
+    discover_volume_parts, is_first_split_volume_path, is_split_volume_path,
+    merge_archive_volumes_with_progress, parse_split_volume_path, parse_volume_size,
+    split_archive_volumes_with_progress, MergeStats, SplitStats, SplitVolumeArchiveReader,
+    MIN_SPLIT_VOLUME_BYTES,
+};
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,15 +45,18 @@ use mizar_chunk::{
     decompress_section_block, fastcdc_split, hash_blake3, is_file_effectively_incompressible,
     is_incompressible_extension, is_likely_text, is_native_executable, ChunkError,
 };
-use mizar_crypto::{generate_salt, CryptoError, KdfParams, KdfPreset, MasterKeys};
+use mizar_crypto::{
+    generate_random_key, generate_salt, CryptoError, KdfParams, KdfPreset, MasterKeys, SlotWrapKey,
+};
 use mizar_format::path_safety::{
     normalize_archive_path, safe_join_extract_path, verify_no_symlink_escape,
 };
 use mizar_format::{
-    decode_chunk_table, encode_chunk_table, ChunkEntry, Codec, EncryptionMode, FileEntry,
-    FileExtent, FileHeader, FormatError, IndexBucketRef, IndexDirectory, Manifest, SectionEnvelope,
-    SectionType, SnapshotFooter, Tier, FLAG_HAS_SEARCH_INDEX, FOOTER_SIZE, FORMAT_VERSION_MAJOR,
-    FORMAT_VERSION_MINOR, HEADER_SIZE, SECTION_ENVELOPE_SIZE,
+    decode_chunk_table, encode_chunk_table, ChunkEntry, Codec, CompartmentGrant, EncryptionMode,
+    FileEntry, FileExtent, FileHeader, FormatError, IndexBucketRef, IndexDirectory, KeyGrant,
+    KeyRing, KeySlot, KeySlotSummary, Manifest, SectionEnvelope, SectionType, SnapshotFooter, Tier,
+    FLAG_HAS_SEARCH_INDEX, FOOTER_SIZE, FORMAT_VERSION_MAJOR, FORMAT_VERSION_MINOR, HEADER_SIZE,
+    SECTION_ENVELOPE_SIZE,
 };
 use mizar_index::{IndexBucket, IndexBuilder, IndexError, QueryPlan, DEFAULT_NUM_BUCKETS};
 use rayon::prelude::*;
@@ -60,11 +95,33 @@ pub enum MizarError {
     Io(#[from] io::Error),
 }
 
+/// Definition of one scoped access key for `EncryptionMode::MultiScope`.
+/// The `label` and `scopes` are stored strictly inside this key slot's AEAD ciphertext.
+#[derive(Debug, Clone)]
+pub struct ScopeKeySpec {
+    pub label: String,
+    pub password: Zeroizing<String>,
+    /// Allowed archive path prefixes (e.g. `["财务/", "公共/"]`, or `["*"]` for all files).
+    pub scopes: Vec<String>,
+}
+
+/// Information about the active unlocked key slot when viewing a `MultiScope` archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessScopeInfo {
+    pub label: String,
+    pub is_master: bool,
+    pub scopes: Vec<String>,
+    pub compartment_count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct PackOptions {
     pub tier: Tier,
     pub encryption: EncryptionMode,
     pub password: Option<Zeroizing<String>>,
+    /// Additional scoped access keys used when `encryption == EncryptionMode::MultiScope`.
+    /// `password` acts as the Master/Admin key (unlocks all files); each `ScopeKeySpec` unlocks only matching paths.
+    pub scope_keys: Vec<ScopeKeySpec>,
     pub kdf_preset: KdfPreset,
     /// Enabled by default per Mizar product spec (`--no-index` disables).
     pub build_index: bool,
@@ -77,6 +134,7 @@ impl Default for PackOptions {
             tier: Tier::Balanced,
             encryption: EncryptionMode::None,
             password: None,
+            scope_keys: Vec::new(),
             kdf_preset: KdfPreset::Standard,
             build_index: true,
             num_index_buckets: DEFAULT_NUM_BUCKETS,
@@ -279,6 +337,15 @@ impl<'a> ProgressThrottle<'a> {
     }
 }
 
+/// Transfer & caching statistics for remote HTTP/WebDAV Range archives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoteStats {
+    pub total_size: u64,
+    pub requests: u64,
+    pub bytes_downloaded: u64,
+    pub cache_hits: u64,
+}
+
 /// Random-access backing store for `MizarArchive` (supports local files, Windows `IStream` preview handlers, and remote HTTP Range).
 pub trait ArchiveReader: Send + Sync {
     fn len(&self) -> u64;
@@ -286,15 +353,21 @@ pub trait ArchiveReader: Send + Sync {
         self.len() == 0
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn remote_stats(&self) -> Option<RemoteStats> {
+        None
+    }
+    fn volume_count(&self) -> usize {
+        1
+    }
 }
 
-struct FileArchiveReader {
+pub(crate) struct FileArchiveReader {
     file: File,
     len: u64,
 }
 
 impl FileArchiveReader {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok(Self { file, len })
@@ -489,47 +562,23 @@ pub fn pack_virtual_entries_with_progress(
     pack_items_with_progress(items, output, opts, progress)
 }
 
-fn pack_items_with_progress(
+struct EncodedCompartment {
+    manifest_entries: Vec<FileEntry>,
+    encoded_chunks: Vec<(Codec, u32, [u8; 32], [u8; 24], Vec<u8>)>,
+    built_buckets: Vec<(u32, IndexBucket)>,
+    effective_num_buckets: u32,
+    actually_write_index: bool,
+    dedup_hits: usize,
+    total_raw_bytes: u64,
+}
+
+fn encode_compartment_items(
     mut items: Vec<InputFileItem>,
-    output: &Path,
     opts: &PackOptions,
-    progress: Option<ProgressCallback<'_>>,
-) -> Result<PackStats, MizarError> {
-    let start_time = Instant::now();
-    let emitter = ProgressThrottle::new(progress);
-
-    let final_output = opts.tier.resolve_output_path(output);
-    if let Some(parent) = final_output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    // Prepare crypto keys if encryption is enabled
-    let salt = generate_salt();
-    let (kdf_params, master_keys) = if opts.encryption.is_encrypted() {
-        let pw = opts
-            .password
-            .as_ref()
-            .ok_or(MizarError::PasswordRequired)?;
-        if pw.is_empty() {
-            return Err(MizarError::EmptyPassword);
-        }
-        emitter.emit(true, "派生加密密钥", 0.02, 0, 0, "正在执行 Argon2id 抗暴力密钥派生...");
-        let kp = opts.kdf_preset.params();
-        let keys = MasterKeys::derive(pw.as_bytes(), salt, kp)?;
-        (kp, Some(keys))
-    } else {
-        (
-            KdfParams {
-                mem_kib: 0,
-                iters: 0,
-                parallel: 0,
-            },
-            None,
-        )
-    };
-
+    master_keys: Option<&MasterKeys>,
+    emitter: &ProgressThrottle<'_>,
+    progress_active: bool,
+) -> Result<EncodedCompartment, MizarError> {
     let planned_total_bytes: u64 = items.iter().map(|i| i.size).sum();
     let total_files = items.len();
     emitter.emit(
@@ -1040,13 +1089,64 @@ fn pack_items_with_progress(
     manifest_entries.sort_by(|a, b| a.path.cmp(&b.path));
     let file_count = manifest_entries.len();
 
-    // 3. Build adaptive search index over unique text blocks.
-    // If there is <= 1 text block total, an index cannot prune anything (scanning 1 block takes < 0.2ms!),
+    // 3. Build adaptive search index over unique text blocks AND rich documents (.docx/.xlsx/.pptx/.pdf).
+    // If there is <= 1 indexed chunk total, an index cannot prune anything (scanning 1 chunk takes < 0.2ms!),
     // so skipping it saves 100% of index overhead on small archives with zero speed penalty.
-    let text_chunk_count = raw_blocks.iter().filter(|b| b.is_text).count();
-    let actually_write_index = opts.build_index && text_chunk_count >= 2;
+    let rich_doc_texts: Vec<(u32, String)> = if opts.build_index {
+        let rich_entries: Vec<&FileEntry> = manifest_entries
+            .iter()
+            .filter(|e| {
+                !e.is_text
+                    && !e.extents.is_empty()
+                    && e.size > 0
+                    && e.size <= MAX_RICH_DOC_BYTES
+                    && is_rich_document(&e.path)
+            })
+            .collect();
+        if !rich_entries.is_empty() {
+            emitter.emit(
+                true,
+                "解析办公与 PDF 文档",
+                0.18,
+                0,
+                total_raw_bytes,
+                format!("正在内存中提取 {} 份 Office/PDF 文档正文...", rich_entries.len()),
+            );
+        }
+        rich_entries
+            .par_iter()
+            .filter_map(|entry| {
+                let mut buf = Vec::with_capacity(entry.size as usize);
+                for ext in &entry.extents {
+                    let blk = raw_blocks.get(ext.chunk_id as usize)?;
+                    let s = ext.offset_in_chunk as usize;
+                    let e = s.checked_add(ext.len as usize)?;
+                    if e > blk.data.len() {
+                        return None;
+                    }
+                    buf.extend_from_slice(&blk.data[s..e]);
+                }
+                let text = extract_document_text(&entry.path, &buf)?;
+                Some((entry.extents[0].chunk_id, text))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut indexed_cids: BTreeSet<u32> = raw_blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.is_text)
+        .map(|(cid, _)| cid as u32)
+        .collect();
+    for &(cid, _) in &rich_doc_texts {
+        indexed_cids.insert(cid);
+    }
+    let indexed_chunk_count = indexed_cids.len();
+    let actually_write_index = opts.build_index && indexed_chunk_count >= 2;
     let effective_num_buckets = if actually_write_index {
-        ((text_chunk_count / 16) as u32).clamp(1, opts.num_index_buckets.max(1))
+        ((indexed_chunk_count / 16) as u32).clamp(1, opts.num_index_buckets.max(1))
     } else {
         0
     };
@@ -1057,7 +1157,7 @@ fn pack_items_with_progress(
             0.20,
             0,
             total_raw_bytes,
-            format!("正在索引 {text_chunk_count} 个文本块..."),
+            format!("正在索引 {indexed_chunk_count} 个文本/文档块..."),
         );
         let mut idx_builder = IndexBuilder::new(effective_num_buckets);
         for (cid, block) in raw_blocks.iter().enumerate() {
@@ -1065,6 +1165,9 @@ fn pack_items_with_progress(
                 let text = String::from_utf8_lossy(&block.data);
                 idx_builder.index_chunk(cid as u32, &text);
             }
+        }
+        for (cid, text) in &rich_doc_texts {
+            idx_builder.index_chunk(*cid, text);
         }
         idx_builder.finish()
     } else {
@@ -1122,7 +1225,7 @@ fn pack_items_with_progress(
                 opts.tier,
                 block.skip_compress,
                 block.use_bcj_x86,
-                if progress.is_some() { Some(&on_bytes) } else { None },
+                if progress_active { Some(&on_bytes) } else { None },
             )?;
             drop(_permit);
             let done_c = compressed_done_chunks.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1141,7 +1244,7 @@ fn pack_items_with_progress(
                 format!("已完成 {done_c} / {total_chunks_num} 块"),
             );
             let raw_len = block.data.len() as u32;
-            let (nonce, payload) = if let Some(ref keys) = master_keys {
+            let (nonce, payload) = if let Some(keys) = master_keys {
                 keys.encrypt_chunk(cid as u32, codec, raw_len, &comp)?
             } else {
                 ([0u8; 24], comp)
@@ -1152,6 +1255,78 @@ fn pack_items_with_progress(
     encoded_pairs.sort_by_key(|(cid, _)| *cid);
     let encoded_chunks: Vec<(Codec, u32, [u8; 32], [u8; 24], Vec<u8>)> =
         encoded_pairs.into_iter().map(|(_, v)| v).collect();
+
+    let _ = file_count;
+    Ok(EncodedCompartment {
+        manifest_entries,
+        encoded_chunks,
+        built_buckets,
+        effective_num_buckets,
+        actually_write_index,
+        dedup_hits,
+        total_raw_bytes,
+    })
+}
+
+fn pack_items_with_progress(
+    items: Vec<InputFileItem>,
+    output: &Path,
+    opts: &PackOptions,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<PackStats, MizarError> {
+    if opts.encryption.is_multi_scope() {
+        return pack_multi_scope_items_with_progress(items, output, opts, progress);
+    }
+
+    let start_time = Instant::now();
+    let emitter = ProgressThrottle::new(progress);
+
+    let final_output = opts.tier.resolve_output_path(output);
+    if let Some(parent) = final_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let salt = generate_salt();
+    let (kdf_params, master_keys) = if opts.encryption.is_encrypted() {
+        let pw = opts
+            .password
+            .as_ref()
+            .ok_or(MizarError::PasswordRequired)?;
+        if pw.is_empty() {
+            return Err(MizarError::EmptyPassword);
+        }
+        emitter.emit(true, "派生加密密钥", 0.02, 0, 0, "正在执行 Argon2id 抗暴力密钥派生...");
+        let kp = opts.kdf_preset.params();
+        let keys = MasterKeys::derive(pw.as_bytes(), salt, kp)?;
+        (kp, Some(keys))
+    } else {
+        (
+            KdfParams {
+                mem_kib: 0,
+                iters: 0,
+                parallel: 0,
+            },
+            None,
+        )
+    };
+
+    let encoded = encode_compartment_items(
+        items,
+        opts,
+        master_keys.as_ref(),
+        &emitter,
+        progress.is_some(),
+    )?;
+    let manifest_entries = encoded.manifest_entries;
+    let file_count = manifest_entries.len();
+    let encoded_chunks = encoded.encoded_chunks;
+    let built_buckets = encoded.built_buckets;
+    let effective_num_buckets = encoded.effective_num_buckets;
+    let actually_write_index = encoded.actually_write_index;
+    let dedup_hits = encoded.dedup_hits;
+    let total_raw_bytes = encoded.total_raw_bytes;
 
     let unique_chunks = encoded_chunks.len();
     let total_payload_bytes: u64 = encoded_chunks.iter().map(|c| c.4.len() as u64).sum();
@@ -1338,7 +1513,412 @@ fn pack_items_with_progress(
     })
 }
 
-fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn normalize_scope_rule(rule: &str) -> String {
+    let cleaned = rule.trim().replace('\\', "/");
+    let trimmed = cleaned.trim_matches('/');
+    if trimmed == "*" || trimmed.is_empty() {
+        "*".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn scope_rule_matches(rule: &str, archive_path: &str) -> bool {
+    if rule == "*" {
+        return true;
+    }
+    if archive_path == rule {
+        return true;
+    }
+    archive_path
+        .strip_prefix(rule)
+        .map(|rest| rest.starts_with('/'))
+        .unwrap_or(false)
+}
+
+fn pack_multi_scope_items_with_progress(
+    items: Vec<InputFileItem>,
+    output: &Path,
+    opts: &PackOptions,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<PackStats, MizarError> {
+    let start_time = Instant::now();
+    let emitter = ProgressThrottle::new(progress);
+
+    let master_pw = opts.password.as_ref().ok_or(MizarError::PasswordRequired)?;
+    if master_pw.is_empty() {
+        return Err(MizarError::EmptyPassword);
+    }
+    if opts.scope_keys.is_empty() {
+        return Err(MizarError::InvalidInput(
+            "多密码分权限模式至少需要添加 1 把分域钥匙".into(),
+        ));
+    }
+    if opts.scope_keys.len() > 63 {
+        return Err(MizarError::InvalidInput(
+            "单份归档最多支持 63 把分域钥匙（含管理员主密码共 64 把）".into(),
+        ));
+    }
+
+    let mut seen_passwords: BTreeSet<&str> = BTreeSet::new();
+    seen_passwords.insert(master_pw.as_str());
+    let mut normalized_specs: Vec<(String, &str, Vec<String>)> =
+        Vec::with_capacity(opts.scope_keys.len());
+    for (idx, sk) in opts.scope_keys.iter().enumerate() {
+        if sk.password.is_empty() {
+            return Err(MizarError::EmptyPassword);
+        }
+        if !seen_passwords.insert(sk.password.as_str()) {
+            return Err(MizarError::InvalidInput(
+                "主密码与各分域钥匙的密码不能重复，请为每个权限组设置独立密码".into(),
+            ));
+        }
+        let label = if sk.label.trim().is_empty() {
+            format!("分域钥匙 #{}", idx + 1)
+        } else {
+            sk.label.trim().to_string()
+        };
+        let scopes: Vec<String> = sk
+            .scopes
+            .iter()
+            .map(|s| normalize_scope_rule(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized_specs.push((label, sk.password.as_str(), scopes));
+    }
+
+    let final_output = opts.tier.resolve_output_path(output);
+    if let Some(parent) = final_output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let salt = generate_salt();
+    let kdf_params = opts.kdf_preset.params();
+
+    // Partition files by exact bitmask of authorized keys so:
+    // (1) Shared folders (e.g. `公共/`) are stored ONCE with zero duplication!
+    // (2) Distinct permission domains NEVER share solid chunks, dedup tables, or search indexes!
+    let mut groups: BTreeMap<u64, Vec<InputFileItem>> = BTreeMap::new();
+    let total_files = items.len();
+    for item in items {
+        let mut mask: u64 = 1u64; // bit 0 = Master key always unlocks every file
+        for (k, (_, _, scopes)) in normalized_specs.iter().enumerate() {
+            if scopes
+                .iter()
+                .any(|rule| scope_rule_matches(rule, &item.archive_path))
+            {
+                mask |= 1u64 << (k + 1);
+            }
+        }
+        groups.entry(mask).or_default().push(item);
+    }
+
+    let compartment_groups: Vec<(u64, Vec<InputFileItem>)> = groups.into_iter().collect();
+
+    emitter.emit(
+        true,
+        "派生多权限密钥",
+        0.04,
+        0,
+        0,
+        format!("正在为 {} 把钥匙执行 Argon2id 抗暴力密钥派生...", 1 + normalized_specs.len()),
+    );
+    let mut all_passwords: Vec<&str> = Vec::with_capacity(1 + normalized_specs.len());
+    all_passwords.push(master_pw.as_str());
+    for (_, pw, _) in &normalized_specs {
+        all_passwords.push(*pw);
+    }
+    let slot_wrap_keys: Vec<SlotWrapKey> = all_passwords
+        .par_iter()
+        .map(|pw| SlotWrapKey::derive(pw.as_bytes(), salt, kdf_params))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut encoded_compartments: Vec<(u32, u64, [u8; 32], MasterKeys, EncodedCompartment)> =
+        Vec::with_capacity(compartment_groups.len());
+    let mut total_raw_bytes: u64 = 0;
+    let mut total_unique_chunks: usize = 0;
+    let mut total_dedup_hits: usize = 0;
+    let mut any_index_written = false;
+
+    for (idx, (mask, comp_items)) in compartment_groups.into_iter().enumerate() {
+        let domain_id = idx as u32;
+        let domain_key = generate_random_key();
+        let dkeys = MasterKeys::from_raw_key(&domain_key, salt);
+        let enc = encode_compartment_items(
+            comp_items,
+            opts,
+            Some(&dkeys),
+            &emitter,
+            progress.is_some(),
+        )?;
+        total_raw_bytes += enc.total_raw_bytes;
+        total_unique_chunks += enc.encoded_chunks.len();
+        total_dedup_hits += enc.dedup_hits;
+        if enc.actually_write_index {
+            any_index_written = true;
+        }
+        encoded_compartments.push((domain_id, mask, domain_key, dkeys, enc));
+    }
+
+    emitter.emit(
+        true,
+        "写入分域加密归档",
+        0.92,
+        0,
+        total_raw_bytes.max(1),
+        format!("正在写入 {} 个隔离权限域与加密钥匙环...", encoded_compartments.len()),
+    );
+
+    let tmp_path = make_temp_sibling(&final_output);
+    let write_res = (|| -> Result<u64, MizarError> {
+        let mut file = File::create(&tmp_path)?;
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let flags = if any_index_written {
+            FLAG_HAS_SEARCH_INDEX
+        } else {
+            0
+        };
+        let header = FileHeader {
+            version_major: FORMAT_VERSION_MAJOR,
+            version_minor: 1,
+            tier: opts.tier,
+            encryption_mode: EncryptionMode::MultiScope,
+            flags,
+            kdf_mem_kib: kdf_params.mem_kib,
+            kdf_iters: kdf_params.iters,
+            kdf_parallel: kdf_params.parallel,
+            salt,
+            created_at,
+            key_verifier: [0u8; 32],
+        };
+        let header_prefix = header.encode_prefix();
+        let header_bytes = header.encode();
+        file.write_all(&header_bytes)?;
+        let mut cursor: u64 = HEADER_SIZE as u64;
+
+        let mut comp_grants: Vec<(u64, CompartmentGrant)> =
+            Vec::with_capacity(encoded_compartments.len());
+
+        for (domain_id, mask, domain_key, dkeys, enc) in encoded_compartments {
+            let mut chunk_entries = Vec::with_capacity(enc.encoded_chunks.len());
+            for (codec, raw_len, blake3, nonce, payload) in enc.encoded_chunks {
+                let offset = cursor;
+                let comp_len = payload.len() as u32;
+                file.write_all(&payload)?;
+                cursor += payload.len() as u64;
+                chunk_entries.push(ChunkEntry {
+                    offset,
+                    comp_len,
+                    raw_len,
+                    codec,
+                    flags: 0,
+                    blake3,
+                    nonce,
+                });
+            }
+
+            let ct_raw = encode_chunk_table(&chunk_entries);
+            let (ct_off, ct_bytes) = write_section(
+                &mut file,
+                &mut cursor,
+                SectionType::ChunkTable,
+                domain_id,
+                &ct_raw,
+                Some(&dkeys),
+            )?;
+
+            let manifest = Manifest {
+                entries: enc.manifest_entries,
+            };
+            let mf_raw = manifest.encode();
+            let (mf_off, mf_bytes) = write_section(
+                &mut file,
+                &mut cursor,
+                SectionType::Manifest,
+                domain_id,
+                &mf_raw,
+                Some(&dkeys),
+            )?;
+
+            let (idx_off, idx_bytes) = if enc.actually_write_index {
+                let mut bucket_refs = Vec::with_capacity(enc.built_buckets.len());
+                for (bid, bucket) in enc.built_buckets {
+                    let b_raw = bucket.encode()?;
+                    let (b_off, b_bytes) = write_section(
+                        &mut file,
+                        &mut cursor,
+                        SectionType::IndexBucket,
+                        bid,
+                        &b_raw,
+                        Some(&dkeys),
+                    )?;
+                    bucket_refs.push(IndexBucketRef {
+                        bucket_id: bid,
+                        offset: b_off,
+                        len: b_bytes.len() as u64,
+                    });
+                }
+                let idx_dir = IndexDirectory {
+                    num_buckets: enc.effective_num_buckets,
+                    total_chunks: chunk_entries.len() as u32,
+                    buckets: bucket_refs,
+                };
+                let dir_raw = idx_dir.encode();
+                write_section(
+                    &mut file,
+                    &mut cursor,
+                    SectionType::IndexDir,
+                    domain_id,
+                    &dir_raw,
+                    Some(&dkeys),
+                )?
+            } else {
+                (0u64, Vec::new())
+            };
+
+            let domain_root_mac = dkeys.compute_compartment_mac(
+                &header_prefix,
+                domain_id,
+                &ct_bytes,
+                &mf_bytes,
+                &idx_bytes,
+            );
+            comp_grants.push((
+                mask,
+                CompartmentGrant {
+                    domain_id,
+                    domain_key,
+                    chunk_table_offset: ct_off,
+                    chunk_table_len: ct_bytes.len() as u64,
+                    manifest_offset: mf_off,
+                    manifest_len: mf_bytes.len() as u64,
+                    index_dir_offset: idx_off,
+                    index_dir_len: idx_bytes.len() as u64,
+                    domain_root_mac,
+                },
+            ));
+        }
+
+        let mut slots = Vec::with_capacity(slot_wrap_keys.len());
+
+        let mut slot_directory = Vec::with_capacity(normalized_specs.len() + 1);
+        slot_directory.push(KeySlotSummary {
+            slot_id: 0,
+            label: "管理员（全部权限）".to_string(),
+            is_master: true,
+            scopes: vec!["*".to_string()],
+        });
+        for (k, (label, _, scopes)) in normalized_specs.iter().enumerate() {
+            slot_directory.push(KeySlotSummary {
+                slot_id: (k + 1) as u16,
+                label: label.clone(),
+                is_master: false,
+                scopes: scopes.clone(),
+            });
+        }
+
+        let mut master_grant = KeyGrant {
+            label: "管理员（全部权限）".to_string(),
+            is_master: true,
+            scopes: vec!["*".to_string()],
+            compartments: comp_grants.iter().map(|(_, cg)| cg.clone()).collect(),
+            slot_directory,
+        };
+        let mut master_plain = Zeroizing::new(master_grant.encode());
+        let (m_nonce, m_ct) = slot_wrap_keys[0].wrap_grant(&header_prefix, 0, &master_plain)?;
+        master_plain.fill(0);
+        master_grant.wipe_keys();
+        slots.push(KeySlot {
+            slot_id: 0,
+            wrap_nonce: m_nonce,
+            wrapped_grant: m_ct,
+        });
+
+        for (k, (label, _, scopes)) in normalized_specs.iter().enumerate() {
+            let bit = 1u64 << (k + 1);
+            let slot_id = (k + 1) as u16;
+            let allowed: Vec<CompartmentGrant> = comp_grants
+                .iter()
+                .filter(|(mask, _)| (mask & bit) != 0)
+                .map(|(_, cg)| cg.clone())
+                .collect();
+            let mut grant = KeyGrant {
+                label: label.clone(),
+                is_master: false,
+                scopes: scopes.clone(),
+                compartments: allowed,
+                slot_directory: Vec::new(),
+            };
+            let mut grant_plain = Zeroizing::new(grant.encode());
+            let (nonce, ct) =
+                slot_wrap_keys[k + 1].wrap_grant(&header_prefix, slot_id, &grant_plain)?;
+            grant_plain.fill(0);
+            grant.wipe_keys();
+            slots.push(KeySlot {
+                slot_id,
+                wrap_nonce: nonce,
+                wrapped_grant: ct,
+            });
+        }
+
+        for (_, cg) in &mut comp_grants {
+            cg.domain_key.fill(0);
+        }
+
+        let keyring = KeyRing { slots };
+        let kr_raw = keyring.encode();
+        let (kr_off, kr_bytes) =
+            write_section(&mut file, &mut cursor, SectionType::KeyRing, 0, &kr_raw, None)?;
+
+        let root_hash = compute_root_hash(&header_bytes, &[], &kr_bytes, &[], 0);
+        let footer = SnapshotFooter {
+            chunk_table_offset: 0,
+            chunk_table_len: 0,
+            manifest_offset: kr_off,
+            manifest_len: kr_bytes.len() as u64,
+            index_dir_offset: 0,
+            index_dir_len: 0,
+            prev_footer_offset: 0,
+            root_hash,
+        };
+        file.write_all(&footer.encode())?;
+        cursor += FOOTER_SIZE as u64;
+        file.sync_all()?;
+        Ok(cursor)
+    })();
+
+    let archive_bytes = match write_res {
+        Ok(size) => {
+            atomic_replace_file(&tmp_path, &final_output)?;
+            emitter.emit(true, "多权限压缩完成", 1.0, total_raw_bytes, total_raw_bytes, "完成");
+            size
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    Ok(PackStats {
+        output_path: final_output,
+        tier: opts.tier,
+        encryption: EncryptionMode::MultiScope,
+        file_count: total_files,
+        unique_chunks: total_unique_chunks,
+        deduplicated_refs: total_dedup_hits,
+        raw_bytes: total_raw_bytes,
+        archive_bytes,
+        has_index: any_index_written,
+        elapsed_ms: start_time.elapsed().as_millis(),
+    })
+}
+
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1372,7 +1952,7 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-fn compute_root_hash(
+pub(crate) fn compute_root_hash(
     header: &[u8; HEADER_SIZE],
     ct_section: &[u8],
     mf_section: &[u8],
@@ -1389,8 +1969,8 @@ fn compute_root_hash(
     *hasher.finalize().as_bytes()
 }
 
-fn write_section(
-    file: &mut File,
+pub(crate) fn write_section<W: Write>(
+    file: &mut W,
     cursor: &mut u64,
     section_type: SectionType,
     section_index: u32,
@@ -1426,7 +2006,7 @@ fn write_section(
     Ok((offset, full_bytes))
 }
 
-fn decode_section(
+pub(crate) fn decode_section(
     bytes: &[u8],
     expected_type: SectionType,
     expected_index: u32,
@@ -1576,6 +2156,7 @@ fn make_temp_sibling(target: &Path) -> PathBuf {
 
 /// Handle to an opened Mizar archive (`.mzf` / `.mzb` / `.mzx`).
 /// Sensitive keys are held in memory and automatically zeroized when dropped.
+#[derive(Clone)]
 pub struct MizarArchive {
     reader: Arc<dyn ArchiveReader>,
     archive_size: u64,
@@ -1587,11 +2168,31 @@ pub struct MizarArchive {
     manifest: Manifest,
     index_dir: Option<IndexDirectory>,
     keys: Option<Arc<MasterKeys>>,
+    chunk_domain_map: Option<Vec<(usize, u32)>>,
+    domain_keys: Vec<Arc<MasterKeys>>,
+    domain_indexes: Vec<(u32, u32, Option<IndexDirectory>)>,
+    access_scope: Option<AccessScopeInfo>,
 }
 
 impl MizarArchive {
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, MizarError> {
-        let reader: Arc<dyn ArchiveReader> = Arc::new(FileArchiveReader::open(path)?);
+        let reader: Arc<dyn ArchiveReader> = if volumes::is_split_volume_path(path) {
+            Arc::new(volumes::SplitVolumeArchiveReader::open(path)?)
+        } else {
+            Arc::new(FileArchiveReader::open(path)?)
+        };
+        Self::open_reader(reader, password)
+    }
+
+    /// Opens a remote `.mzf / .mzb / .mzx` archive over HTTP/HTTPS/WebDAV using `Range` requests
+    /// without downloading the full archive to disk.
+    #[cfg(feature = "remote")]
+    pub fn open_url(
+        url: &str,
+        password: Option<&str>,
+        opts: &RemoteOptions,
+    ) -> Result<Self, MizarError> {
+        let reader: Arc<dyn ArchiveReader> = Arc::new(HttpArchiveReader::open(url, opts)?);
         Self::open_reader(reader, password)
     }
 
@@ -1631,6 +2232,18 @@ impl MizarArchive {
         let mut footer_buf = [0u8; FOOTER_SIZE];
         reader.read_exact_at(footer_offset, &mut footer_buf)?;
         let footer = SnapshotFooter::decode(&footer_buf)?;
+
+        if header.encryption_mode.is_multi_scope() {
+            return Self::open_multi_scope(
+                reader,
+                archive_size,
+                footer_offset,
+                header_buf,
+                header,
+                footer,
+                password,
+            );
+        }
 
         // Derive & verify password if needed (or reuse pre-derived keys when inspecting history!)
         let keys = if let Some(k) = pre_derived_keys {
@@ -1758,6 +2371,202 @@ impl MizarArchive {
             manifest,
             index_dir,
             keys,
+            chunk_domain_map: None,
+            domain_keys: Vec::new(),
+            domain_indexes: Vec::new(),
+            access_scope: None,
+        })
+    }
+
+    fn open_multi_scope(
+        reader: Arc<dyn ArchiveReader>,
+        archive_size: u64,
+        footer_offset: u64,
+        header_buf: [u8; HEADER_SIZE],
+        header: FileHeader,
+        footer: SnapshotFooter,
+        password: Option<&str>,
+    ) -> Result<Self, MizarError> {
+        let Some(pw) = password else {
+            return Err(MizarError::PasswordRequired);
+        };
+        if pw.is_empty() {
+            return Err(MizarError::Crypto(CryptoError::WrongPassword));
+        }
+
+        let kr_bytes = read_slice_checked(
+            reader.as_ref(),
+            archive_size,
+            footer.manifest_offset,
+            footer.manifest_len,
+        )?;
+        let expected_root =
+            compute_root_hash(&header_buf, &[], &kr_bytes, &[], footer.prev_footer_offset);
+        if expected_root != footer.root_hash {
+            return Err(MizarError::IntegrityFailed(
+                "multi-scope keyring footer checksum mismatch".into(),
+            ));
+        }
+
+        let kr_raw = decode_section(&kr_bytes, SectionType::KeyRing, 0, None)?;
+        let keyring = KeyRing::decode(&kr_raw)?;
+
+        let kp = KdfParams {
+            mem_kib: header.kdf_mem_kib,
+            iters: header.kdf_iters,
+            parallel: header.kdf_parallel,
+        };
+        let slot_wrap = SlotWrapKey::derive(pw.as_bytes(), header.salt, kp)?;
+        let header_prefix = header.encode_prefix();
+
+        let mut matched_grant: Option<KeyGrant> = None;
+        for slot in &keyring.slots {
+            if let Ok(plain) = slot_wrap.unwrap_grant(
+                &header_prefix,
+                slot.slot_id,
+                &slot.wrap_nonce,
+                &slot.wrapped_grant,
+            ) {
+                let mut plain_z = Zeroizing::new(plain);
+                let grant = KeyGrant::decode(&plain_z)?;
+                plain_z.fill(0);
+                matched_grant = Some(grant);
+                break;
+            }
+        }
+        let grant = matched_grant.ok_or(MizarError::Crypto(CryptoError::WrongPassword))?;
+        struct GrantWipeGuard(KeyGrant);
+        impl Drop for GrantWipeGuard {
+            fn drop(&mut self) {
+                self.0.wipe_keys();
+            }
+        }
+        let grant_guard = GrantWipeGuard(grant);
+        let grant = &grant_guard.0;
+
+        let mut merged_chunks: Vec<ChunkEntry> = Vec::new();
+        let mut merged_entries: Vec<FileEntry> = Vec::new();
+        let mut chunk_domain_map: Vec<(usize, u32)> = Vec::new();
+        let mut domain_keys: Vec<Arc<MasterKeys>> = Vec::with_capacity(grant.compartments.len());
+        let mut domain_indexes: Vec<(u32, u32, Option<IndexDirectory>)> =
+            Vec::with_capacity(grant.compartments.len());
+
+        for (domain_idx, cg) in grant.compartments.iter().enumerate() {
+            let dkeys = Arc::new(MasterKeys::from_raw_key(&cg.domain_key, header.salt));
+            let ct_bytes = read_slice_checked(
+                reader.as_ref(),
+                archive_size,
+                cg.chunk_table_offset,
+                cg.chunk_table_len,
+            )?;
+            let mf_bytes = read_slice_checked(
+                reader.as_ref(),
+                archive_size,
+                cg.manifest_offset,
+                cg.manifest_len,
+            )?;
+            let idx_dir_bytes = if cg.index_dir_len > 0 {
+                read_slice_checked(
+                    reader.as_ref(),
+                    archive_size,
+                    cg.index_dir_offset,
+                    cg.index_dir_len,
+                )?
+            } else {
+                Vec::new()
+            };
+
+            let actual_mac = dkeys.compute_compartment_mac(
+                &header_prefix,
+                cg.domain_id,
+                &ct_bytes,
+                &mf_bytes,
+                &idx_dir_bytes,
+            );
+            let mut diff = 0u8;
+            for (a, b) in actual_mac.iter().zip(cg.domain_root_mac.iter()) {
+                diff |= a ^ b;
+            }
+            if diff != 0 {
+                return Err(MizarError::IntegrityFailed(format!(
+                    "compartment #{} keyed MAC mismatch (tampered metadata)",
+                    cg.domain_id
+                )));
+            }
+
+            let ct_raw = decode_section(
+                &ct_bytes,
+                SectionType::ChunkTable,
+                cg.domain_id,
+                Some(dkeys.as_ref()),
+            )?;
+            let local_chunks = decode_chunk_table(&ct_raw)?;
+
+            let mf_raw = decode_section(
+                &mf_bytes,
+                SectionType::Manifest,
+                cg.domain_id,
+                Some(dkeys.as_ref()),
+            )?;
+            let local_manifest = Manifest::decode(&mf_raw)?;
+            validate_manifest_invariants(&local_chunks, &local_manifest)?;
+
+            let local_idx_dir = if !idx_dir_bytes.is_empty() {
+                let dir_raw = decode_section(
+                    &idx_dir_bytes,
+                    SectionType::IndexDir,
+                    cg.domain_id,
+                    Some(dkeys.as_ref()),
+                )?;
+                Some(IndexDirectory::decode(&dir_raw)?)
+            } else {
+                None
+            };
+
+            let base_cid = merged_chunks.len() as u32;
+            let count_cids = local_chunks.len() as u32;
+            for (local_cid, c) in local_chunks.into_iter().enumerate() {
+                merged_chunks.push(c);
+                chunk_domain_map.push((domain_idx, local_cid as u32));
+            }
+            for mut entry in local_manifest.entries {
+                for ext in &mut entry.extents {
+                    ext.chunk_id = ext.chunk_id.checked_add(base_cid).ok_or_else(|| {
+                        MizarError::IntegrityFailed("merged chunk id overflow".into())
+                    })?;
+                }
+                merged_entries.push(entry);
+            }
+            domain_keys.push(dkeys);
+            domain_indexes.push((base_cid, count_cids, local_idx_dir));
+        }
+
+        merged_entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let access_scope = AccessScopeInfo {
+            label: grant.label.clone(),
+            is_master: grant.is_master,
+            scopes: grant.scopes.clone(),
+            compartment_count: grant.compartments.len(),
+        };
+        drop(grant_guard);
+
+        Ok(Self {
+            reader,
+            archive_size,
+            footer_offset,
+            header_raw: header_buf,
+            header,
+            footer,
+            chunks: merged_chunks,
+            manifest: Manifest {
+                entries: merged_entries,
+            },
+            index_dir: None,
+            keys: None,
+            chunk_domain_map: Some(chunk_domain_map),
+            domain_keys,
+            domain_indexes,
+            access_scope: Some(access_scope),
         })
     }
 
@@ -1823,6 +2632,9 @@ impl MizarArchive {
             .ok_or_else(|| {
                 MizarError::InvalidInput(format!("snapshot version v{version} not found"))
             })?;
+        if target.footer_offset == self.footer_offset {
+            return Ok(self.clone());
+        }
         Self::open_reader_at_footer(
             self.reader.clone(),
             target.footer_offset,
@@ -1899,6 +2711,91 @@ impl MizarArchive {
         self.archive_size
     }
 
+    /// Returns the active unlocked key-slot info if opened from a `MultiScope` archive.
+    pub fn access_scope(&self) -> Option<&AccessScopeInfo> {
+        self.access_scope.as_ref()
+    }
+
+    /// Returns live network transfer & cache stats if opened via HTTP/WebDAV `Range` direct-read.
+    pub fn remote_stats(&self) -> Option<RemoteStats> {
+        self.reader.remote_stats()
+    }
+
+    /// Returns number of volume files (`1` for a single archive, `>= 2` for split volumes `.001..N`).
+    pub fn volume_count(&self) -> usize {
+        self.reader.volume_count()
+    }
+
+    pub fn is_unlocked_public(&self) -> bool {
+        self.is_unlocked()
+    }
+
+    /// Reads an exact byte range `[offset .. offset + len]` of file `#file_index`, decoding ONLY the
+    /// overlapping chunks (ideal for zero-RAM-bloat streaming inside virtual drives & video players!).
+    pub fn read_file_range_by_index(
+        &self,
+        file_index: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, MizarError> {
+        let entry = self
+            .manifest
+            .entries
+            .get(file_index)
+            .ok_or_else(|| MizarError::FileNotFound(format!("#{file_index}")))?;
+        if !self.is_unlocked() {
+            return Err(MizarError::PasswordRequired);
+        }
+        if len == 0 || offset >= entry.size {
+            return Ok(Vec::new());
+        }
+        let target_len = (len as u64).min(entry.size - offset) as usize;
+        let target_end = offset + target_len as u64;
+        let mut out = Vec::with_capacity(target_len);
+        let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut file_cursor = 0u64;
+
+        for ext in &entry.extents {
+            let ext_start = file_cursor;
+            let ext_end = file_cursor + ext.len as u64;
+            file_cursor = ext_end;
+
+            if ext_end <= offset {
+                continue;
+            }
+            if ext_start >= target_end {
+                break;
+            }
+            let chunk_bytes = if let Some(cached) = cache.get(&ext.chunk_id) {
+                cached
+            } else {
+                let decoded = self.read_and_decode_chunk(ext.chunk_id, None)?;
+                cache.insert(ext.chunk_id, decoded);
+                cache.get(&ext.chunk_id).unwrap()
+            };
+            let take_from_file = offset.max(ext_start);
+            let take_to_file = target_end.min(ext_end);
+            let rel_in_ext = (take_from_file - ext_start) as usize;
+            let take_len = (take_to_file - take_from_file) as usize;
+            let chunk_start = ext.offset_in_chunk as usize + rel_in_ext;
+            let chunk_end = chunk_start + take_len;
+            if chunk_end > chunk_bytes.len() {
+                return Err(MizarError::IntegrityFailed(format!(
+                    "extent out of bounds in chunk #{}",
+                    ext.chunk_id
+                )));
+            }
+            out.extend_from_slice(&chunk_bytes[chunk_start..chunk_end]);
+        }
+        Ok(out)
+    }
+
+    fn is_unlocked(&self) -> bool {
+        !self.header.encryption_mode.is_encrypted()
+            || self.keys.is_some()
+            || self.access_scope.is_some()
+    }
+
     fn read_raw_chunk(&self, chunk_id: u32) -> Result<Vec<u8>, MizarError> {
         let entry = self
             .chunks
@@ -1922,7 +2819,19 @@ impl MizarArchive {
             .chunks
             .get(chunk_id as usize)
             .ok_or_else(|| MizarError::IntegrityFailed(format!("invalid chunk id {chunk_id}")))?;
-        let comp = if self.header.encryption_mode.is_encrypted() {
+        let comp = if let Some(ref cdm) = self.chunk_domain_map {
+            let &(domain_idx, local_cid) = cdm.get(chunk_id as usize).ok_or_else(|| {
+                MizarError::IntegrityFailed(format!("missing domain mapping for chunk #{chunk_id}"))
+            })?;
+            let dkeys = self.domain_keys.get(domain_idx).ok_or(MizarError::PasswordRequired)?;
+            dkeys.decrypt_chunk(
+                local_cid,
+                entry.codec,
+                entry.raw_len,
+                &entry.nonce,
+                &raw_payload,
+            )?
+        } else if self.header.encryption_mode.is_encrypted() {
             let keys = self.keys.as_ref().ok_or(MizarError::PasswordRequired)?;
             keys.decrypt_chunk(
                 chunk_id,
@@ -1963,7 +2872,7 @@ impl MizarArchive {
             .find(|e| e.path == norm)
             .ok_or_else(|| MizarError::FileNotFound(norm))?;
 
-        if self.header.encryption_mode.is_encrypted() && self.keys.is_none() {
+        if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
         }
 
@@ -2015,7 +2924,7 @@ impl MizarArchive {
             .find(|e| e.path == norm)
             .ok_or_else(|| MizarError::FileNotFound(norm))?;
 
-        if self.header.encryption_mode.is_encrypted() && self.keys.is_none() {
+        if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
         }
 
@@ -2132,7 +3041,7 @@ impl MizarArchive {
 
         let start = Instant::now();
         let emitter = ProgressThrottle::new(progress);
-        if self.header.encryption_mode.is_encrypted() && self.keys.is_none() {
+        if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
         }
 
@@ -2412,7 +3321,7 @@ impl MizarArchive {
     /// Zero-extract millisecond full-text & regex search (works completely in RAM for encrypted archives!).
     pub fn search(&self, query: &str, opts: &SearchOptions) -> Result<SearchReport, MizarError> {
         let start = Instant::now();
-        if self.header.encryption_mode.is_encrypted() && self.keys.is_none() {
+        if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
         }
         if query.is_empty() {
@@ -2435,9 +3344,75 @@ impl MizarArchive {
                 .build()?
         };
 
-        // Stage 1: Index pruning (loads ONLY needed buckets!)
+        // Stage 1: Index pruning (loads ONLY needed buckets; for MultiScope strictly prunes ONLY unlocked compartments!)
         let (candidate_set, used_index): (Option<BTreeSet<u32>>, bool) =
-            if let Some(ref idx_dir) = self.index_dir {
+            if self.header.encryption_mode.is_multi_scope() {
+                let any_idx = self.domain_indexes.iter().any(|(_, _, d)| d.is_some());
+                if !any_idx {
+                    (None, false)
+                } else {
+                    let plan = if opts.regex {
+                        QueryPlan::from_regex(query)?
+                    } else {
+                        QueryPlan::from_literal(query)
+                    };
+                    if matches!(plan, QueryPlan::ScanAll) {
+                        (None, false)
+                    } else {
+                        let mut union_set = BTreeSet::new();
+                        let mut pruned_any = false;
+                        for (domain_idx, (base_cid, count_cids, idx_opt)) in
+                            self.domain_indexes.iter().enumerate()
+                        {
+                            if let Some(ref idx_dir) = idx_opt {
+                                let needed_ids = plan.required_buckets(idx_dir.num_buckets);
+                                let dkeys = self.domain_keys.get(domain_idx).map(|k| k.as_ref());
+                                let mut loaded_buckets: HashMap<u32, IndexBucket> = HashMap::new();
+                                for bref in &idx_dir.buckets {
+                                    if needed_ids.contains(&bref.bucket_id) {
+                                        let sec_bytes = read_slice_checked(
+                                            self.reader.as_ref(),
+                                            self.archive_size,
+                                            bref.offset,
+                                            bref.len,
+                                        )?;
+                                        let raw = decode_section(
+                                            &sec_bytes,
+                                            SectionType::IndexBucket,
+                                            bref.bucket_id,
+                                            dkeys,
+                                        )?;
+                                        let bucket = IndexBucket::decode(&raw)?;
+                                        loaded_buckets.insert(bref.bucket_id, bucket);
+                                    }
+                                }
+                                match plan.evaluate(&loaded_buckets, idx_dir.num_buckets) {
+                                    None => {
+                                        for local in 0..*count_cids {
+                                            union_set.insert(*base_cid + local);
+                                        }
+                                    }
+                                    Some(bm) => {
+                                        pruned_any = true;
+                                        for local in bm.iter() {
+                                            union_set.insert(*base_cid + local);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for local in 0..*count_cids {
+                                    union_set.insert(*base_cid + local);
+                                }
+                            }
+                        }
+                        if pruned_any {
+                            (Some(union_set), true)
+                        } else {
+                            (None, false)
+                        }
+                    }
+                }
+            } else if let Some(ref idx_dir) = self.index_dir {
                 let plan = if opts.regex {
                     QueryPlan::from_regex(query)?
                 } else {
@@ -2482,27 +3457,42 @@ impl MizarArchive {
 
         // Determine ONLY the exact candidate chunks (never decompressing skipped chunks of giant files!)
         let mut candidate_extents: Vec<(&FileEntry, Vec<(usize, &FileExtent)>)> = Vec::new();
+        let mut candidate_rich_docs: Vec<&FileEntry> = Vec::new();
         let mut chunks_to_load: BTreeSet<u32> = BTreeSet::new();
 
         for entry in &self.manifest.entries {
-            if !entry.is_text {
-                continue;
-            }
-            let mut matched_exts = Vec::new();
-            let mut base_line: usize = 0;
-            for ext in &entry.extents {
+            if entry.is_text {
+                let mut matched_exts = Vec::new();
+                let mut base_line: usize = 0;
+                for ext in &entry.extents {
+                    let include = match &candidate_set {
+                        None => true,
+                        Some(set) => set.contains(&ext.chunk_id),
+                    };
+                    if include {
+                        matched_exts.push((base_line, ext));
+                        chunks_to_load.insert(ext.chunk_id);
+                    }
+                    base_line += ext.line_count as usize;
+                }
+                if !matched_exts.is_empty() {
+                    candidate_extents.push((entry, matched_exts));
+                }
+            } else if is_rich_document(&entry.path)
+                && entry.size > 0
+                && entry.size <= MAX_RICH_DOC_BYTES
+                && !entry.extents.is_empty()
+            {
                 let include = match &candidate_set {
                     None => true,
-                    Some(set) => set.contains(&ext.chunk_id),
+                    Some(set) => entry.extents.iter().any(|ext| set.contains(&ext.chunk_id)),
                 };
                 if include {
-                    matched_exts.push((base_line, ext));
-                    chunks_to_load.insert(ext.chunk_id);
+                    for ext in &entry.extents {
+                        chunks_to_load.insert(ext.chunk_id);
+                    }
+                    candidate_rich_docs.push(entry);
                 }
-                base_line += ext.line_count as usize;
-            }
-            if !matched_exts.is_empty() {
-                candidate_extents.push((entry, matched_exts));
             }
         }
 
@@ -2555,6 +3545,61 @@ impl MizarArchive {
             }
         }
 
+        // Exact verification inside candidate Office (.docx/.xlsx/.pptx) and PDF documents in RAM!
+        if !candidate_rich_docs.is_empty()
+            && opts.max_matches.map(|m| hits.len() < m).unwrap_or(true)
+        {
+            let rich_hits: Vec<Vec<SearchHit>> = candidate_rich_docs
+                .par_iter()
+                .map(|entry| {
+                    let mut buf = Vec::with_capacity(entry.size as usize);
+                    for ext in &entry.extents {
+                        let Some(chunk) = decoded_map.get(&ext.chunk_id) else {
+                            return Vec::new();
+                        };
+                        let s = ext.offset_in_chunk as usize;
+                        let Some(e) = s.checked_add(ext.len as usize) else {
+                            return Vec::new();
+                        };
+                        if s > chunk.len() || e > chunk.len() {
+                            return Vec::new();
+                        }
+                        buf.extend_from_slice(&chunk[s..e]);
+                    }
+                    let Some(doc_text) = extract_document_text(&entry.path, &buf) else {
+                        return Vec::new();
+                    };
+                    let mut local = Vec::new();
+                    for (idx, line) in doc_text.lines().enumerate() {
+                        if matcher.is_match(line) {
+                            local.push(SearchHit {
+                                path: entry.path.clone(),
+                                line_number: idx + 1,
+                                line_text: line.to_string(),
+                            });
+                            if let Some(limit) = opts.max_matches {
+                                if local.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect();
+
+            'rich_outer: for batch in rich_hits {
+                for h in batch {
+                    hits.push(h);
+                    if let Some(limit) = opts.max_matches {
+                        if hits.len() >= limit {
+                            break 'rich_outer;
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(SearchReport {
             hits,
             candidate_chunks: candidate_chunks_count,
@@ -2564,11 +3609,36 @@ impl MizarArchive {
         })
     }
 
+    /// Reads an Office (`.docx`/`.xlsx`/`.pptx`) or `.pdf` file strictly in RAM and returns its
+    /// extracted UTF-8 text without touching disk (zero temp files).
+    pub fn read_document_text(&self, archive_path: &str) -> Result<String, MizarError> {
+        let norm = normalize_archive_path(archive_path)
+            .map_err(|e| MizarError::InvalidInput(e.to_string()))?;
+        let entry = self
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.path == norm)
+            .ok_or_else(|| MizarError::FileNotFound(norm.clone()))?;
+        if entry.size > MAX_RICH_DOC_BYTES {
+            return Err(MizarError::InvalidInput(format!(
+                "document '{}' exceeds {} MiB in-RAM preview limit",
+                norm,
+                MAX_RICH_DOC_BYTES / (1024 * 1024)
+            )));
+        }
+        let bytes = self.read_file(&norm)?;
+        match extract_document_text(&norm, &bytes) {
+            Some(text) => Ok(text),
+            None => Ok("（未提取到可检索文本：可能是纯图片扫描版 PDF、受密码保护的内部文档或空文档；可点击「本机打开」查看原件）".to_string()),
+        }
+    }
+
     /// Full cryptographic and integrity verification of every chunk and every file using bounded ~256 MiB RAM.
     pub fn verify(&self) -> Result<VerifyReport, MizarError> {
         const VERIFY_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
         let start = Instant::now();
-        if self.header.encryption_mode.is_encrypted() && self.keys.is_none() {
+        if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
         }
 
@@ -2751,7 +3821,7 @@ fn validate_manifest_invariants(chunks: &[ChunkEntry], manifest: &Manifest) -> R
     Ok(())
 }
 
-fn read_slice_checked(
+pub(crate) fn read_slice_checked(
     reader: &dyn ArchiveReader,
     archive_size: u64,
     offset: u64,
@@ -2812,6 +3882,11 @@ pub fn append_paths_with_progress(
     }
 
     let existing = MizarArchive::open(archive_path, password)?;
+    if existing.header.encryption_mode.is_multi_scope() {
+        return Err(MizarError::InvalidInput(
+            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+        ));
+    }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {
         return Err(MizarError::PasswordRequired);
     }
@@ -2864,6 +3939,7 @@ pub fn append_paths_with_progress(
     let mut files_modified = 0usize;
     let mut files_unchanged = 0usize;
     let mut new_raw_blocks: Vec<RawBlock> = Vec::new();
+    let mut new_rich_doc_texts: Vec<(u32, String)> = Vec::new();
     let mut scanned_bytes = 0u64;
 
     let target_text_chunk = tier.target_chunk_size();
@@ -2968,13 +4044,23 @@ pub fn append_paths_with_progress(
             file_blake3: file_hash,
             extents,
         };
+        if !is_text
+            && !new_entry.extents.is_empty()
+            && size > 0
+            && size <= MAX_RICH_DOC_BYTES
+            && is_rich_document(&item.archive_path)
+        {
+            if let Some(txt) = extract_document_text(&item.archive_path, &data) {
+                new_rich_doc_texts.push((new_entry.extents[0].chunk_id, txt));
+            }
+        }
         existing_by_hash.insert(file_hash, new_entry.clone());
         merged_files.insert(item.archive_path, new_entry);
     }
 
     // Incrementally update existing search index buckets WITHOUT decompressing unchanged v1 chunks!
-    // If v1 had <= 1 text chunk (so index_dir was skipped) and appending pushes total text chunks >= 2,
-    // automatically construct the full-text index across v1 + v2 text chunks so search pruning activates!
+    // If v1 had <= 1 indexed chunk (so index_dir was skipped) and appending pushes total >= 2,
+    // automatically construct the full-text index across v1 + v2 text & rich doc chunks!
     let existing_keys_arc = existing.keys.clone();
     let meta_keys_arc = if existing.header.encryption_mode.encrypts_metadata() {
         existing.keys.clone()
@@ -3013,6 +4099,9 @@ pub fn append_paths_with_progress(
                     builder.index_chunk(cid, &text);
                 }
             }
+            for (cid, text) in &new_rich_doc_texts {
+                builder.index_chunk(*cid, text);
+            }
             Some((old_idx_dir.num_buckets, builder.finish()))
         } else {
             let existing_text_cids: BTreeSet<u32> = existing
@@ -3022,15 +4111,45 @@ pub fn append_paths_with_progress(
                 .filter(|e| e.is_text)
                 .flat_map(|e| e.extents.iter().map(|ex| ex.chunk_id))
                 .collect();
-            let new_text_count = new_raw_blocks.iter().filter(|b| b.is_text).count();
-            let total_text_chunks = existing_text_cids.len() + new_text_count;
-            if total_text_chunks >= 2 && existing_text_cids.len() <= 1 {
-                let num_buckets = ((total_text_chunks / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS);
+            let existing_rich_entries: Vec<&FileEntry> = existing
+                .manifest
+                .entries
+                .iter()
+                .filter(|e| {
+                    !e.is_text
+                        && !e.extents.is_empty()
+                        && e.size > 0
+                        && e.size <= MAX_RICH_DOC_BYTES
+                        && is_rich_document(&e.path)
+                })
+                .collect();
+            let mut total_indexed_cids = existing_text_cids.clone();
+            for e in &existing_rich_entries {
+                total_indexed_cids.insert(e.extents[0].chunk_id);
+            }
+            for (local_idx, block) in new_raw_blocks.iter().enumerate() {
+                if block.is_text {
+                    total_indexed_cids.insert(base_chunk_count + local_idx as u32);
+                }
+            }
+            for &(cid, _) in &new_rich_doc_texts {
+                total_indexed_cids.insert(cid);
+            }
+            let total_indexed_count = total_indexed_cids.len();
+            if total_indexed_count >= 2 && (existing_text_cids.len() + existing_rich_entries.len()) <= 1 {
+                let num_buckets = ((total_indexed_count / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS);
                 let mut builder = IndexBuilder::new(num_buckets);
                 for cid in existing_text_cids {
                     let plain = existing.read_and_decode_chunk(cid, None)?;
                     let text = String::from_utf8_lossy(&plain);
                     builder.index_chunk(cid, &text);
+                }
+                for e in existing_rich_entries {
+                    if let Ok(bytes) = existing.read_file(&e.path) {
+                        if let Some(txt) = extract_document_text(&e.path, &bytes) {
+                            builder.index_chunk(e.extents[0].chunk_id, &txt);
+                        }
+                    }
                 }
                 for (local_idx, block) in new_raw_blocks.iter().enumerate() {
                     if block.is_text {
@@ -3038,6 +4157,9 @@ pub fn append_paths_with_progress(
                         let text = String::from_utf8_lossy(&block.data);
                         builder.index_chunk(cid, &text);
                     }
+                }
+                for (cid, text) in &new_rich_doc_texts {
+                    builder.index_chunk(*cid, text);
                 }
                 Some((num_buckets, builder.finish()))
             } else {
@@ -3270,6 +4392,11 @@ pub fn remove_paths_with_progress(
     }
 
     let existing = MizarArchive::open(archive_path, password)?;
+    if existing.header.encryption_mode.is_multi_scope() {
+        return Err(MizarError::InvalidInput(
+            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+        ));
+    }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {
         return Err(MizarError::PasswordRequired);
     }
@@ -3429,6 +4556,11 @@ pub fn compact_archive_with_progress(
     emitter.emit(true, "分析活跃数据块", 0.04, 0, 0, "正在扫描当前快照引用的有效块...");
 
     let existing = MizarArchive::open(archive_path, password)?;
+    if existing.header.encryption_mode.is_multi_scope() {
+        return Err(MizarError::InvalidInput(
+            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+        ));
+    }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {
         return Err(MizarError::PasswordRequired);
     }
@@ -3583,15 +4715,33 @@ pub fn compact_archive_with_progress(
         });
     }
 
-    // 4. Rebuild spotless search index over live text chunks (zero stale deleted-file postings).
-    let actually_write_index = want_index && live_text_new_cids.len() >= 2;
+    // 4. Rebuild spotless search index over live text chunks & rich documents (zero stale deleted-file postings).
+    let live_rich_docs: Vec<(&FileEntry, u32)> = existing
+        .manifest
+        .entries
+        .iter()
+        .zip(new_manifest_entries.iter())
+        .filter(|(old_e, new_e)| {
+            !old_e.is_text
+                && !new_e.extents.is_empty()
+                && old_e.size > 0
+                && old_e.size <= MAX_RICH_DOC_BYTES
+                && is_rich_document(&old_e.path)
+        })
+        .map(|(old_e, new_e)| (old_e, new_e.extents[0].chunk_id))
+        .collect();
+    let mut live_indexed_cids = live_text_new_cids.clone();
+    for &(_, new_cid) in &live_rich_docs {
+        live_indexed_cids.insert(new_cid);
+    }
+    let actually_write_index = want_index && live_indexed_cids.len() >= 2;
     let effective_num_buckets = if actually_write_index {
-        ((live_text_new_cids.len() / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS)
+        ((live_indexed_cids.len() / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS)
     } else {
         0
     };
     let built_buckets: Vec<(u32, IndexBucket)> = if actually_write_index {
-        emitter.emit(true, "重建干净全文索引", 0.50, 0, 0, "正在为剩余活跃文本块重建索引...");
+        emitter.emit(true, "重建干净全文索引", 0.50, 0, 0, "正在为剩余活跃文本与文档块重建索引...");
         let mut idx_builder = IndexBuilder::new(effective_num_buckets);
         for &old_cid in &full_live_cids {
             let new_cid = old_to_new_full[&old_cid];
@@ -3605,6 +4755,13 @@ pub fn compact_archive_with_progress(
             if let Some(ref plain) = maybe_text {
                 let text = String::from_utf8_lossy(plain);
                 idx_builder.index_chunk(*new_cid, &text);
+            }
+        }
+        for (old_e, new_cid) in &live_rich_docs {
+            if let Ok(bytes) = existing.read_file(&old_e.path) {
+                if let Some(txt) = extract_document_text(&old_e.path, &bytes) {
+                    idx_builder.index_chunk(*new_cid, &txt);
+                }
             }
         }
         idx_builder.finish()

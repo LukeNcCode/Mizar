@@ -2,7 +2,7 @@
 ; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user default, with optional all-users & CLI PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 
 #ifndef MyBuildDir
@@ -59,6 +59,7 @@ Name: "addtopath"; Description: "Add 'mizar' CLI to user PATH (将 mizar 命令�
 Source: "{#MyBuildDir}\mizar-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuildDir}\mizar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuildDir}\mizar_preview.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuildDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,6 +1,7 @@
 # Build artifacts
 /target
 /dist
+crates/mizar-gui/gen/
 **/*.rs.bk
 *.pdb
 *.exe

@@ -1,6 +1,6 @@
-# Mizar 二进制归档格式规范（v0.1）
+# Mizar 二进制归档格式规范（MZAR v1.1）
 
-本文档定义 **Mizar** 归档格式（扩展名 `.mzf` / `.mzb` / `.mzx`）的开放二进制布局。三种扩展名底层**完全共享同一套二进制格式规范**，仅用于直观区分打包压缩挡位。
+本文档定义 **Mizar** 归档格式（扩展名 `.mzf` / `.mzb` / `.mzx`）的开放二进制布局。三种扩展名底层**完全共享同一套二进制格式规范**，仅用于直观区分打包压缩挡位。`v1.1` 在 `v1.0` 完全前向兼容的基础上新增 `EncryptionMode::MultiScope`（多密码分权限密码学隔离容器）。
 
 ---
 
@@ -49,16 +49,16 @@
 | :---: | :---: | :--- | :--- | :--- |
 | `0` | 4 | `magic` | `[u8; 4]` | 固定 ASCII `"MZAR"` |
 | `4` | 2 | `version_major` | `u16` | 主版本号，当前 `1` |
-| `6` | 2 | `version_minor` | `u16` | 次版本号，当前 `0` |
+| `6` | 2 | `version_minor` | `u16` | 次版本号：`0`（标准归档）或 `1`（启用 `MultiScope` 多密码分权限） |
 | `8` | 1 | `tier` | `u8` | `1=Fast(.mzf)`, `2=Balanced(.mzb)`, `3=Extreme(.mzx)` |
-| `9` | 1 | `encryption_mode` | `u8` | `0=None`, `1=ContentOnly`, `2=FullStealth` |
+| `9` | 1 | `encryption_mode` | `u8` | `0=None`, `1=ContentOnly`, `2=FullStealth`, `3=MultiScope` |
 | `10` | 2 | `flags` | `u16` | `bit 0`: 包含免解压全文索引；其余位保留置 `0` |
 | `12` | 4 | `kdf_mem_kib` | `u32` | Argon2id 内存开销（KiB），未加密时为 `0` |
 | `16` | 4 | `kdf_iters` | `u32` | Argon2id 迭代次数，未加密时为 `0` |
 | `20` | 4 | `kdf_parallel` | `u32` | Argon2id 并行度，未加密时为 `0` |
 | `24` | 16 | `salt` | `[u8; 16]` | 每份归档独立随机 128-bit 盐值（亦用于加密 AAD 绑定） |
 | `40` | 8 | `created_at` | `u64` | Unix 时间戳（秒） |
-| `48` | 32 | `key_verifier` | `[u8; 32]` | 加密归档的头部认证 MAC（覆盖偏移 `0..48` 全部字段，未加密全 `0`），毫秒拒判错密码并防止篡改加密模式/参数 |
+| `48` | 32 | `key_verifier` | `[u8; 32]` | 单密钥加密归档的头部认证 MAC（覆盖偏移 `0..48` 全部字段，未加密与 `MultiScope` 模式为全 `0`，`MultiScope` 的头部认证绑定于各 `KeySlot` 的 AEAD AAD） |
 | `80` | 4 | `header_crc32` | `u32` | 对偏移 `0..80` 计算的 CRC32 校验和 |
 | `84` | 12 | `reserved` | `[u8; 12]` | 保留位，必须置 `0` |
 
@@ -66,7 +66,7 @@
 
 | 偏移 | 长度 | 字段名 | 类型 | 说明 |
 | :---: | :---: | :--- | :--- | :--- |
-| `0` | 1 | `section_type` | `u8` | `1=ChunkTable`, `2=Manifest`, `3=IndexDir`, `4=IndexBucket` |
+| `0` | 1 | `section_type` | `u8` | `1=ChunkTable`, `2=Manifest`, `3=IndexDir`, `4=IndexBucket`, `5=KeyRing` |
 | `1` | 1 | `codec` | `u8` | `0=Store`, `1=LZ4`, `2=Zstd`, `3=LZMA2` |
 | `2` | 1 | `encrypted` | `u8` | `0=明文`, `1=XChaCha20-Poly1305 加密` |
 | `3` | 1 | `reserved` | `u8` | 保留置 `0` |
@@ -86,9 +86,21 @@
 | `32` | 8 | `index_dir_offset` | `u64` | IndexDir 段偏移（无索引为 `0`） |
 | `40` | 8 | `index_dir_len` | `u64` | IndexDir 段总字节数（无索引为 `0`） |
 | `48` | 8 | `prev_footer_offset` | `u64` | 上一历史快照 Footer 偏移（首个快照为 `0`，用于尾部增量追加与版本 Diff） |
-| `56` | 32 | `root_hash` | `[u8; 32]` | 完整性根校验：未加密时为无密钥 BLAKE3-256；加密模式（`ContentOnly`/`FullStealth`）下为使用 `verify_key` 计算的 Keyed BLAKE3 MAC（覆盖 Header + 各元数据段哈希 + `prev_footer_offset`） |
+| `56` | 32 | `root_hash` | `[u8; 32]` | 完整性根校验：未加密时为无密钥 BLAKE3-256；单密钥加密下为 `verify_key` 计算的 Keyed BLAKE3 MAC；`MultiScope` 模式下 `manifest_offset/len` 指向 `KeyRing` 段，且 `root_hash` 覆盖 Header + KeyRing 密文以防篡改 |
 | `88` | 4 | `footer_crc32` | `u32` | 对 Footer 偏移 `0..88` 计算的 CRC32 |
 | `92` | 4 | `eof_magic` | `[u8; 4]` | 固定 ASCII `"MZND"` |
+
+### 3.4 MultiScope 多密码分权限隔离结构（`MZAR v1.1`，`encryption_mode = 3`）
+
+在 `MultiScope` 模式下，归档按“有权访问的钥匙集合位图（64-bit bitmask，支持 1 把管理员主密码 + 最多 63 把分域钥匙）”自动划分出若干**密码学完全隔离的权限分舱（Compartment）**：
+
+1. **独立随机分舱密钥**：每个分舱生成独立 256-bit 真随机密钥 `compartment_key`，并派生独立的 `verify_key / chunk_key / meta_key`。不同权限分舱绝不共享固实压缩块、绝不共享 FastCDC 去重表、也绝不共享全文倒排索引，同时被多把钥匙共享的目录（如 `公共/`）归入对应交集分舱，仅存储一次零冗余。
+2. **`KeyRing` 密钥环（`SectionType = 5`）**：包含若干固定结构的 `KeySlot { slot_id, nonce[24], wrapped_grant }`。解锁时仅对用户输入口令执行**一次** Argon2id 派生 `SlotWrapKey`，遍历尝试 XChaCha20-Poly1305 解包（AAD 严格绑定 `(header_prefix[0..48], "mizar-v1.1-slot", slot_id)`）。
+3. **零元数据泄漏与 0.1 秒钥匙环热管理**：角色标签（`label`）、授权范围（`scopes`）以及该钥匙被授予的分舱列表（`CompartmentGrant { compartment_id, compartment_key, chunk_table_offset/len, manifest_offset/len, index_dir_offset/len, root_mac }`）全部密封在 `wrapped_grant` 密文中。持有分域钥匙的用户无法知晓归档内其他未授权目录的存在、文件名、数量乃至其他角色名称。管理员主槽位（`is_master = true`）的 `KeyGrant` 密文尾部可选附带 `slot_directory`（各非主槽位的元数据摘要，前向兼容旧版解析器），支持在不重写任何数据块的前提下 **0.1 秒热更新钥匙环**（改密、新增分舱对齐钥匙、重置遗忘密码，以及撤销槽位并对尾部旧字节执行物理清零擦除）。
+
+### 3.5 智能分卷约定（`.part001.<ext>`，兼容 `.001`）
+
+Mizar 支持将任意合法的单一 `MZAR` 字节流按指定单卷字节上限切分为连续物理分卷。默认命名规则将专属后缀保留在末尾：`<stem>.part001.<mzf|mzb|mzx>`、`<stem>.part002.<mzf|mzb|mzx>`、…（超过 999 卷自动扩展位数），确保每一卷均直接继承 Mizar 的挡位文件图标与双击关联，避免与传统 `.001` 冲突；读取与合卷器同时向下兼容 `<archive>.001` 命名。由于 `MZAR` 索引与数据块全部采用相对逻辑偏移定位，读取器通过 `SplitVolumeArchiveReader` 将连续分卷虚拟拼接为逻辑随机读写流，实现**免合并直接浏览、免解压全文检索、单文件提取、完整性校验与虚拟盘挂载**。
 
 ---
 

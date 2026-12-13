@@ -1,14 +1,17 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression as GzCompression;
 use mizar_chunk::{is_incompressible_extension, is_likely_text};
 use mizar_format::path_safety::{
     normalize_archive_path, safe_join_extract_path, verify_no_symlink_escape,
 };
 use mizar_format::FormatError;
+use walkdir::WalkDir;
 
 /// Hard upper bound (512 MiB) when reading a single legacy entry directly into RAM.
 const MAX_SINGLE_LEGACY_READ_BYTES: u64 = 512 * 1024 * 1024;
@@ -69,6 +72,260 @@ impl LegacyFormat {
             Self::SevenZ => "7-Zip",
         }
     }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => "zip",
+            Self::Tar => "tar",
+            Self::TarGz => "tar.gz",
+            Self::SevenZ => "7z",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zip" => Some(Self::Zip),
+            "7z" | "7zip" | "sevenz" => Some(Self::SevenZ),
+            "tar" => Some(Self::Tar),
+            "targz" | "tar.gz" | "tgz" => Some(Self::TarGz),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LegacyPackStats {
+    pub output_path: PathBuf,
+    pub format: LegacyFormat,
+    pub file_count: usize,
+    pub raw_bytes: u64,
+    pub archive_bytes: u64,
+    pub elapsed_ms: u128,
+}
+
+/// Packs one or more files or directories into a traditional `.zip`, `.7z`, `.tar.gz`, or `.tar` archive
+/// using atomic temporary-file write + rename and real-time progress reporting.
+pub fn pack_legacy_with_progress(
+    inputs: &[PathBuf],
+    output: &Path,
+    fmt: LegacyFormat,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<LegacyPackStats, MizarError> {
+    if inputs.is_empty() {
+        return Err(MizarError::InvalidInput("未选择任何待压缩的文件或文件夹".into()));
+    }
+    let start = Instant::now();
+
+    // 1. Collect source files matching Mizar's archive path rules
+    let mut items: Vec<(PathBuf, String, u64)> = Vec::new();
+    let single_input = inputs.len() == 1;
+    for inp in inputs {
+        if !inp.exists() {
+            return Err(MizarError::InvalidInput(format!(
+                "输入路径不存在：{}",
+                inp.display()
+            )));
+        }
+        if inp.is_file() {
+            let name = inp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| MizarError::InvalidInput("无效文件名".into()))?;
+            let norm = normalize_archive_path(name).map_err(FormatError::from)?;
+            let sz = fs::metadata(inp)?.len();
+            items.push((inp.clone(), norm, sz));
+        } else if inp.is_dir() {
+            let root_prefix = if single_input {
+                None
+            } else {
+                inp.file_name().and_then(|n| n.to_str()).map(ToString::to_string)
+            };
+            for ent in WalkDir::new(inp).follow_links(false) {
+                let ent = ent.map_err(|e| MizarError::Io(io::Error::other(e)))?;
+                if !ent.file_type().is_file() {
+                    continue;
+                }
+                let rel = ent
+                    .path()
+                    .strip_prefix(inp)
+                    .map_err(|e| MizarError::InvalidInput(e.to_string()))?;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let combined = match &root_prefix {
+                    Some(p) => format!("{p}/{rel_str}"),
+                    None => rel_str,
+                };
+                let norm = normalize_archive_path(&combined).map_err(FormatError::from)?;
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                items.push((ent.path().to_path_buf(), norm, sz));
+            }
+        }
+    }
+    items.sort_by(|a, b| a.1.cmp(&b.1));
+    let total_raw: u64 = items.iter().map(|x| x.2).sum();
+    let file_count = items.len();
+
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = output.with_extension(format!(
+        "{}.mizar_tmp_{}",
+        fmt.extension(),
+        std::process::id()
+    ));
+    let phase_name = format!("压缩为传统 {}", fmt.display_name());
+
+    let write_res: Result<(), MizarError> = (|| {
+        let mut done_bytes = 0u64;
+        match fmt {
+            LegacyFormat::Zip => {
+                let f = File::create(&tmp_path)?;
+                let mut zw = zip::ZipWriter::new(f);
+                for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
+                    let method = if is_incompressible_extension(arc_path) {
+                        zip::CompressionMethod::Stored
+                    } else {
+                        zip::CompressionMethod::Deflated
+                    };
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(method)
+                        .large_file(*sz >= 3_800_000_000);
+                    zw.start_file(arc_path, opts)
+                        .map_err(|e| MizarError::InvalidInput(format!("zip write error: {e}")))?;
+                    let mut src_f = File::open(disk_path)?;
+                    io::copy(&mut src_f, &mut zw)?;
+                    done_bytes = done_bytes.saturating_add(*sz);
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done_bytes as f32 / total_raw as f32).min(0.99)
+                        } else {
+                            (idx + 1) as f32 / file_count.max(1) as f32
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.clone(),
+                            fraction: frac,
+                            done_bytes,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
+                }
+                zw.finish()
+                    .map_err(|e| MizarError::InvalidInput(format!("zip finish error: {e}")))?;
+            }
+            LegacyFormat::Tar => {
+                let f = File::create(&tmp_path)?;
+                let mut tb = tar::Builder::new(f);
+                for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
+                    let mut src_f = File::open(disk_path)?;
+                    tb.append_file(arc_path, &mut src_f)?;
+                    done_bytes = done_bytes.saturating_add(*sz);
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done_bytes as f32 / total_raw as f32).min(0.99)
+                        } else {
+                            (idx + 1) as f32 / file_count.max(1) as f32
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.clone(),
+                            fraction: frac,
+                            done_bytes,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
+                }
+                tb.finish()?;
+            }
+            LegacyFormat::TarGz => {
+                let f = File::create(&tmp_path)?;
+                let gz = GzEncoder::new(f, GzCompression::default());
+                let mut tb = tar::Builder::new(gz);
+                for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
+                    let mut src_f = File::open(disk_path)?;
+                    tb.append_file(arc_path, &mut src_f)?;
+                    done_bytes = done_bytes.saturating_add(*sz);
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done_bytes as f32 / total_raw as f32).min(0.99)
+                        } else {
+                            (idx + 1) as f32 / file_count.max(1) as f32
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.clone(),
+                            fraction: frac,
+                            done_bytes,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
+                }
+                let gz = tb.into_inner()?;
+                gz.finish()?;
+            }
+            LegacyFormat::SevenZ => {
+                let f = File::create(&tmp_path)?;
+                let mut szw = sevenz_rust::SevenZWriter::new(f).map_err(map_7z_err)?;
+                for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
+                    let entry = sevenz_rust::SevenZArchiveEntry::from_path(
+                        disk_path,
+                        arc_path.clone(),
+                    );
+                    let src_f = File::open(disk_path)?;
+                    szw.push_archive_entry(entry, Some(src_f))
+                        .map_err(map_7z_err)?;
+                    done_bytes = done_bytes.saturating_add(*sz);
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done_bytes as f32 / total_raw as f32).min(0.99)
+                        } else {
+                            (idx + 1) as f32 / file_count.max(1) as f32
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.clone(),
+                            fraction: frac,
+                            done_bytes,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
+                }
+                szw.finish()?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if output.exists() {
+        let _ = fs::remove_file(output);
+    }
+    fs::rename(&tmp_path, output)?;
+    let archive_bytes = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
+
+    if let Some(cb) = progress {
+        cb(ProgressEvent {
+            phase: phase_name,
+            fraction: 1.0,
+            done_bytes: total_raw,
+            total_bytes: total_raw,
+            detail: "打包完成".to_string(),
+        });
+    }
+
+    Ok(LegacyPackStats {
+        output_path: output.to_path_buf(),
+        format: fmt,
+        file_count,
+        raw_bytes: total_raw,
+        archive_bytes,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -880,5 +1137,43 @@ mod tests {
         let rep = arc.search("星辰大海", &Default::default()).unwrap();
         assert_eq!(rep.hits.len(), 1);
         assert_eq!(rep.hits[0].path, "notes/cn.md");
+    }
+
+    #[test]
+    fn packs_and_extracts_legacy_zip_7z_and_targz() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("sample");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("hello.txt"), "hello legacy world\n").unwrap();
+        fs::write(src.join("sub").join("cn.md"), "中文传统格式打包解压测试\n").unwrap();
+
+        for (fmt, name) in [
+            (LegacyFormat::Zip, "out.zip"),
+            (LegacyFormat::SevenZ, "out.7z"),
+            (LegacyFormat::TarGz, "out.tar.gz"),
+        ] {
+            let out_arc = dir.path().join(name);
+            let st = pack_legacy_with_progress(&[src.clone()], &out_arc, fmt, None).unwrap();
+            assert_eq!(st.file_count, 2);
+            assert!(out_arc.exists());
+
+            let listed = list_legacy(&out_arc, None).unwrap();
+            assert_eq!(listed.len(), 2);
+
+            let ext_dir = dir.path().join(format!("ext_{}", fmt.extension().replace('.', "_")));
+            let ext_st = extract_legacy_with_progress(
+                &out_arc,
+                &ext_dir,
+                &ExtractOptions::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(ext_st.files_extracted, 2);
+            assert_eq!(
+                fs::read_to_string(ext_dir.join("sub").join("cn.md")).unwrap(),
+                "中文传统格式打包解压测试\n"
+            );
+        }
     }
 }

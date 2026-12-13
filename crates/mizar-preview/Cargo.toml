@@ -11,9 +11,10 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 blake3.workspace = true
-mizar-core = { path = "../mizar-core" }
+mizar-core = { path = "../mizar-core", default-features = false }
 mizar-format = { path = "../mizar-format" }
 zeroize.workspace = true
+image.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-core = { workspace = true }

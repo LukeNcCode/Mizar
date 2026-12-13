@@ -771,3 +771,386 @@ fn compact_repacks_partially_dead_extreme_solid_block_and_reclaims_space() {
     assert!(compacted.verify().is_ok());
     assert_eq!(compacted.read_file("keep.dat").unwrap(), blob_keep);
 }
+
+#[test]
+fn indexed_zero_extract_search_inside_encrypted_office_and_pdf_documents() {
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+
+    let make_zip = |files: &[(&str, &str)]| -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default();
+            for (name, body) in files {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cur.into_inner()
+    };
+
+    let src = tempdir().unwrap();
+    let out = tempdir().unwrap();
+
+    // Create real .docx, .xlsx, .pptx, and .pdf files inside source directory
+    let docx_bytes = make_zip(&[(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:r><w:t>年度保密合同：甲方开阳科技</w:t></w:r></w:p>
+            <w:p><w:r><w:t>合同编号：MIZAR_WORD_7788</w:t></w:r></w:p>
+        </w:body></w:document>"#,
+    )]);
+    let xlsx_bytes = make_zip(&[
+        (
+            "xl/workbook.xml",
+            r#"<workbook><sheets><sheet name="2026预算" sheetId="1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/sharedStrings.xml",
+            r#"<sst><si><t>研发经费</t></si><si><t>北斗集群</t></si></sst>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet><sheetData>
+                <row r="1"><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c><v>128000</v></c></row>
+            </sheetData></worksheet>"#,
+        ),
+    ]);
+    let pptx_bytes = make_zip(&[(
+        "ppt/slides/slide1.xml",
+        r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody>
+            <a:p><a:r><a:t>架构演进路线：多密码分权限解密</a:t></a:r></a:p>
+        </p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+    )]);
+    // Minimal PDF via lopdf
+    let pdf_bytes = {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let res_id = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => font_id } });
+        let content = lopdf::content::Content {
+            operations: vec![
+                lopdf::content::Operation::new("BT", vec![]),
+                lopdf::content::Operation::new("Tf", vec!["F1".into(), lopdf::Object::Integer(12)]),
+                lopdf::content::Operation::new(
+                    "Tj",
+                    vec![lopdf::Object::string_literal("Confidential PDF_KEY_9090 Report")],
+                ),
+                lopdf::content::Operation::new("ET", vec![]),
+            ],
+        };
+        let cid = doc.add_object(lopdf::Stream::new(dictionary! {}, content.encode().unwrap()));
+        let pid = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => cid, "Resources" => res_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![pid.into()], "Count" => 1,
+            }),
+        );
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).unwrap();
+        buf
+    };
+
+    // Add padding so each rich doc lands in its own chunk or spans >= 2 chunks (Fast tier splits > 512 KiB)
+    let pad_bin = vec![0x5Au8; 600 * 1024];
+    fs::write(src.path().join("contract.docx"), &docx_bytes).unwrap();
+    fs::write(src.path().join("budget.xlsx"), &xlsx_bytes).unwrap();
+    fs::write(src.path().join("roadmap.pptx"), &pptx_bytes).unwrap();
+    fs::write(src.path().join("audit.pdf"), &pdf_bytes).unwrap();
+    fs::write(src.path().join("notes.txt"), "普通文本说明：天枢天璇\n").unwrap();
+    fs::write(src.path().join("blob.bin"), &pad_bin).unwrap();
+
+    let pw = "OfficeVaultPass!2026";
+    let stats = pack_path(
+        src.path(),
+        &out.path().join("office_vault"),
+        &PackOptions {
+            tier: Tier::Fast,
+            encryption: EncryptionMode::FullStealth,
+            password: Some(Zeroizing::new(pw.to_string())),
+            kdf_preset: KdfPreset::TestFast,
+            build_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_path = stats.output_path;
+
+    let arc = MizarArchive::open(&arc_path, Some(pw)).unwrap();
+    // 1. Word search
+    let r_docx = arc.search("MIZAR_WORD_7788", &SearchOptions::default()).unwrap();
+    assert_eq!(r_docx.hits.len(), 1);
+    assert_eq!(r_docx.hits[0].path, "contract.docx");
+    // 2. Excel search (sharedStrings + number)
+    let r_xlsx = arc.search("北斗集群", &SearchOptions::default()).unwrap();
+    assert_eq!(r_xlsx.hits.len(), 1);
+    assert_eq!(r_xlsx.hits[0].path, "budget.xlsx");
+    assert!(r_xlsx.hits[0].line_text.contains("128000"));
+    // 3. PPT search
+    let r_pptx = arc.search("多密码分权限解密", &SearchOptions::default()).unwrap();
+    assert_eq!(r_pptx.hits.len(), 1);
+    assert_eq!(r_pptx.hits[0].path, "roadmap.pptx");
+    // 4. PDF search
+    let r_pdf = arc.search("PDF_KEY_9090", &SearchOptions::default()).unwrap();
+    assert_eq!(r_pdf.hits.len(), 1);
+    assert_eq!(r_pdf.hits[0].path, "audit.pdf");
+    // 5. Raw file roundtrip lossless check
+    assert_eq!(arc.read_file("contract.docx").unwrap(), docx_bytes);
+    assert_eq!(arc.read_file("audit.pdf").unwrap(), pdf_bytes);
+    assert!(arc.verify().is_ok());
+
+    // 6. Remove Word doc + compact -> verify Word hit disappears while PDF & Excel remain searchable!
+    drop(arc);
+    mizar_core::remove_paths(&arc_path, &["contract.docx".to_string()], Some(pw)).unwrap();
+    mizar_core::compact_archive(&arc_path, Some(pw)).unwrap();
+    let after = MizarArchive::open(&arc_path, Some(pw)).unwrap();
+    assert!(after
+        .search("MIZAR_WORD_7788", &SearchOptions::default())
+        .unwrap()
+        .hits
+        .is_empty());
+    assert_eq!(
+        after.search("PDF_KEY_9090", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert!(after.verify().is_ok());
+}
+
+#[test]
+fn multi_scope_cryptographic_isolation_and_zero_leakage() {
+    use mizar_core::ScopeKeySpec;
+    use std::io::Cursor;
+    use zip::write::SimpleFileOptions;
+
+    let src = tempdir().unwrap();
+    let out = tempdir().unwrap();
+
+    fs::create_dir_all(src.path().join("finance")).unwrap();
+    fs::create_dir_all(src.path().join("rd")).unwrap();
+    fs::create_dir_all(src.path().join("public")).unwrap();
+    fs::create_dir_all(src.path().join("admin_only")).unwrap();
+
+    // Real Word document inside Finance scope to verify scoped Office full-text search too!
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        zw.start_file("word/document.xml", SimpleFileOptions::default()).unwrap();
+        zw.write_all(
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+                <w:p><w:r><w:t>Finance Confidential BUDGET_DOCX_SECRET_42</w:t></w:r></w:p>
+            </w:body></w:document>"#,
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    let docx_bytes = cur.into_inner();
+
+    // Make multiple text files so compartments generate real encrypted search indexes!
+    let fin_pad = "FINANCE_LEDGER_ROW\n".repeat(12000);
+    let rd_pad = "RD_COMPILER_TRACE\n".repeat(12000);
+    fs::write(
+        src.path().join("finance/payroll.txt"),
+        format!("{fin_pad}SALARY_SECRET_999\n"),
+    )
+    .unwrap();
+    fs::write(src.path().join("finance/q4_extra.txt"), "FINANCE_AUDIT_TRAIL_123\n").unwrap();
+    fs::write(src.path().join("finance/budget.docx"), &docx_bytes).unwrap();
+    fs::write(
+        src.path().join("rd/architecture.txt"),
+        format!("{rd_pad}RD_KERNEL_SECRET_777\n"),
+    )
+    .unwrap();
+    fs::write(src.path().join("public/handbook.txt"), "HANDBOOK_PUBLIC_OK_2026\n").unwrap();
+    fs::write(src.path().join("admin_only/master.txt"), "ADMIN_TOP_SECRET_000\n").unwrap();
+
+    // 1. Duplicate password must be rejected!
+    let dup_res = pack_path(
+        src.path(),
+        &out.path().join("dup_bad"),
+        &PackOptions {
+            tier: Tier::Balanced,
+            encryption: EncryptionMode::MultiScope,
+            password: Some(Zeroizing::new("same-pw".to_string())),
+            scope_keys: vec![ScopeKeySpec {
+                label: "财务部".to_string(),
+                password: Zeroizing::new("same-pw".to_string()),
+                scopes: vec!["finance/".to_string()],
+            }],
+            kdf_preset: KdfPreset::TestFast,
+            build_index: true,
+            ..Default::default()
+        },
+    );
+    assert!(dup_res.is_err(), "duplicate passwords across slots must fail");
+
+    // 2. Pack real MultiScope archive with Master + 3 distinct Scoped Keys
+    let stats = pack_path(
+        src.path(),
+        &out.path().join("corp_vault"),
+        &PackOptions {
+            tier: Tier::Fast,
+            encryption: EncryptionMode::MultiScope,
+            password: Some(Zeroizing::new("admin-master-2026".to_string())),
+            scope_keys: vec![
+                ScopeKeySpec {
+                    label: "财务部".to_string(),
+                    password: Zeroizing::new("fin-pass-111".to_string()),
+                    scopes: vec!["finance/".to_string(), "public/".to_string()],
+                },
+                ScopeKeySpec {
+                    label: "研发部".to_string(),
+                    password: Zeroizing::new("rd-pass-222".to_string()),
+                    scopes: vec!["rd/".to_string(), "public/".to_string()],
+                },
+                ScopeKeySpec {
+                    label: "外部访客".to_string(),
+                    password: Zeroizing::new("guest-pass-333".to_string()),
+                    scopes: vec!["public/".to_string()],
+                },
+            ],
+            kdf_preset: KdfPreset::TestFast,
+            build_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arc_path = stats.output_path;
+    assert_eq!(stats.encryption, EncryptionMode::MultiScope);
+
+    // 3. Zero plaintext leakage check across raw archive bytes (role labels, filenames, secrets!)
+    let raw_bytes = fs::read(&arc_path).unwrap();
+    for secret in [
+        "财务部".as_bytes(),
+        "研发部".as_bytes(),
+        "外部访客".as_bytes(),
+        b"payroll.txt",
+        b"architecture.txt",
+        b"master.txt",
+        b"SALARY_SECRET_999",
+        b"RD_KERNEL_SECRET_777",
+        b"ADMIN_TOP_SECRET_000",
+        b"BUDGET_DOCX_SECRET_42",
+    ] {
+        assert!(
+            !raw_bytes.windows(secret.len()).any(|w| w == secret),
+            "plaintext leaked in MultiScope archive: {:?}",
+            String::from_utf8_lossy(secret)
+        );
+    }
+
+    // 4. No password & wrong password rejected
+    assert!(matches!(
+        MizarArchive::open(&arc_path, None),
+        Err(MizarError::PasswordRequired)
+    ));
+    assert!(matches!(
+        MizarArchive::open(&arc_path, Some("wrong-pw")),
+        Err(MizarError::Crypto(_))
+    ));
+
+    // 5. Finance Key view: ONLY finance/* + public/* visible and searchable!
+    let fin = MizarArchive::open(&arc_path, Some("fin-pass-111")).unwrap();
+    let fin_scope = fin.access_scope().unwrap();
+    assert_eq!(fin_scope.label, "财务部");
+    assert!(!fin_scope.is_master);
+    let fin_paths: Vec<&str> = fin.files().iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        fin_paths,
+        vec![
+            "finance/budget.docx",
+            "finance/payroll.txt",
+            "finance/q4_extra.txt",
+            "public/handbook.txt",
+        ]
+    );
+    assert!(fin.read_file("rd/architecture.txt").is_err());
+    assert!(fin.read_file("admin_only/master.txt").is_err());
+    assert_eq!(fin.read_file("finance/budget.docx").unwrap(), docx_bytes);
+    assert_eq!(
+        fin.search("SALARY_SECRET_999", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert_eq!(
+        fin.search("BUDGET_DOCX_SECRET_42", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert!(
+        fin.search("RD_KERNEL_SECRET_777", &SearchOptions::default()).unwrap().hits.is_empty(),
+        "finance key must never find RD secrets!"
+    );
+    assert!(
+        fin.search("ADMIN_TOP_SECRET_000", &SearchOptions::default()).unwrap().hits.is_empty(),
+        "finance key must never find Admin secrets!"
+    );
+    assert!(fin.verify().is_ok());
+
+    let fin_ext = tempdir().unwrap();
+    fin.extract_all(fin_ext.path(), &ExtractOptions::default()).unwrap();
+    assert!(fin_ext.path().join("finance/payroll.txt").exists());
+    assert!(fin_ext.path().join("public/handbook.txt").exists());
+    assert!(!fin_ext.path().join("rd").exists());
+    assert!(!fin_ext.path().join("admin_only").exists());
+
+    // 6. R&D Key view: ONLY rd/* + public/* visible and searchable!
+    let rd = MizarArchive::open(&arc_path, Some("rd-pass-222")).unwrap();
+    assert_eq!(rd.access_scope().unwrap().label, "研发部");
+    let rd_paths: Vec<&str> = rd.files().iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(rd_paths, vec!["public/handbook.txt", "rd/architecture.txt"]);
+    assert_eq!(
+        rd.search("RD_KERNEL_SECRET_777", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert_eq!(
+        rd.search("HANDBOOK_PUBLIC_OK_2026", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert!(rd.search("SALARY_SECRET_999", &SearchOptions::default()).unwrap().hits.is_empty());
+    assert!(rd.verify().is_ok());
+
+    // 7. Guest Key view: ONLY public/handbook.txt!
+    let guest = MizarArchive::open(&arc_path, Some("guest-pass-333")).unwrap();
+    assert_eq!(guest.access_scope().unwrap().label, "外部访客");
+    let guest_paths: Vec<&str> = guest.files().iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(guest_paths, vec!["public/handbook.txt"]);
+    assert!(guest.search("SALARY_SECRET_999", &SearchOptions::default()).unwrap().hits.is_empty());
+    assert!(guest.verify().is_ok());
+
+    // 8. Master Key view: sees ALL 6 files across all 4 compartments!
+    let master = MizarArchive::open(&arc_path, Some("admin-master-2026")).unwrap();
+    assert!(master.access_scope().unwrap().is_master);
+    assert_eq!(master.files().len(), 6);
+    assert_eq!(
+        master.search("ADMIN_TOP_SECRET_000", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert_eq!(
+        master.search("BUDGET_DOCX_SECRET_42", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert_eq!(
+        master.search("RD_KERNEL_SECRET_777", &SearchOptions::default()).unwrap().hits.len(),
+        1
+    );
+    assert!(master.verify().is_ok());
+
+    // 9. Anti-downgrade tampering defense: forging header encryption_mode with valid CRC fails AAD!
+    let mut tampered = raw_bytes.clone();
+    let mut forged_hdr = mizar_format::FileHeader::decode(tampered[0..96].try_into().unwrap()).unwrap();
+    forged_hdr.encryption_mode = EncryptionMode::FullStealth;
+    tampered[0..96].copy_from_slice(&forged_hdr.encode());
+    let tampered_path = out.path().join("tampered.mzf");
+    fs::write(&tampered_path, &tampered).unwrap();
+    assert!(MizarArchive::open(&tampered_path, Some("admin-master-2026")).is_err());
+    assert!(MizarArchive::open(&tampered_path, Some("fin-pass-111")).is_err());
+}

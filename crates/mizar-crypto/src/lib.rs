@@ -99,6 +99,12 @@ pub fn generate_nonce() -> [u8; 24] {
     nonce
 }
 
+pub fn generate_random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    key
+}
+
 /// Domain-separated derived keys kept in memory with automatic zeroization on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MasterKeys {
@@ -124,17 +130,42 @@ impl MasterKeys {
             .hash_password_into(password, &salt, &mut master)
             .map_err(|e| CryptoError::KdfFailed(e.to_string()))?;
 
-        let verify_key = blake3::derive_key("mizar v1 key verifier", &master);
-        let chunk_key = blake3::derive_key("mizar v1 chunk aead", &master);
-        let meta_key = blake3::derive_key("mizar v1 metadata aead", &master);
+        let keys = Self::from_raw_key(&master, salt);
         master.zeroize();
+        Ok(keys)
+    }
 
-        Ok(Self {
+    /// Derives domain-separated subkeys (`verify_key`, `chunk_key`, `meta_key`) from a
+    /// random 256-bit key (used for isolated compartments in `MultiScope` archives).
+    pub fn from_raw_key(raw_key: &[u8; 32], salt: [u8; 16]) -> Self {
+        let verify_key = blake3::derive_key("mizar v1 key verifier", raw_key);
+        let chunk_key = blake3::derive_key("mizar v1 chunk aead", raw_key);
+        let meta_key = blake3::derive_key("mizar v1 metadata aead", raw_key);
+        Self {
             salt,
             verify_key,
             chunk_key,
             meta_key,
-        })
+        }
+    }
+
+    /// Computes a keyed BLAKE3-256 MAC authenticating one `MultiScope` compartment's metadata sections.
+    pub fn compute_compartment_mac(
+        &self,
+        header_prefix_48: &[u8; 48],
+        domain_id: u32,
+        ct_section: &[u8],
+        mf_section: &[u8],
+        idx_dir_section: &[u8],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_keyed(&self.verify_key);
+        hasher.update(b"mizar-v1.1-domain-mac");
+        hasher.update(header_prefix_48);
+        hasher.update(&domain_id.to_le_bytes());
+        hasher.update(blake3::hash(ct_section).as_bytes());
+        hasher.update(blake3::hash(mf_section).as_bytes());
+        hasher.update(blake3::hash(idx_dir_section).as_bytes());
+        *hasher.finalize().as_bytes()
     }
 
     /// Computes the keyed BLAKE3 header verifier binding all header metadata fields (`0..48`),
@@ -301,9 +332,110 @@ impl MasterKeys {
     }
 }
 
+/// Password-derived Key-Encryption-Key (KEK) used to wrap/unwrap individual `KeySlot`s
+/// in `MultiScope` archives. Derived with Argon2id ONCE per unlock attempt.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SlotWrapKey {
+    wrap_key: [u8; 32],
+}
+
+impl SlotWrapKey {
+    pub fn derive(
+        password: &[u8],
+        salt: [u8; 16],
+        params: KdfParams,
+    ) -> Result<Self, CryptoError> {
+        params.validate()?;
+        let argon_params = Params::new(params.mem_kib, params.iters, params.parallel, Some(32))
+            .map_err(|e| CryptoError::InvalidKdfParams(e.to_string()))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
+
+        let mut kek = [0u8; 32];
+        argon2
+            .hash_password_into(password, &salt, &mut kek)
+            .map_err(|e| CryptoError::KdfFailed(e.to_string()))?;
+        let wrap_key = blake3::derive_key("mizar v1.1 slot wrap aead", &kek);
+        kek.zeroize();
+        Ok(Self { wrap_key })
+    }
+
+    fn build_slot_aad(header_prefix_48: &[u8; 48], slot_id: u16) -> [u8; 65] {
+        let mut aad = [0u8; 65];
+        aad[0..48].copy_from_slice(header_prefix_48);
+        aad[48..63].copy_from_slice(b"mizar-v1.1-slot");
+        aad[63..65].copy_from_slice(&slot_id.to_le_bytes());
+        aad
+    }
+
+    pub fn wrap_grant(
+        &self,
+        header_prefix_48: &[u8; 48],
+        slot_id: u16,
+        grant_plaintext: &[u8],
+    ) -> Result<([u8; 24], Vec<u8>), CryptoError> {
+        let cipher = XChaCha20Poly1305::new((&self.wrap_key).into());
+        let nonce_bytes = generate_nonce();
+        let aad = Self::build_slot_aad(header_prefix_48, slot_id);
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: grant_plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::EncryptionFailed)?;
+        Ok((nonce_bytes, ciphertext))
+    }
+
+    pub fn unwrap_grant(
+        &self,
+        header_prefix_48: &[u8; 48],
+        slot_id: u16,
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let cipher = XChaCha20Poly1305::new((&self.wrap_key).into());
+        let aad = Self::build_slot_aad(header_prefix_48, slot_id);
+        cipher
+            .decrypt(
+                XNonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::WrongPassword)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_wrap_binds_header_and_slot_id() {
+        let salt = generate_salt();
+        let mut hdr = [0u8; 48];
+        hdr[9] = 3; // MultiScope
+        hdr[24..40].copy_from_slice(&salt);
+
+        let wrap = SlotWrapKey::derive(b"finance-key", salt, KdfPreset::TestFast.params()).unwrap();
+        let (nonce, ct) = wrap.wrap_grant(&hdr, 2, b"grant-payload").unwrap();
+        assert_eq!(wrap.unwrap_grant(&hdr, 2, &nonce, &ct).unwrap(), b"grant-payload");
+
+        // Wrong slot_id fails AAD!
+        assert!(wrap.unwrap_grant(&hdr, 3, &nonce, &ct).is_err());
+
+        // Tampered header mode bit fails AAD!
+        let mut bad_hdr = hdr;
+        bad_hdr[9] = 0;
+        assert!(wrap.unwrap_grant(&bad_hdr, 2, &nonce, &ct).is_err());
+
+        // Wrong password fails Poly1305 tag!
+        let wrong = SlotWrapKey::derive(b"other-key", salt, KdfPreset::TestFast.params()).unwrap();
+        assert!(wrong.unwrap_grant(&hdr, 2, &nonce, &ct).is_err());
+    }
 
     #[test]
     fn encrypt_decrypt_roundtrip_and_tamper_detection() {

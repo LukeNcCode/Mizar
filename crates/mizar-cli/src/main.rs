@@ -1,16 +1,64 @@
+mod serve;
+
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use mizar_core::legacy::convert_legacy_to_mizar_with_progress;
 use mizar_core::{
-    append_paths, compact_archive, pack_paths, remove_paths, DiffKind, ExtractOptions,
-    MizarArchive, PackOptions, SearchOptions,
+    add_multi_scope_key, append_paths, change_archive_password_with_progress, compact_archive,
+    is_http_url, list_multi_scope_keys, merge_archive_volumes_with_progress, mount_archive_drive,
+    pack_paths, parse_volume_size, remove_paths, reset_multi_scope_key_password,
+    revoke_multi_scope_key, search_multiple_archives, split_archive_volumes_with_progress,
+    DiffKind, ExtractOptions, MizarArchive, MultiSearchOptions, PackOptions, RemoteAuth,
+    RemoteOptions, ScopeKeySpec, SearchOptions,
 };
 use mizar_crypto::KdfPreset;
 use mizar_format::{EncryptionMode, Tier};
 use zeroize::Zeroizing;
+
+#[derive(Args, Default, Clone)]
+struct RemoteAuthArgs {
+    /// HTTP Basic / WebDAV username when opening an http(s):// archive URL
+    #[arg(long)]
+    http_user: Option<String>,
+    /// HTTP Basic / WebDAV password (can also be provided via MIZAR_HTTP_PASS env var)
+    #[arg(long)]
+    http_pass: Option<String>,
+    /// HTTP Bearer Token for remote object storage / API (or MIZAR_HTTP_TOKEN env var)
+    #[arg(long)]
+    http_token: Option<String>,
+    /// Optional HTTP/HTTPS proxy URL for remote direct-read (e.g. http://127.0.0.1:7897)
+    #[arg(long)]
+    proxy: Option<String>,
+}
+
+impl RemoteAuthArgs {
+    fn to_options(&self) -> RemoteOptions {
+        let http_pass = self
+            .http_pass
+            .clone()
+            .or_else(|| std::env::var("MIZAR_HTTP_PASS").ok())
+            .filter(|s| !s.is_empty());
+        let http_token = self
+            .http_token
+            .clone()
+            .or_else(|| std::env::var("MIZAR_HTTP_TOKEN").ok())
+            .filter(|s| !s.trim().is_empty());
+        RemoteOptions {
+            auth: RemoteAuth {
+                username: self.http_user.clone(),
+                password: http_pass.map(Zeroizing::new),
+                bearer_token: http_token.map(Zeroizing::new),
+                extra_headers: Vec::new(),
+            },
+            proxy: self.proxy.clone(),
+            ..Default::default()
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,44 +87,63 @@ enum Commands {
         /// Enable encryption (defaults to full stealth encryption hiding filenames & index)
         #[arg(short, long)]
         encrypt: bool,
-        /// Encryption mode when --encrypt is used: stealth (default) or content
+        /// Encryption mode when --encrypt is used: stealth (default), content, or multi
         #[arg(long, default_value = "stealth")]
         encrypt_mode: EncryptionMode,
         /// Password (prefer omitting -p to enter securely without echoing or exposing in process args)
         #[arg(short, long)]
         password: Option<String>,
+        /// Add a scoped access key (repeatable): "Label:Password:dir1,dir2" (enables MultiScope mode; -p is Master key)
+        #[arg(long = "scope-key", alias = "key")]
+        scope_key: Vec<String>,
         /// Use high-security Argon2id KDF (256 MiB RAM, slower unlock, stronger against GPU cracking)
         #[arg(long)]
         kdf_high: bool,
         /// Disable embedded full-text search index (enabled by default)
         #[arg(long)]
         no_index: bool,
+        /// Optional split volume size (e.g. 50M, 190M, 1.9G) producing .001, .002, ...
+        #[arg(long)]
+        split: Option<String>,
     },
-    /// List files inside a Mizar archive
+    /// List files inside a local or remote http(s):// Mizar archive (zero full download)
     Ls {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
-    /// Show detailed metadata and security info of a Mizar archive
+    /// Show detailed metadata and security info of a local or remote Mizar archive
     Info {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
-    /// Stream a single file directly to stdout without extracting the archive
+    /// Stream a single file directly to stdout without extracting or downloading the full archive
     Cat {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         file: String,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
-    /// Extract all files from a Mizar archive with Zip-Slip & Zip-Bomb security guards
+    /// Extract all or selected files from a local or remote Mizar archive with Zip-Slip & Zip-Bomb guards
     Extract {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         /// Destination directory
         #[arg(short = 'd', long, default_value = ".")]
         dest: PathBuf,
+        /// Optional archive-internal file or folder path(s) to extract selectively (repeatable; skips other remote chunks!)
+        #[arg(short = 's', long = "select")]
+        select: Vec<String>,
         #[arg(short, long)]
         password: Option<String>,
         /// Overwrite existing files in destination directory
@@ -88,10 +155,13 @@ enum Commands {
         /// Allow unusually high (>1000x) expansion ratio for legitimate sparse data
         #[arg(long)]
         allow_high_ratio: bool,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
-    /// Zero-extract millisecond full-text & regex search inside a Mizar archive
+    /// Zero-extract millisecond full-text & regex search inside a Mizar archive, URL, or folder of archives
     Search {
-        archive: PathBuf,
+        /// Local archive path, split volume (.001), http(s):// URL, OR directory of archives for cross-archive search
+        archive: String,
         query: String,
         /// Treat query as a regular expression
         #[arg(short, long)]
@@ -99,17 +169,25 @@ enum Commands {
         /// Case-insensitive matching
         #[arg(short, long)]
         ignore_case: bool,
+        /// Recursively scan subdirectories when searching a folder of archives
+        #[arg(short = 'R', long, default_value_t = true)]
+        recursive: bool,
         /// Maximum number of hits to display
         #[arg(short = 'n', long)]
         limit: Option<usize>,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
     /// Cryptographically verify every chunk and file integrity checksum
     Verify {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
     /// Stream-convert a legacy .zip / .7z / .tar / .tar.gz archive into .mzf / .mzb / .mzx (zero temp files!)
     Convert {
@@ -135,6 +213,9 @@ enum Commands {
         kdf_high: bool,
         #[arg(long)]
         no_index: bool,
+        /// Optional split volume size (e.g. 50M, 190M, 1.9G) producing .001, .002, ...
+        #[arg(long)]
+        split: Option<String>,
     },
     /// Append new or modified files/directories as a crash-safe incremental snapshot to an existing archive
     Append {
@@ -166,15 +247,19 @@ enum Commands {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// List all historical snapshots stored inside a Mizar archive
+    /// List all historical snapshots stored inside a local or remote Mizar archive
     History {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
     },
     /// Show file-level diff (Added / Modified / Removed) between two historical snapshots
     Diff {
-        archive: PathBuf,
+        /// Local archive path or http(s):// URL
+        archive: String,
         /// Starting snapshot version (defaults to latest - 1)
         #[arg(long)]
         from: Option<usize>,
@@ -183,11 +268,123 @@ enum Commands {
         to: Option<usize>,
         #[arg(short, long)]
         password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
+    },
+    /// Split an existing .mzf/.mzb/.mzx archive into numbered volumes (.part001.mzb, .part002.mzb, ...)
+    Split {
+        archive: PathBuf,
+        /// Size per volume (e.g. 50M, 190M, 1.9G)
+        #[arg(short, long)]
+        size: String,
+        /// Keep the original unsplit archive file after splitting
+        #[arg(long)]
+        keep_original: bool,
+    },
+    /// Merge numbered split volumes (.part001.mzb or .mzb.001, ...) back into a single archive
+    Merge {
+        /// Path to any part (e.g. backup.part001.mzb or backup.mzb.001)
+        part: PathBuf,
+        /// Optional output archive path (defaults to original unsplit archive name)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Rotate password without recompressing data (0.1s O(1) for MultiScope; zero-recompress AEAD stream for single-key)
+    Passwd {
+        archive: PathBuf,
+        /// Current password (omit to prompt securely)
+        #[arg(short, long)]
+        password: Option<String>,
+        /// New password (omit to prompt securely)
+        #[arg(long)]
+        new_password: Option<String>,
+    },
+    /// 0.1s KeyRing management for MultiScope archives (list, add, reset, revoke scoped keys)
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
+    /// Mount a local, encrypted, MultiScope, split-volume, or HTTP Range archive as a read-only Windows virtual drive (e.g. M:\)
+    Mount {
+        /// Local archive path, split volume (.001), or http(s):// URL
+        archive: String,
+        /// Preferred Windows drive letter (e.g. M or Z; defaults to first available preferring M)
+        #[arg(long)]
+        drive: Option<char>,
+        #[arg(short, long)]
+        password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
+    },
+    /// Serve local .mzf/.mzb/.mzx archives over a built-in HTTP Range server (for LAN sharing or zero-NAS testing)
+    Serve {
+        /// Archive file or directory containing .mzf/.mzb/.mzx archives
+        target: PathBuf,
+        /// Bind IP address (defaults to loopback 127.0.0.1; use 0.0.0.0 for LAN sharing)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Listening TCP port
+        #[arg(short = 'P', long, default_value_t = 8765)]
+        port: u16,
+        /// Optional HTTP Basic Auth in 'username:password' format
+        #[arg(long)]
+        auth: Option<String>,
+        /// Optional simulated bandwidth cap in KiB/s (e.g. 2048 for 2 MiB/s)
+        #[arg(long, default_value_t = 0)]
+        throttle_kbps: u64,
     },
     /// Manage Windows File Explorer integration (Preview Pane + Right-Click Context Menu, zero admin needed)
     Preview {
         #[command(subcommand)]
         action: PreviewAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysAction {
+    /// List all key slots and isolated compartments (requires Master password)
+    List {
+        archive: PathBuf,
+        #[arg(short, long)]
+        password: Option<String>,
+    },
+    /// Add a new scoped key in ~0.1s (zero data recompression)
+    Add {
+        archive: PathBuf,
+        /// Role label (e.g. "审计组")
+        #[arg(long)]
+        label: String,
+        /// Comma-separated authorized folder/file paths (e.g. "finance,public")
+        #[arg(long)]
+        scopes: String,
+        /// Master admin password (omit to prompt)
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Password for the new scoped key (omit to prompt)
+        #[arg(long)]
+        key_password: Option<String>,
+    },
+    /// Revoke (delete) a scoped key slot in ~0.1s and wipe it from the archive
+    Revoke {
+        archive: PathBuf,
+        /// Slot ID to revoke (see `mizar keys list`; cannot revoke Master slot #0)
+        #[arg(long)]
+        slot: u16,
+        #[arg(short, long)]
+        password: Option<String>,
+    },
+    /// Reset a scoped key's password as Master admin in ~0.1s
+    Reset {
+        archive: PathBuf,
+        /// Slot ID to reset
+        #[arg(long)]
+        slot: u16,
+        /// Master admin password (omit to prompt)
+        #[arg(short, long)]
+        password: Option<String>,
+        /// New password for that slot (omit to prompt)
+        #[arg(long)]
+        new_password: Option<String>,
     },
 }
 
@@ -215,10 +412,19 @@ fn main() -> Result<()> {
             encrypt,
             encrypt_mode,
             password,
+            scope_key,
             kdf_high,
             no_index,
+            split,
         } => {
-            let enc_mode = if encrypt || password.is_some() {
+            let split_bytes = match split {
+                Some(ref spec) => Some(parse_volume_size(spec)?),
+                None => None,
+            };
+            let parsed_scope_keys = parse_cli_scope_keys(&scope_key)?;
+            let enc_mode = if !parsed_scope_keys.is_empty() {
+                EncryptionMode::MultiScope
+            } else if encrypt || password.is_some() {
                 if encrypt_mode == EncryptionMode::None {
                     EncryptionMode::FullStealth
                 } else {
@@ -232,8 +438,18 @@ fn main() -> Result<()> {
                 if let Some(p) = password {
                     Some(Zeroizing::new(p))
                 } else {
-                    let p1 = Zeroizing::new(rpassword::prompt_password("Enter archive password: ")?);
-                    let p2 = Zeroizing::new(rpassword::prompt_password("Confirm archive password: ")?);
+                    let prompt1 = if enc_mode.is_multi_scope() {
+                        "Enter Master (Admin) password: "
+                    } else {
+                        "Enter archive password: "
+                    };
+                    let prompt2 = if enc_mode.is_multi_scope() {
+                        "Confirm Master (Admin) password: "
+                    } else {
+                        "Confirm archive password: "
+                    };
+                    let p1 = Zeroizing::new(rpassword::prompt_password(prompt1)?);
+                    let p2 = Zeroizing::new(rpassword::prompt_password(prompt2)?);
                     if *p1 != *p2 {
                         bail!("passwords do not match");
                     }
@@ -247,6 +463,7 @@ fn main() -> Result<()> {
                 tier,
                 encryption: enc_mode,
                 password: pw,
+                scope_keys: parsed_scope_keys,
                 kdf_preset: if kdf_high {
                     KdfPreset::High
                 } else {
@@ -280,9 +497,23 @@ fn main() -> Result<()> {
                 ratio,
                 stats.elapsed_ms
             );
+            if let Some(part_sz) = split_bytes {
+                let sp = split_archive_volumes_with_progress(&stats.output_path, part_sz, true, None)?;
+                println!(
+                    "  Split into {} volume(s) ({} each): {} .. {}",
+                    sp.part_paths.len(),
+                    format_bytes(sp.part_size),
+                    sp.part_paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
+                    sp.part_paths.last().map(|p| p.display().to_string()).unwrap_or_default(),
+                );
+            }
         }
-        Commands::Ls { archive, password } => {
-            let arc = open_with_optional_prompt(&archive, password, false)?;
+        Commands::Ls {
+            archive,
+            password,
+            remote,
+        } => {
+            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
             println!("{:>12}  {:>4}  PATH", "SIZE", "TYPE");
             for f in arc.files() {
                 println!(
@@ -293,9 +524,25 @@ fn main() -> Result<()> {
                 );
             }
             println!("\nTotal: {} files", arc.files().len());
+            if let Some(scope) = arc.access_scope() {
+                println!(
+                    "Access Key: {} ({})",
+                    scope.label,
+                    if scope.is_master {
+                        "Full Master Access".to_string()
+                    } else {
+                        format!("Scoped: {}", scope.scopes.join(", "))
+                    }
+                );
+            }
+            print_remote_summary(&arc);
         }
-        Commands::Info { archive, password } => {
-            let arc = open_with_optional_prompt(&archive, password, false)?;
+        Commands::Info {
+            archive,
+            password,
+            remote,
+        } => {
+            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
             let h = arc.header();
             let total_raw: u64 = arc.files().iter().map(|f| f.size).sum();
             let ratio = if total_raw > 0 {
@@ -303,10 +550,21 @@ fn main() -> Result<()> {
             } else {
                 100.0
             };
-            println!("Mizar Archive: {}", archive.display());
+            println!("Mizar Archive: {archive}");
             println!("  Format Version : {}.{}", h.version_major, h.version_minor);
             println!("  Tier           : {}", h.tier.display_name());
             println!("  Encryption     : {:?}", h.encryption_mode);
+            if let Some(scope) = arc.access_scope() {
+                println!(
+                    "  Unlocked Key   : {} [{}]",
+                    scope.label,
+                    if scope.is_master {
+                        "Master".to_string()
+                    } else {
+                        format!("Scopes: {}", scope.scopes.join(", "))
+                    }
+                );
+            }
             if h.encryption_mode.is_encrypted() {
                 println!(
                     "  Argon2id KDF   : {} MiB RAM / {} iters / {} lanes",
@@ -326,26 +584,31 @@ fn main() -> Result<()> {
                 format_bytes(arc.archive_size()),
                 ratio
             );
+            print_remote_summary(&arc);
         }
         Commands::Cat {
             archive,
             file,
             password,
+            remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true)?;
+            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let data = arc.read_file(&file)?;
             let mut stdout = io::stdout().lock();
             stdout.write_all(&data)?;
+            print_remote_summary(&arc);
         }
         Commands::Extract {
             archive,
             dest,
+            select,
             password,
             overwrite,
             max_size,
             allow_high_ratio,
+            remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true)?;
+            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let mut opts = ExtractOptions {
                 overwrite,
                 allow_high_ratio,
@@ -354,7 +617,11 @@ fn main() -> Result<()> {
             if let Some(m) = max_size {
                 opts.max_total_bytes = m;
             }
-            let stats = arc.extract_all(&dest, &opts)?;
+            let stats = if select.is_empty() {
+                arc.extract_all(&dest, &opts)?
+            } else {
+                arc.extract_selected_with_progress(&select, &dest, &opts, None)?
+            };
             println!(
                 "Extracted {} files ({}) into '{}' in {} ms",
                 stats.files_extracted,
@@ -362,16 +629,50 @@ fn main() -> Result<()> {
                 dest.display(),
                 stats.elapsed_ms
             );
+            print_remote_summary(&arc);
         }
         Commands::Search {
             archive,
             query,
             regex,
             ignore_case,
+            recursive,
             limit,
             password,
+            remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true)?;
+            if !is_http_url(&archive) && Path::new(&archive).is_dir() {
+                let passwords = password
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![Zeroizing::new(s)])
+                    .unwrap_or_default();
+                let opts = MultiSearchOptions {
+                    regex,
+                    case_insensitive: ignore_case,
+                    recursive,
+                    max_matches: limit,
+                    passwords,
+                };
+                let report = search_multiple_archives(&[PathBuf::from(&archive)], &query, &opts)?;
+                for hit in &report.hits {
+                    println!(
+                        "[{}] {}:{}: {}",
+                        hit.archive_name, hit.path, hit.line_number, hit.line_text
+                    );
+                }
+                eprintln!(
+                    "\n[mizar multi-search] {} hit(s) across {}/{} archives ({} skipped locked) | chunks {}/{} | {} ms",
+                    report.hits.len(),
+                    report.archives_matched,
+                    report.archives_searched,
+                    report.archives_skipped_locked,
+                    report.candidate_chunks,
+                    report.total_chunks,
+                    report.elapsed_ms
+                );
+                return Ok(());
+            }
+            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let opts = SearchOptions {
                 regex,
                 case_insensitive: ignore_case,
@@ -393,9 +694,14 @@ fn main() -> Result<()> {
                 },
                 report.elapsed_us as f64 / 1000.0
             );
+            print_remote_summary(&arc);
         }
-        Commands::Verify { archive, password } => {
-            let arc = open_with_optional_prompt(&archive, password, true)?;
+        Commands::Verify {
+            archive,
+            password,
+            remote,
+        } => {
+            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let report = arc.verify()?;
             println!(
                 "OK: verified {} files / {} chunks ({} raw -> {} archive) [{} | {:?}] in {} ms",
@@ -407,6 +713,7 @@ fn main() -> Result<()> {
                 report.encryption,
                 report.elapsed_ms
             );
+            print_remote_summary(&arc);
         }
         Commands::Convert {
             input,
@@ -418,7 +725,12 @@ fn main() -> Result<()> {
             password,
             kdf_high,
             no_index,
+            split,
         } => {
+            let split_bytes = match split {
+                Some(ref spec) => Some(parse_volume_size(spec)?),
+                None => None,
+            };
             let enc_mode = if encrypt || password.is_some() {
                 if encrypt_mode == EncryptionMode::None {
                     EncryptionMode::FullStealth
@@ -483,6 +795,16 @@ fn main() -> Result<()> {
                 ratio,
                 stats.elapsed_ms
             );
+            if let Some(part_sz) = split_bytes {
+                let sp = split_archive_volumes_with_progress(&stats.output_path, part_sz, true, None)?;
+                println!(
+                    "  Split into {} volume(s) ({} each): {} .. {}",
+                    sp.part_paths.len(),
+                    format_bytes(sp.part_size),
+                    sp.part_paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
+                    sp.part_paths.last().map(|p| p.display().to_string()).unwrap_or_default(),
+                );
+            }
         }
         Commands::Append {
             archive,
@@ -576,8 +898,12 @@ fn main() -> Result<()> {
                 cstats.elapsed_ms
             );
         }
-        Commands::History { archive, password } => {
-            let arc = open_with_optional_prompt(&archive, password, false)?;
+        Commands::History {
+            archive,
+            password,
+            remote,
+        } => {
+            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
             let snaps = arc.list_snapshots()?;
             println!("{:>6}  {:>8}  {:>12}  {:>8}  INDEX", "VER", "FILES", "RAW SIZE", "CHUNKS");
             for s in &snaps {
@@ -592,17 +918,20 @@ fn main() -> Result<()> {
                     latest
                 );
             }
+            print_remote_summary(&arc);
         }
         Commands::Diff {
             archive,
             from,
             to,
             password,
+            remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, false)?;
+            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
             let snaps = arc.list_snapshots()?;
             if snaps.len() < 2 {
                 println!("Only 1 snapshot (v1) exists in this archive; nothing to diff yet.");
+                print_remote_summary(&arc);
                 return Ok(());
             }
             let to_v = to.unwrap_or(snaps.len());
@@ -627,6 +956,221 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            print_remote_summary(&arc);
+        }
+        Commands::Split {
+            archive,
+            size,
+            keep_original,
+        } => {
+            let part_sz = parse_volume_size(&size)?;
+            let st = split_archive_volumes_with_progress(&archive, part_sz, !keep_original, None)?;
+            println!(
+                "Split {} ({}) into {} volume(s) of {} in {} ms:",
+                st.source_path.display(),
+                format_bytes(st.total_bytes),
+                st.part_paths.len(),
+                format_bytes(st.part_size),
+                st.elapsed_ms
+            );
+            for p in &st.part_paths {
+                println!("  {}", p.display());
+            }
+        }
+        Commands::Merge { part, output } => {
+            let st = merge_archive_volumes_with_progress(&part, output.as_deref(), None)?;
+            println!(
+                "Merged {} volume(s) -> {} ({}) in {} ms",
+                st.parts_merged,
+                st.output_path.display(),
+                format_bytes(st.total_bytes),
+                st.elapsed_ms
+            );
+        }
+        Commands::Passwd {
+            archive,
+            password,
+            new_password,
+        } => {
+            let old_pw = match password {
+                Some(p) => Zeroizing::new(p),
+                None => Zeroizing::new(rpassword::prompt_password("Enter current password: ")?),
+            };
+            let new_pw = match new_password {
+                Some(p) => Zeroizing::new(p),
+                None => {
+                    let p1 = Zeroizing::new(rpassword::prompt_password("Enter new password: ")?);
+                    let p2 = Zeroizing::new(rpassword::prompt_password("Confirm new password: ")?);
+                    if *p1 != *p2 {
+                        bail!("new passwords do not match");
+                    }
+                    p1
+                }
+            };
+            let st = change_archive_password_with_progress(&archive, &old_pw, &new_pw, None)?;
+            println!(
+                "Password updated for {} ({:?} | {}) in {} ms",
+                archive.display(),
+                st.encryption,
+                if st.zero_data_rewrite {
+                    "O(1) KeyRing hot-swap, 0 data rewritten"
+                } else {
+                    "zero-recompression AEAD stream"
+                },
+                st.elapsed_ms
+            );
+        }
+        Commands::Keys { action } => match action {
+            KeysAction::List { archive, password } => {
+                let mpw = match password {
+                    Some(p) => Zeroizing::new(p),
+                    None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
+                };
+                let ov = list_multi_scope_keys(&archive, &mpw)?;
+                println!("KeyRing slots ({} active):", ov.slots.len());
+                for s in &ov.slots {
+                    println!(
+                        "  [slot #{:<2}] {}  ({})",
+                        s.slot_id,
+                        s.label,
+                        if s.is_master {
+                            "Master — Full Access".to_string()
+                        } else if s.scopes.is_empty() {
+                            "Scoped".to_string()
+                        } else {
+                            format!("Scopes: {}", s.scopes.join(", "))
+                        }
+                    );
+                }
+                println!("\nIsolated Compartments ({}):", ov.compartments.len());
+                for c in &ov.compartments {
+                    println!(
+                        "  Compartment #{}: {} file(s) [{}]",
+                        c.domain_id,
+                        c.file_count,
+                        c.top_prefixes.join(", ")
+                    );
+                }
+            }
+            KeysAction::Add {
+                archive,
+                label,
+                scopes,
+                password,
+                key_password,
+            } => {
+                let mpw = match password {
+                    Some(p) => Zeroizing::new(p),
+                    None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
+                };
+                let kpw = match key_password {
+                    Some(p) => Zeroizing::new(p),
+                    None => {
+                        let p1 = Zeroizing::new(rpassword::prompt_password(format!(
+                            "Enter password for new key '{label}': "
+                        ))?);
+                        let p2 = Zeroizing::new(rpassword::prompt_password(format!(
+                            "Confirm password for '{label}': "
+                        ))?);
+                        if *p1 != *p2 {
+                            bail!("passwords do not match");
+                        }
+                        p1
+                    }
+                };
+                let scope_list: Vec<String> = scopes
+                    .split([',', ';'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                let st = add_multi_scope_key(
+                    &archive,
+                    &mpw,
+                    ScopeKeySpec {
+                        label: label.clone(),
+                        password: kpw,
+                        scopes: scope_list,
+                    },
+                )?;
+                println!(
+                    "Added key '{label}' (total {} slots, 0 data rewritten) in {} ms",
+                    st.slot_count, st.elapsed_ms
+                );
+            }
+            KeysAction::Revoke {
+                archive,
+                slot,
+                password,
+            } => {
+                let mpw = match password {
+                    Some(p) => Zeroizing::new(p),
+                    None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
+                };
+                let st = revoke_multi_scope_key(&archive, &mpw, slot)?;
+                println!(
+                    "Revoked slot #{slot} and wiped from KeyRing ({} active slots remaining) in {} ms",
+                    st.slot_count, st.elapsed_ms
+                );
+            }
+            KeysAction::Reset {
+                archive,
+                slot,
+                password,
+                new_password,
+            } => {
+                let mpw = match password {
+                    Some(p) => Zeroizing::new(p),
+                    None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
+                };
+                let npw = match new_password {
+                    Some(p) => Zeroizing::new(p),
+                    None => {
+                        let p1 = Zeroizing::new(rpassword::prompt_password(format!(
+                            "Enter new password for slot #{slot}: "
+                        ))?);
+                        let p2 = Zeroizing::new(rpassword::prompt_password("Confirm new password: ")?);
+                        if *p1 != *p2 {
+                            bail!("passwords do not match");
+                        }
+                        p1
+                    }
+                };
+                let st = reset_multi_scope_key_password(&archive, &mpw, slot, &npw)?;
+                println!(
+                    "Reset password for slot #{slot} (0 data rewritten) in {} ms",
+                    st.elapsed_ms
+                );
+            }
+        },
+        Commands::Mount {
+            archive,
+            drive,
+            password,
+            remote,
+        } => {
+            let arc = Arc::new(open_with_optional_prompt(&archive, password, true, &remote)?);
+            let mut mounted = mount_archive_drive(arc, &archive, drive)?;
+            println!(
+                "Mounted '{}' -> {} ({} files, read-only, zero full extraction)",
+                archive,
+                mounted.info().drive_root,
+                mounted.info().file_count
+            );
+            println!("Open {} in File Explorer or any app. Press Enter here to unmount cleanly...", mounted.info().drive_root);
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+            mounted.unmount()?;
+            println!("Unmounted cleanly.");
+        }
+        Commands::Serve {
+            target,
+            bind,
+            port,
+            auth,
+            throttle_kbps,
+        } => {
+            serve::run_serve(target, bind, port, auth, throttle_kbps)?;
         }
         Commands::Preview { action } => {
             #[cfg(windows)]
@@ -698,30 +1242,120 @@ fn resolve_modify_password(
     }
 }
 
+fn open_target(
+    target: &str,
+    password: Option<&str>,
+    remote: &RemoteAuthArgs,
+) -> std::result::Result<MizarArchive, mizar_core::MizarError> {
+    if is_http_url(target) {
+        let opts = remote.to_options();
+        MizarArchive::open_url(target, password, &opts)
+    } else {
+        MizarArchive::open(Path::new(target), password)
+    }
+}
+
 fn open_with_optional_prompt(
-    path: &PathBuf,
+    target: &str,
     password: Option<String>,
     needs_content_access: bool,
+    remote: &RemoteAuthArgs,
 ) -> Result<MizarArchive> {
     if let Some(pw) = password {
         let z = Zeroizing::new(pw);
-        return Ok(MizarArchive::open(path, Some(z.as_str()))?);
+        return Ok(open_target(target, Some(z.as_str()), remote)?);
     }
-    match MizarArchive::open(path, None) {
+    match open_target(target, None, remote) {
         Ok(arc) => {
             if needs_content_access && arc.header().encryption_mode.is_encrypted() {
                 let pw = Zeroizing::new(rpassword::prompt_password("Enter archive password: ")?);
-                Ok(MizarArchive::open(path, Some(pw.as_str()))?)
+                Ok(open_target(target, Some(pw.as_str()), remote)?)
             } else {
                 Ok(arc)
             }
         }
         Err(mizar_core::MizarError::PasswordRequired) => {
             let pw = Zeroizing::new(rpassword::prompt_password("Enter archive password: ")?);
-            Ok(MizarArchive::open(path, Some(pw.as_str()))?)
+            Ok(open_target(target, Some(pw.as_str()), remote)?)
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn print_remote_summary(arc: &MizarArchive) {
+    if let Some(st) = arc.remote_stats() {
+        let saved_pct = if st.total_size > 0 {
+            (1.0 - (st.bytes_downloaded as f64 / st.total_size as f64)).clamp(0.0, 1.0) * 100.0
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[HTTP Range] downloaded {} / {} (saved {:.2}% | {} reqs | {} cache hits)",
+            format_bytes(st.bytes_downloaded),
+            format_bytes(st.total_size),
+            saved_pct,
+            st.requests,
+            st.cache_hits
+        );
+    }
+}
+
+fn parse_cli_scope_keys(raw_specs: &[String]) -> Result<Vec<ScopeKeySpec>> {
+    let mut out = Vec::with_capacity(raw_specs.len());
+    for raw in raw_specs {
+        let mut parts = raw.splitn(3, ':');
+        let label = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+                )
+            })?
+            .to_string();
+        let pw_part = parts.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+            )
+        })?;
+        let scopes_part = parts.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+            )
+        })?;
+
+        let password = if pw_part.is_empty() {
+            let p1 = Zeroizing::new(rpassword::prompt_password(format!(
+                "Enter password for key '{label}': "
+            ))?);
+            let p2 = Zeroizing::new(rpassword::prompt_password(format!(
+                "Confirm password for key '{label}': "
+            ))?);
+            if *p1 != *p2 {
+                bail!("passwords do not match for key '{label}'");
+            }
+            p1
+        } else {
+            Zeroizing::new(pw_part.to_string())
+        };
+
+        let scopes: Vec<String> = scopes_part
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if scopes.is_empty() {
+            bail!("--scope-key '{label}' must specify at least one directory/file scope");
+        }
+        out.push(ScopeKeySpec {
+            label,
+            password,
+            scopes,
+        });
+    }
+    Ok(out)
 }
 
 fn format_bytes(n: u64) -> String {
