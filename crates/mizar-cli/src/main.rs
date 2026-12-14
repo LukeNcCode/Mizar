@@ -64,7 +64,7 @@ impl RemoteAuthArgs {
 #[command(
     name = "mizar",
     version,
-    about = "Mizar (开阳星) — Fast, encrypted, instant-searchable archive engine (.mzf / .mzb / .mzx)"
+    about = "Mizar — Fast, encrypted, instant-searchable archive engine (.mzf / .mzb / .mzx)"
 )]
 struct Cli {
     #[command(subcommand)]

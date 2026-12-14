@@ -1,3 +1,4 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Once;
@@ -627,23 +628,26 @@ unsafe extern "system" fn enter_edit_subclass_proc(
     uidsubclass: usize,
     dwrefdata: usize,
 ) -> LRESULT {
-    match msg {
-        WM_KEYDOWN if wparam.0 as u16 == VK_RETURN.0 => {
-            let parent = GetParent(hwnd).unwrap_or_default();
-            if !parent.0.is_null() {
-                let _ = PostMessageW(parent, WM_COMMAND, WPARAM(dwrefdata), LPARAM(0));
+    catch_unwind(AssertUnwindSafe(|| {
+        match msg {
+            WM_KEYDOWN if wparam.0 as u16 == VK_RETURN.0 => {
+                let parent = GetParent(hwnd).unwrap_or_default();
+                if !parent.0.is_null() {
+                    let _ = PostMessageW(parent, WM_COMMAND, WPARAM(dwrefdata), LPARAM(0));
+                }
+                return LRESULT(0);
             }
-            return LRESULT(0);
+            WM_CHAR if wparam.0 == 0x0D => {
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(enter_edit_subclass_proc), uidsubclass);
+            }
+            _ => {}
         }
-        WM_CHAR if wparam.0 == 0x0D => {
-            return LRESULT(0);
-        }
-        WM_NCDESTROY => {
-            let _ = RemoveWindowSubclass(hwnd, Some(enter_edit_subclass_proc), uidsubclass);
-        }
-        _ => {}
-    }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefSubclassProc(hwnd, msg, wparam, lparam))
 }
 
 unsafe fn install_dark_header_subclass(hwnd_list: HWND, text_color: u32, bk_color: u32) {
@@ -665,32 +669,45 @@ unsafe extern "system" fn dark_list_subclass_proc(
     uidsubclass: usize,
     dwrefdata: usize,
 ) -> LRESULT {
-    match msg {
-        WM_NOTIFY if lparam.0 != 0 => {
-            let nmhdr = &*(lparam.0 as *const NMHDR);
-            if nmhdr.code == NM_CUSTOMDRAW {
-                let nmcd = &*(lparam.0 as *const NMCUSTOMDRAW);
-                if nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
-                }
-                if nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
-                    let text_color = (dwrefdata as u64 & 0x00FF_FFFF) as u32;
-                    let bk_color = ((dwrefdata as u64 >> 24) & 0x00FF_FFFF) as u32;
-                    SetTextColor(nmcd.hdc, COLORREF(text_color));
-                    SetBkColor(nmcd.hdc, COLORREF(bk_color));
-                    return LRESULT(CDRF_DODEFAULT as isize);
+    catch_unwind(AssertUnwindSafe(|| {
+        match msg {
+            WM_NOTIFY if lparam.0 != 0 => {
+                let nmhdr = &*(lparam.0 as *const NMHDR);
+                if nmhdr.code == NM_CUSTOMDRAW {
+                    let nmcd = &*(lparam.0 as *const NMCUSTOMDRAW);
+                    if nmcd.dwDrawStage == CDDS_PREPAINT {
+                        return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    }
+                    if nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+                        let text_color = (dwrefdata as u64 & 0x00FF_FFFF) as u32;
+                        let bk_color = ((dwrefdata as u64 >> 24) & 0x00FF_FFFF) as u32;
+                        SetTextColor(nmcd.hdc, COLORREF(text_color));
+                        SetBkColor(nmcd.hdc, COLORREF(bk_color));
+                        return LRESULT(CDRF_DODEFAULT as isize);
+                    }
                 }
             }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(dark_list_subclass_proc), uidsubclass);
+            }
+            _ => {}
         }
-        WM_NCDESTROY => {
-            let _ = RemoveWindowSubclass(hwnd, Some(dark_list_subclass_proc), uidsubclass);
-        }
-        _ => {}
-    }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefSubclassProc(hwnd, msg, wparam, lparam))
 }
 
 unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    catch_unwind(AssertUnwindSafe(|| host_wnd_proc_inner(hwnd, msg, wparam, lparam)))
+        .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn host_wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1192,21 +1209,49 @@ impl PreviewUiState {
 
     fn load_image_preview(&mut self, archive_path: &str) -> bool {
         const MAX_PREVIEW_IMG_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_PREVIEW_PIXELS: u64 = 36_000_000;
         let Some(ref arc) = self.archive else {
             return false;
         };
+        // Pre-check archive entry size BEFORE decompressing into RAM inside prevhost.exe!
+        if let Some(ent) = arc.files().iter().find(|e| e.path == archive_path) {
+            if ent.size == 0 || ent.size > MAX_PREVIEW_IMG_BYTES as u64 {
+                return false;
+            }
+        }
         let Ok(bytes) = arc.read_file(archive_path) else {
             return false;
         };
         if bytes.is_empty() || bytes.len() > MAX_PREVIEW_IMG_BYTES {
             return false;
         }
-        let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+        // Header-only dimension check BEFORE pixel allocation (blocks PNG/GIF decompression bombs!)
+        let Ok(dim_reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() else {
+            return false;
+        };
+        let Ok((hdr_w, hdr_h)) = dim_reader.into_dimensions() else {
+            return false;
+        };
+        if hdr_w == 0
+            || hdr_h == 0
+            || (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_PREVIEW_PIXELS
+        {
+            return false;
+        }
+        let Ok(mut dec_reader) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() else {
+            return false;
+        };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        dec_reader.limits(limits);
+        let Ok(dyn_img) = dec_reader.decode() else {
             return false;
         };
         let rgba = dyn_img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 36_000_000 {
+        if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_PREVIEW_PIXELS {
             return false;
         }
         // Alpha-blend onto theme preview background and convert RGBA -> BGRA for GDI StretchDIBits

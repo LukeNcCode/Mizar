@@ -1154,3 +1154,88 @@ fn multi_scope_cryptographic_isolation_and_zero_leakage() {
     assert!(MizarArchive::open(&tampered_path, Some("admin-master-2026")).is_err());
     assert!(MizarArchive::open(&tampered_path, Some("fin-pass-111")).is_err());
 }
+
+#[test]
+fn rejects_case_colliding_paths_and_legacy_conversion_zip_bomb() {
+    use mizar_core::legacy::convert_legacy_to_mizar_with_progress;
+    use mizar_core::VirtualInputFile;
+
+    let tmp = tempdir().unwrap();
+
+    // 1. H-2 regression: archive containing case-colliding entries (`README.md` vs `readme.md`)
+    // MUST be rejected on Windows/macOS before parallel extraction writes a single byte!
+    let collide_arc = tmp.path().join("collide.mzf");
+    let vfiles = vec![
+        VirtualInputFile {
+            archive_path: "docs/README.md".to_string(),
+            data: b"version A".to_vec(),
+            mtime: 0,
+        },
+        VirtualInputFile {
+            archive_path: "docs/readme.md".to_string(),
+            data: b"version B".to_vec(),
+            mtime: 0,
+        },
+    ];
+    mizar_core::pack_virtual_entries_with_progress(
+        vfiles,
+        &collide_arc,
+        &PackOptions {
+            tier: Tier::Fast,
+            build_index: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let arc = MizarArchive::open(&collide_arc, None).unwrap();
+    let ext_dir = tmp.path().join("ext_collide");
+    let res = arc.extract_all(&ext_dir, &ExtractOptions::default());
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        assert!(
+            matches!(res, Err(MizarError::IntegrityFailed(_))),
+            "expected IntegrityFailed on case-colliding paths, got {res:?}"
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        assert!(res.is_ok());
+    }
+
+    // 2. M-3 regression: 300 MiB all-zero `.7z` bomb (~45 KiB compressed -> ~6500x ratio > 1000x)
+    // MUST be rejected immediately by `convert_legacy_to_mizar_with_progress` via `check_legacy_ratio`!
+    let bomb_src = tmp.path().join("bomb_src");
+    fs::create_dir_all(&bomb_src).unwrap();
+    {
+        let mut f = fs::File::create(bomb_src.join("zeros.bin")).unwrap();
+        let block = vec![0u8; 1024 * 1024];
+        for _ in 0..300 {
+            f.write_all(&block).unwrap();
+        }
+    }
+    let bomb_7z = tmp.path().join("bomb.7z");
+    mizar_core::legacy::pack_legacy_with_progress(
+        &[bomb_src],
+        &bomb_7z,
+        mizar_core::legacy::LegacyFormat::SevenZ,
+        None,
+    )
+    .unwrap();
+    let bomb_out = tmp.path().join("bomb_out.mzf");
+    let conv_res = convert_legacy_to_mizar_with_progress(
+        &bomb_7z,
+        &bomb_out,
+        None,
+        &PackOptions {
+            tier: Tier::Fast,
+            build_index: false,
+            ..Default::default()
+        },
+        None,
+    );
+    assert!(
+        matches!(conv_res, Err(MizarError::ZipBombDetected(_))),
+        "expected ZipBombDetected on high-ratio legacy conversion, got {conv_res:?}"
+    );
+}

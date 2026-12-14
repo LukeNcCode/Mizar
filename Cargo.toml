@@ -12,11 +12,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 authors = ["Mizar Contributors"]
-description = "Mizar — Fast, secure, encrypted, instant-searchable next-gen archive engine (.mzf / .mzb / .mzx)"
+description = "Mizar — Open-source, encrypted, searchable archive tool (.mzf / .mzb / .mzx)"
 repository = "https://github.com/LukeNcCode/Mizar"
 
 [workspace.dependencies]

@@ -47,10 +47,12 @@ impl ArchiveReader for ComStreamReader {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let stream = self.stream.lock().unwrap();
+        let seek_pos = i64::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stream offset exceeds i64::MAX"))?;
+        let stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             stream
-                .Seek(offset as i64, STREAM_SEEK_SET, None)
+                .Seek(seek_pos, STREAM_SEEK_SET, None)
                 .map_err(|e| io::Error::other(format!("IStream::Seek failed: {e}")))?;
 
             let mut filled = 0usize;

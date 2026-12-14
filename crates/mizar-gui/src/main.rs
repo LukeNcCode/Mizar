@@ -264,13 +264,23 @@ struct OpenRemoteRequest {
 }
 
 #[derive(Serialize)]
+struct ExternalLocaleDto {
+    code: String,
+    name: Option<String>,
+    source: &'static str,
+    strings: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
 struct ArchivePayload {
     kind: &'static str, // "mizar" | "legacy"
     path: String,
     name: String,
     tier: String,
+    tier_code: &'static str,
     tier_ext: String,
     encryption: String,
+    encryption_mode: &'static str,
     is_encrypted: bool,
     is_remote: bool,
     remote_stats: Option<RemoteStatsDto>,
@@ -296,7 +306,9 @@ struct ArchiveInfoDto {
     path: String,
     name: String,
     tier: String,
+    tier_code: &'static str,
     encryption: String,
+    encryption_mode: &'static str,
     is_remote: bool,
     remote_stats: Option<RemoteStatsDto>,
     volume_count: usize,
@@ -531,7 +543,9 @@ struct VerifyResultDto {
     chunks_checked: usize,
     files_checked: usize,
     tier: String,
+    tier_code: &'static str,
     encryption: String,
+    encryption_mode: &'static str,
     elapsed_ms: u64,
 }
 
@@ -623,6 +637,32 @@ fn file_type_label(path: &str, is_text: bool) -> &'static str {
     }
 }
 
+fn tier_code_str(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Fast => "fast",
+        Tier::Balanced => "balanced",
+        Tier::Extreme => "extreme",
+    }
+}
+
+fn legacy_tier_code(fmt: LegacyFormat) -> &'static str {
+    match fmt {
+        LegacyFormat::Zip => "zip",
+        LegacyFormat::SevenZ => "7z",
+        LegacyFormat::Tar => "tar",
+        LegacyFormat::TarGz => "tar.gz",
+    }
+}
+
+fn encryption_mode_code(mode: EncryptionMode) -> &'static str {
+    match mode {
+        EncryptionMode::None => "none",
+        EncryptionMode::ContentOnly => "content",
+        EncryptionMode::FullStealth => "stealth",
+        EncryptionMode::MultiScope => "multi",
+    }
+}
+
 fn encryption_display(mode: EncryptionMode) -> String {
     match mode {
         EncryptionMode::None => "未加密".to_string(),
@@ -685,8 +725,10 @@ fn build_mizar_payload_named(
         path: display_path,
         name,
         tier: h.tier.display_name().to_string(),
+        tier_code: tier_code_str(h.tier),
         tier_ext: format!(".{}", h.tier.extension()),
         encryption: encryption_display(h.encryption_mode),
+        encryption_mode: encryption_mode_code(h.encryption_mode),
         is_encrypted: h.encryption_mode.is_encrypted(),
         is_remote,
         remote_stats,
@@ -768,11 +810,17 @@ fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
         path: view.path.to_string_lossy().into_owned(),
         name,
         tier: format!("传统 {}", view.format.display_name()),
+        tier_code: legacy_tier_code(view.format),
         tier_ext: view.format.display_name().to_string(),
         encryption: if view.password.is_some() {
             "已解锁".to_string()
         } else {
             "传统格式".to_string()
+        },
+        encryption_mode: if view.password.is_some() {
+            "legacy_unlocked"
+        } else {
+            "legacy"
         },
         is_encrypted: view.password.is_some(),
         is_remote: false,
@@ -848,6 +896,146 @@ fn set_window_theme(window: Window, dark: bool) -> Result<(), CmdError> {
     window
         .set_theme(Some(theme))
         .map_err(|e| CmdError::plain(e.to_string()))
+}
+
+#[tauri::command]
+fn set_window_title(window: Window, title: String) -> Result<(), CmdError> {
+    window
+        .set_title(&title)
+        .map_err(|e| CmdError::plain(e.to_string()))
+}
+
+fn user_locales_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Mizar").join("locales"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|p| p.join("mizar").join("locales"))
+    }
+}
+
+fn scan_locale_dir(
+    dir: &Path,
+    source: &'static str,
+    out: &mut std::collections::BTreeMap<String, ExternalLocaleDto>,
+) {
+    const MAX_LOCALE_FILE_BYTES: u64 = 512 * 1024;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_json = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if !is_json {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.eq_ignore_ascii_case("index")
+            || stem.is_empty()
+            || stem.len() > 24
+            || !stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_LOCALE_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let mut strings = std::collections::BTreeMap::new();
+        let mut custom_name: Option<String> = None;
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if k == "_language_name" {
+                    if !s.trim().is_empty() {
+                        custom_name = Some(s.trim().to_string());
+                    }
+                } else {
+                    strings.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if strings.is_empty() {
+            continue;
+        }
+        let code = stem.replace('_', "-");
+        out.insert(
+            code.clone(),
+            ExternalLocaleDto {
+                code,
+                name: custom_name,
+                source,
+                strings,
+            },
+        );
+    }
+}
+
+#[tauri::command]
+fn list_external_locales() -> Vec<ExternalLocaleDto> {
+    let mut map = std::collections::BTreeMap::new();
+    // 1. Portable installation directory: <exe_dir>/locales/*.json
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            scan_locale_dir(&dir.join("locales"), "portable", &mut map);
+        }
+    }
+    // 2. Per-user override directory: %APPDATA%/Mizar/locales/*.json (highest priority)
+    if let Some(user_dir) = user_locales_dir() {
+        scan_locale_dir(&user_dir, "user", &mut map);
+    }
+    map.into_values().collect()
+}
+
+#[tauri::command]
+fn open_locales_dir() -> Result<String, CmdError> {
+    let Some(dir) = user_locales_dir() else {
+        return Err(CmdError::plain("Unable to locate user config directory"));
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| CmdError::plain(e.to_string()))?;
+    let readme = dir.join("README.txt");
+    if !readme.exists() {
+        let _ = std::fs::write(
+            &readme,
+            "Mizar Custom Locales Directory\r\n\
+             ==============================\r\n\
+             Drop any BCP 47 JSON translation file here (e.g., de.json, fr.json, ko.json, zh-CN.json)\r\n\
+             to preview or override UI translations live without recompiling.\r\n\
+             \r\n\
+             Format: flat UTF-8 JSON object mapping keys from ui/locales/en.json to translated strings.\r\n\
+             Optional display name key: \"_language_name\": \"Deutsch\"\r\n\
+             \r\n\
+             After editing, click \"Reload translations\" in Mizar's language menu.\r\n",
+        );
+    }
+    open_with_os_default(&dir).map_err(CmdError::plain)?;
+    Ok(dir.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -1262,7 +1450,7 @@ async fn open_archive(
                 password: pw_zero,
             };
             let payload = build_legacy_payload(&view);
-            let title = format!("{} [{}] — Mizar 开阳星", payload.name, fmt.display_name());
+            let title = format!("{} [{}] — Mizar", payload.name, fmt.display_name());
             let _ = window.set_title(&title);
 
             let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -1293,8 +1481,8 @@ async fn open_archive(
 
     let payload = build_mizar_payload(&path_buf, &arc, snap_cnt, snap_cnt, true);
     let win_title = match payload.access_label.as_deref() {
-        Some(lbl) => format!("{} [钥匙: {}] — Mizar 开阳星", payload.name, lbl),
-        None => format!("{} — Mizar 开阳星", payload.name),
+        Some(lbl) => format!("{} [{}] — Mizar", payload.name, lbl),
+        None => format!("{} — Mizar", payload.name),
     };
     let _ = window.set_title(&win_title);
 
@@ -1383,8 +1571,8 @@ async fn open_remote_archive(
         true,
     );
     let win_title = match payload.access_label.as_deref() {
-        Some(lbl) => format!("{} [网络直读 · 钥匙: {}] — Mizar 开阳星", payload.name, lbl),
-        None => format!("{} [网络直读] — Mizar 开阳星", payload.name),
+        Some(lbl) => format!("{} [HTTP · {}] — Mizar", payload.name, lbl),
+        None => format!("{} [HTTP] — Mizar", payload.name),
     };
     let _ = window.set_title(&win_title);
 
@@ -1466,7 +1654,9 @@ fn get_archive_info(state: State<'_, AppState>) -> Result<ArchiveInfoDto, CmdErr
             path: path_str,
             name,
             tier: h.tier.display_name().to_string(),
+            tier_code: tier_code_str(h.tier),
             encryption: encryption_display(h.encryption_mode),
+            encryption_mode: encryption_mode_code(h.encryption_mode),
             is_remote: remote_stats.is_some(),
             remote_stats,
             volume_count: arc.volume_count(),
@@ -1497,10 +1687,16 @@ fn get_archive_info(state: State<'_, AppState>) -> Result<ArchiveInfoDto, CmdErr
             path: leg.path.to_string_lossy().into_owned(),
             name,
             tier: format!("传统 {}", leg.format.display_name()),
+            tier_code: legacy_tier_code(leg.format),
             encryption: if leg.password.is_some() {
                 "已解锁".to_string()
             } else {
                 "传统格式".to_string()
+            },
+            encryption_mode: if leg.password.is_some() {
+                "legacy_unlocked"
+            } else {
+                "legacy"
             },
             is_remote: false,
             remote_stats: None,
@@ -1589,7 +1785,7 @@ async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto,
         None => None,
     };
 
-    let title = format!("正在压缩打包 — {}", tier.display_name());
+    let title = format!("压缩 — {}", tier.display_name());
     let on_prog = emit_progress_factory(app.clone(), title, Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -1601,7 +1797,7 @@ async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto,
 
     let final_output = if let Some(part_sz) = split_bytes {
         let src_arc = stats.output_path.clone();
-        let sp_prog = emit_progress_factory(app, "智能切分分卷".to_string(), Instant::now());
+        let sp_prog = emit_progress_factory(app, "切分分卷".to_string(), Instant::now());
         let sp = tauri::async_runtime::spawn_blocking(move || {
             split_archive_volumes_with_progress(&src_arc, part_sz, true, Some(&sp_prog))
         })
@@ -1652,7 +1848,7 @@ async fn quick_pack(
         build_index: true,
         ..Default::default()
     };
-    let title = format!("右键快捷压缩 — {}", parsed_tier.display_name());
+    let title = format!("压缩 — {}", parsed_tier.display_name());
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -1692,7 +1888,7 @@ async fn quick_pack_legacy(
     let desired = parent.join(format!("{stem}.{}", fmt.extension()));
     let output = unique_output_path(&desired);
 
-    let title = format!("右键快捷压缩 — 传统 {}", fmt.display_name());
+    let title = format!("压缩 — {}", fmt.display_name());
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -1742,7 +1938,7 @@ async fn convert_legacy(
         ..Default::default()
     };
 
-    let title = format!("零临时文件流式转换 — {}", parsed_tier.display_name());
+    let title = format!("转换为 {}", parsed_tier.display_name());
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -1786,9 +1982,9 @@ async fn extract_archive(
         };
         let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
         let title = if to_sub {
-            "快捷解压到文件夹".to_string()
+            "解压到文件夹".to_string()
         } else {
-            "快捷解压到当前位置".to_string()
+            "解压到当前位置".to_string()
         };
         let on_prog = emit_progress_factory(app, title, Instant::now());
 
@@ -1842,7 +2038,7 @@ async fn extract_archive(
     };
 
     if let Some(leg) = leg_opt {
-        let title = format!("安全解压传统 {} 归档", leg.format.display_name());
+        let title = format!("解压 {}", leg.format.display_name());
         let on_prog = emit_progress_factory(app, title, Instant::now());
         let dest_clone = dest_dir.clone();
         let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -1872,9 +2068,9 @@ async fn extract_archive(
 
     let selected = req.selected_paths;
     let title = if !selected.is_empty() {
-        format!("并行提取已选 {} 项", selected.len())
+        format!("提取 {} 项", selected.len())
     } else {
-        "并行解压全部文件".to_string()
+        "解压全部文件".to_string()
     };
     let on_prog = emit_progress_factory(app, title, Instant::now());
     let dest_clone = dest_dir.clone();
@@ -1912,7 +2108,7 @@ async fn extract_single_file(
 
     let save_to = tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("单文件秒抽另存为")
+            .set_title("提取文件")
             .set_file_name(&default_name)
             .save_file()
     })
@@ -1981,7 +2177,7 @@ async fn append_files(
     };
 
     let file_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
-    let on_prog = emit_progress_factory(app, "尾部增量追加文件".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "添加文件".to_string(), Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
         append_paths_with_progress(
@@ -2032,7 +2228,7 @@ async fn remove_selected(
         (p.clone(), guard.archive_password.clone())
     };
 
-    let on_prog = emit_progress_factory(app, "尾部增量移除所选条目".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "移除条目".to_string(), Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
         remove_paths_with_progress(
@@ -2183,7 +2379,7 @@ async fn compact_archive(
 
     let p_clone = arc_path.clone();
     let pw_clone = pw.clone();
-    let on_prog = emit_progress_factory(app, "整理瘦身并回收空间".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "整理归档".to_string(), Instant::now());
 
     let compact_res = tauri::async_runtime::spawn_blocking(move || {
         compact_archive_with_progress(&p_clone, pw_clone.as_deref().map(|s| s.as_str()), Some(&on_prog))
@@ -2244,7 +2440,9 @@ async fn verify_archive(state: State<'_, AppState>) -> Result<VerifyResultDto, C
         chunks_checked: report.chunks_checked,
         files_checked: report.files_checked,
         tier: report.tier.display_name().to_string(),
+        tier_code: tier_code_str(report.tier),
         encryption: encryption_display(report.encryption),
+        encryption_mode: encryption_mode_code(report.encryption),
         elapsed_ms: report.elapsed_ms as u64,
     })
 }
@@ -2353,6 +2551,25 @@ async fn preview_image(
     };
     let ap = archive_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // Pre-flight size check BEFORE decompressing/reading the image into RAM!
+        if let Some(ref leg) = leg_opt {
+            if let Some(ent) = leg.entries.iter().find(|e| e.path == ap) {
+                if ent.size > MAX_IMG_BYTES as u64 {
+                    return Err(CmdError::plain(
+                        "图片超过 32 MiB 内存无痕看图上限，请双击调用本机看图软件或单独提取",
+                    ));
+                }
+            }
+        } else if let Some(ref arc) = arc_opt {
+            if let Some(ent) = arc.files().iter().find(|e| e.path == ap) {
+                if ent.size > MAX_IMG_BYTES as u64 {
+                    return Err(CmdError::plain(
+                        "图片超过 32 MiB 内存无痕看图上限，请双击调用本机看图软件或单独提取",
+                    ));
+                }
+            }
+        }
+
         let bytes = if let Some(leg) = leg_opt {
             read_legacy_file(&leg.path, &ap, leg.password.as_deref().map(|s| s.as_str()))
                 .map_err(CmdError::from_mizar)?
@@ -2366,24 +2583,30 @@ async fn preview_image(
                 "图片超过 32 MiB 内存无痕看图上限，请双击调用本机看图软件或单独提取",
             ));
         }
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| CmdError::plain(format!("图片解码失败：{e}")))?;
-        let (w, h) = (img.width(), img.height());
+        // Header-only format & dimension verification (immune to multi-GB PNG/GIF pixel bombs!)
+        let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|e| CmdError::plain(format!("图片格式识别失败：{e}")))?;
+        let guessed_fmt = reader
+            .format()
+            .ok_or_else(|| CmdError::plain("不支持的图片格式或文件已损坏"))?;
+        let (w, h) = reader
+            .into_dimensions()
+            .map_err(|e| CmdError::plain(format!("图片头解析失败：{e}")))?;
         if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
             return Err(CmdError::plain("图片分辨率异常，已安全拦截"));
         }
 
-        let ext = ap.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        let (mime, payload_bytes) = match ext.as_str() {
-            "png" => ("image/png", bytes.as_slice()),
-            "jpg" | "jpeg" => ("image/jpeg", bytes.as_slice()),
-            "webp" => ("image/webp", bytes.as_slice()),
-            "gif" => ("image/gif", bytes.as_slice()),
-            "bmp" => ("image/bmp", bytes.as_slice()),
-            "ico" => ("image/x-icon", bytes.as_slice()),
-            _ => ("image/png", bytes.as_slice()),
+        let mime = match guessed_fmt {
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::WebP => "image/webp",
+            image::ImageFormat::Gif => "image/gif",
+            image::ImageFormat::Bmp => "image/bmp",
+            image::ImageFormat::Ico => "image/x-icon",
+            _ => "image/png",
         };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(payload_bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(ImagePreviewDto {
             path: ap,
             data_uri: format!("data:{mime};base64,{b64}"),
@@ -2396,11 +2619,64 @@ async fn preview_image(
     .map_err(|e| CmdError::plain(e.to_string()))?
 }
 
+fn is_safe_native_open_ext(archive_path: &str) -> bool {
+    let ext = Path::new(archive_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        // Safe non-macro Office / WPS / OpenDocument & PDF documents
+        "doc" | "docx" | "rtf" | "odt" | "wps"
+            | "xls" | "xlsx" | "ods" | "et" | "csv"
+            | "ppt" | "pptx" | "odp" | "dps"
+            | "pdf" | "epub" | "djvu"
+            // Raster images (excludes .svg which can execute scripts in browsers)
+            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+            | "heic" | "heif" | "avif" | "psd" | "cr2" | "nef" | "arw"
+            // Media
+            | "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus"
+            | "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v"
+            // Plain text / docs / config (excludes .html/.htm/.js/.vbs/.ps1/.bat/.cmd/.hta/.reg/.inf)
+            | "txt" | "md" | "markdown" | "log" | "json" | "xml" | "yaml" | "yml" | "toml"
+            | "ini" | "cfg" | "conf" | "sql" | "css" | "rs" | "c" | "h" | "cpp" | "hpp"
+            | "go" | "java" | "ts" | "tsx" | "jsx"
+    )
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+#[cfg(windows)]
+fn apply_mark_of_the_web(path: &Path) {
+    // Tag ephemeral preview files with ZoneId=3 (Internet) so Office Protected View & SmartScreen engage!
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let _ = std::fs::write(PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+#[cfg(not(windows))]
+fn apply_mark_of_the_web(_path: &Path) {}
+
 #[tauri::command]
 async fn open_native(
     state: State<'_, AppState>,
     archive_path: String,
 ) -> Result<String, CmdError> {
+    const MAX_NATIVE_OPEN_BYTES: u64 = 256 * 1024 * 1024;
+    if !is_safe_native_open_ext(&archive_path) {
+        return Err(CmdError::plain(
+            "出于安全考虑，禁止从归档直接启动可执行、脚本、宏文档或未知类型文件，请先手动解压后再打开",
+        ));
+    }
     let (arc_opt, leg_opt, sandbox_root, seq) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.ephemeral_seq = guard.ephemeral_seq.wrapping_add(1);
@@ -2414,6 +2690,25 @@ async fn open_native(
 
     let ap = archive_path.clone();
     let temp_file = tauri::async_runtime::spawn_blocking(move || {
+        // Pre-flight size check before allocating RAM for ephemeral native launch
+        if let Some(ref leg) = leg_opt {
+            if let Some(ent) = leg.entries.iter().find(|e| e.path == ap) {
+                if ent.size > MAX_NATIVE_OPEN_BYTES {
+                    return Err(CmdError::plain(
+                        "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+                    ));
+                }
+            }
+        } else if let Some(ref arc) = arc_opt {
+            if let Some(ent) = arc.files().iter().find(|e| e.path == ap) {
+                if ent.size > MAX_NATIVE_OPEN_BYTES {
+                    return Err(CmdError::plain(
+                        "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+                    ));
+                }
+            }
+        }
+
         let bytes = if let Some(leg) = leg_opt {
             read_legacy_file(&leg.path, &ap, leg.password.as_deref().map(|s| s.as_str()))
                 .map_err(CmdError::from_mizar)?
@@ -2422,6 +2717,11 @@ async fn open_native(
         } else {
             return Err(CmdError::plain("当前未打开归档"));
         };
+        if (bytes.len() as u64) > MAX_NATIVE_OPEN_BYTES {
+            return Err(CmdError::plain(
+                "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+            ));
+        }
         write_and_launch_ephemeral(&sandbox_root, seq, &ap, &bytes).map_err(CmdError::plain)
     })
     .await
@@ -2454,12 +2754,18 @@ fn write_and_launch_ephemeral(
     let final_name = if safe_name.is_empty() {
         format!("file_{seq}.bin")
     } else {
-        safe_name
+        let stem = safe_name.split('.').next().unwrap_or(&safe_name);
+        if is_windows_reserved_stem(stem) {
+            format!("_{safe_name}")
+        } else {
+            safe_name
+        }
     };
     let slot_dir = sandbox_root.join(format!("{seq}"));
     std::fs::create_dir_all(&slot_dir).map_err(|e| format!("创建临时沙箱目录失败：{e}"))?;
     let temp_file = slot_dir.join(final_name);
     std::fs::write(&temp_file, bytes).map_err(|e| format!("写入临时查看文件失败：{e}"))?;
+    apply_mark_of_the_web(&temp_file);
     open_with_os_default(&temp_file)?;
     Ok(temp_file)
 }
@@ -2702,7 +3008,7 @@ async fn split_current_archive(
         }
         (p, guard.archive_password.clone())
     };
-    let on_prog = emit_progress_factory(app, "智能切分分卷".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "切分分卷".to_string(), Instant::now());
     let p_split = arc_path.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         split_archive_volumes_with_progress(&p_split, part_sz, !keep_original, Some(&on_prog))
@@ -2837,7 +3143,7 @@ async fn change_archive_password(
     let new_pw = Zeroizing::new(new_password);
     let p_clone = arc_path.clone();
     let new_pw_clone = new_pw.clone();
-    let on_prog = emit_progress_factory(app, "极速更换密码".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "更改密码".to_string(), Instant::now());
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         change_archive_password_with_progress(&p_clone, &old_pw, &new_pw_clone, Some(&on_prog))
@@ -3163,7 +3469,15 @@ async fn unmount_current_archive(state: State<'_, AppState>) -> Result<(), CmdEr
 }
 
 #[tauri::command]
-fn open_drive_in_explorer(drive_root: String) -> Result<(), CmdError> {
+fn open_drive_in_explorer(state: State<'_, AppState>) -> Result<(), CmdError> {
+    let drive_root = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .mounted
+            .as_ref()
+            .map(|m| m.info().drive_root.clone())
+            .ok_or_else(|| CmdError::plain("当前没有已挂载的虚拟盘"))?
+    };
     open_with_os_default(Path::new(&drive_root)).map_err(CmdError::plain)
 }
 
@@ -3215,6 +3529,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_init_state,
             set_window_theme,
+            set_window_title,
+            list_external_locales,
+            open_locales_dir,
             toggle_preview_pane,
             pick_open_archive,
             pick_pack_files,
@@ -3271,4 +3588,151 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    fn extract_placeholders(s: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if let Some(rel_end) = s[i + 1..].find('}') {
+                    let token = &s[i + 1..i + 1 + rel_end];
+                    if !token.is_empty()
+                        && token
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        out.insert(token.to_string());
+                    }
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn builtin_locales_are_valid_and_in_parity_with_en() {
+        let locales_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui").join("locales");
+        let index_raw = std::fs::read_to_string(locales_dir.join("index.json"))
+            .expect("ui/locales/index.json must exist");
+        let index: Vec<serde_json::Value> =
+            serde_json::from_str(&index_raw).expect("index.json must be a JSON array");
+        assert!(index.len() >= 2, "expected at least en and zh-CN built-in locales");
+
+        let en_raw = std::fs::read_to_string(locales_dir.join("en.json"))
+            .expect("ui/locales/en.json must exist");
+        let en_map: BTreeMap<String, String> =
+            serde_json::from_str(&en_raw).expect("en.json must be a flat string map");
+        assert!(!en_map.is_empty(), "en.json must not be empty");
+
+        let en_keys: BTreeSet<&String> = en_map.keys().collect();
+        let mut seen_codes = BTreeSet::new();
+
+        for entry in &index {
+            let code = entry["code"].as_str().expect("locale entry missing code");
+            let file = entry["file"].as_str().expect("locale entry missing file");
+            assert!(seen_codes.insert(code.to_string()), "duplicate locale code {code}");
+            assert!(
+                entry["nativeName"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+                "locale {code} missing nativeName"
+            );
+
+            let raw = std::fs::read_to_string(locales_dir.join(file))
+                .unwrap_or_else(|e| panic!("failed reading {file}: {e}"));
+            assert!(
+                !raw.contains("开阳星"),
+                "locale file {file} must not contain removed Chinese alias"
+            );
+            let map: BTreeMap<String, String> = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("{file} must be a flat string JSON object: {e}"));
+
+            let keys: BTreeSet<&String> = map.keys().collect();
+            let missing: Vec<_> = en_keys.difference(&keys).copied().collect();
+            let extra: Vec<_> = keys.difference(&en_keys).copied().collect();
+            assert!(
+                missing.is_empty(),
+                "locale {code} ({file}) is missing keys from en.json: {missing:?}"
+            );
+            assert!(
+                extra.is_empty(),
+                "locale {code} ({file}) has extra keys not in en.json: {extra:?}"
+            );
+
+            for (k, en_val) in &en_map {
+                let tr_val = &map[k];
+                assert!(
+                    !tr_val.trim().is_empty(),
+                    "locale {code} ({file}) has empty translation for key '{k}'"
+                );
+                let en_ph = extract_placeholders(en_val);
+                let tr_ph = extract_placeholders(tr_val);
+                assert_eq!(
+                    en_ph, tr_ph,
+                    "placeholder mismatch in locale {code} ({file}) for key '{k}': en={en_ph:?} vs {code}={tr_ph:?}"
+                );
+            }
+        }
+        assert!(seen_codes.contains("en"), "index.json must include canonical 'en'");
+        assert!(seen_codes.contains("zh-CN"), "index.json must include 'zh-CN'");
+    }
+
+    #[test]
+    fn native_open_allowlist_blocks_executables_scripts_and_macros() {
+        for safe in [
+            "docs/report.docx",
+            "docs/sheet.xlsx",
+            "docs/slides.pptx",
+            "manual.pdf",
+            "photo.png",
+            "clip.mp4",
+            "readme.md",
+            "notes.txt",
+        ] {
+            assert!(
+                super::is_safe_native_open_ext(safe),
+                "expected safe native preview extension: {safe}"
+            );
+        }
+        for dangerous in [
+            "invoice.pdf.exe",
+            "setup.msi",
+            "run.bat",
+            "script.cmd",
+            "drop.ps1",
+            "evil.vbs",
+            "payload.js",
+            "trap.hta",
+            "shortcut.lnk",
+            "macro.docm",
+            "macro.xlsm",
+            "macro.pptm",
+            "page.html",
+            "vector.svg",
+            "disk.iso",
+            "lib.dll",
+            "no_extension",
+        ] {
+            assert!(
+                !super::is_safe_native_open_ext(dangerous),
+                "expected blocked dangerous extension: {dangerous}"
+            );
+        }
+        for reserved in ["CON", "nul", "Prn", "AUX", "COM1", "com9", "LPT1", "lpt9"] {
+            assert!(
+                super::is_windows_reserved_stem(reserved),
+                "expected reserved Windows device stem: {reserved}"
+            );
+        }
+        assert!(!super::is_windows_reserved_stem("config"));
+        assert!(!super::is_windows_reserved_stem("report"));
+    }
 }

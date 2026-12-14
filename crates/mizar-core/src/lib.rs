@@ -5,6 +5,7 @@ pub mod multi_search;
 pub mod rekey;
 #[cfg(feature = "remote")]
 pub mod remote;
+pub(crate) mod sevenz_writer;
 pub mod volumes;
 
 pub use doc_extract::{
@@ -32,9 +33,9 @@ pub use volumes::{
     MIN_SPLIT_VOLUME_BYTES,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -43,7 +44,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mizar_chunk::{
     compress_block_with_progress, compress_section_block, decompress_block_with_progress,
     decompress_section_block, fastcdc_split, hash_blake3, is_file_effectively_incompressible,
-    is_incompressible_extension, is_likely_text, is_native_executable, ChunkError,
+    is_incompressible_extension, is_likely_text, is_native_executable,
+    is_native_executable_with_len, is_sample_incompressible, ChunkError,
 };
 use mizar_crypto::{
     generate_random_key, generate_salt, CryptoError, KdfParams, KdfPreset, MasterKeys, SlotWrapKey,
@@ -562,9 +564,337 @@ pub fn pack_virtual_entries_with_progress(
     pack_items_with_progress(items, output, opts, progress)
 }
 
-struct EncodedCompartment {
+const STREAM_LARGE_FILE_THRESHOLD: u64 = 64 * 1024 * 1024;
+const INGEST_BATCH_BYTES: u64 = 128 * 1024 * 1024;
+const EXTREME_DEDUP_WINDOW_BYTES: usize = 128 * 1024 * 1024;
+const STREAM_WAVE_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn probe_large_disk_file(
+    disk_path: &Path,
+    archive_path: &str,
+    incompressible_ext: bool,
+    tier: Tier,
+) -> io::Result<(File, u64, bool, bool, bool)> {
+    let mut f = File::open(disk_path)?;
+    let file_len = f.metadata()?.len();
+    let head_len = (file_len.min(64 * 1024)) as usize;
+    let mut head = vec![0u8; head_len];
+    let n_head = read_exact_or_eof(&mut f, &mut head)?;
+    head.truncate(n_head);
+
+    let is_text = !incompressible_ext && is_likely_text(&head);
+    let is_exec = !is_text
+        && !incompressible_ext
+        && is_native_executable_with_len(archive_path, &head, file_len);
+    let skip_file = if !is_text
+        && !is_exec
+        && incompressible_ext
+        && tier != Tier::Extreme
+        && file_len >= 4096
+    {
+        let chunk_len = 32 * 1024usize;
+        let mut sample = Vec::with_capacity(chunk_len * 3);
+        sample.extend_from_slice(&head[..head.len().min(chunk_len)]);
+        if file_len > (chunk_len as u64) * 3 {
+            let p1 = (file_len * 30 / 100).min(file_len - chunk_len as u64);
+            let p2 = (file_len * 65 / 100).min(file_len - chunk_len as u64);
+            let mut tmp = vec![0u8; chunk_len];
+            if f.seek(SeekFrom::Start(p1)).is_ok() {
+                if let Ok(n) = read_exact_or_eof(&mut f, &mut tmp) {
+                    sample.extend_from_slice(&tmp[..n]);
+                }
+            }
+            if f.seek(SeekFrom::Start(p2)).is_ok() {
+                if let Ok(n) = read_exact_or_eof(&mut f, &mut tmp) {
+                    sample.extend_from_slice(&tmp[..n]);
+                }
+            }
+        }
+        is_sample_incompressible(archive_path, &sample, file_len, tier)
+    } else {
+        false
+    };
+
+    f.seek(SeekFrom::Start(0))?;
+    Ok((f, file_len, is_text, is_exec, skip_file))
+}
+
+/// Bounded-RAM streaming chunk compression & disk-write sink.
+///
+/// Accumulates at most `wave_limit` (default 256 MiB) of unique raw blocks, indexes text chunks
+/// incrementally in parallel, compresses & AEAD-encrypts each wave across all CPU cores (with
+/// LPT scheduling + Extreme LZMA2 RAM budget), streams payloads sequentially straight to disk,
+/// and drops both raw and compressed buffers immediately after every wave.
+struct ChunkStreamSink<'a, W: Write> {
+    writer: &'a mut W,
+    cursor: &'a mut u64,
+    tier: Tier,
+    master_keys: Option<&'a MasterKeys>,
+    next_chunk_id: u32,
+    flush_base_cid: u32,
+    pending: Vec<(u32, RawBlock)>,
+    pending_bytes: usize,
+    wave_limit: usize,
+    chunk_entries: Vec<ChunkEntry>,
+    index_builder: Option<IndexBuilder>,
+    indexed_cids: BTreeSet<u32>,
+    mem_budget: MemBudget,
+    emitter: &'a ProgressThrottle<'a>,
+    progress_active: bool,
+    done_bytes: &'a AtomicU64,
+    done_chunks: &'a AtomicU64,
+    total_planned_bytes: u64,
+    phase_label: &'a str,
+    progress_base: f32,
+    progress_span: f32,
+    unique_raw_written: u64,
+}
+
+impl<'a, W: Write> ChunkStreamSink<'a, W> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        writer: &'a mut W,
+        cursor: &'a mut u64,
+        tier: Tier,
+        master_keys: Option<&'a MasterKeys>,
+        base_chunk_id: u32,
+        index_builder: Option<IndexBuilder>,
+        emitter: &'a ProgressThrottle<'a>,
+        progress_active: bool,
+        done_bytes: &'a AtomicU64,
+        done_chunks: &'a AtomicU64,
+        total_planned_bytes: u64,
+        phase_label: &'a str,
+        progress_base: f32,
+        progress_span: f32,
+    ) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        let mem_budget_cap: u64 = 2560 * 1024 * 1024; // 2.5 GiB concurrent 7-Zip LZMA2 budget on 64-bit
+        #[cfg(not(target_pointer_width = "64"))]
+        let mem_budget_cap: u64 = 768 * 1024 * 1024;
+
+        Self {
+            writer,
+            cursor,
+            tier,
+            master_keys,
+            next_chunk_id: base_chunk_id,
+            flush_base_cid: base_chunk_id,
+            pending: Vec::new(),
+            pending_bytes: 0,
+            wave_limit: STREAM_WAVE_BYTES,
+            chunk_entries: Vec::new(),
+            index_builder,
+            indexed_cids: BTreeSet::new(),
+            mem_budget: MemBudget::new(mem_budget_cap),
+            emitter,
+            progress_active,
+            done_bytes,
+            done_chunks,
+            total_planned_bytes,
+            phase_label,
+            progress_base,
+            progress_span,
+            unique_raw_written: 0,
+        }
+    }
+
+    fn emit_progress(&self, done: u64) {
+        if !self.progress_active {
+            return;
+        }
+        let chunks_done = self.done_chunks.load(Ordering::Relaxed);
+        let denom = self.total_planned_bytes.max(done).max(1);
+        let frac = self.progress_base + self.progress_span * (done as f32 / denom as f32).min(1.0);
+        self.emitter.emit(
+            false,
+            self.phase_label,
+            frac,
+            done,
+            denom,
+            format!("已流式落盘 {chunks_done} 块（{}）", self.tier.display_name()),
+        );
+    }
+
+    fn record_skipped_bytes(&self, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let done = self.done_bytes.fetch_add(len, Ordering::Relaxed) + len;
+        self.emit_progress(done);
+    }
+
+    fn index_extra_text(&mut self, chunk_id: u32, text: &str) {
+        if let Some(ref mut builder) = self.index_builder {
+            builder.index_batch_parallel(&[(chunk_id, text.as_bytes())]);
+            self.indexed_cids.insert(chunk_id);
+        }
+    }
+
+    fn mark_existing_text(&mut self, existing_cid: u32, raw_bytes: &[u8]) {
+        if existing_cid >= self.flush_base_cid {
+            let pos = (existing_cid - self.flush_base_cid) as usize;
+            if let Some((_, blk)) = self.pending.get_mut(pos) {
+                blk.is_text = true;
+            }
+        } else if self.index_builder.is_some() && self.indexed_cids.insert(existing_cid) {
+            self.index_builder
+                .as_mut()
+                .unwrap()
+                .index_batch_parallel(&[(existing_cid, raw_bytes)]);
+        }
+    }
+
+    fn push_block(&mut self, block: RawBlock) -> Result<u32, MizarError> {
+        let cid = self.next_chunk_id;
+        self.next_chunk_id = self
+            .next_chunk_id
+            .checked_add(1)
+            .ok_or_else(|| MizarError::IntegrityFailed("chunk count overflow (u32::MAX)".into()))?;
+        self.pending_bytes = self.pending_bytes.saturating_add(block.data.len());
+        self.pending.push((cid, block));
+        if self.pending_bytes >= self.wave_limit {
+            self.flush_wave()?;
+        }
+        Ok(cid)
+    }
+
+    fn flush_wave(&mut self) -> Result<(), MizarError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let wave = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        self.flush_base_cid = self.next_chunk_id;
+
+        // 1. Incrementally index all text chunks in this wave in parallel BEFORE dropping raw bytes!
+        if let Some(ref mut builder) = self.index_builder {
+            let mut text_items: Vec<(u32, &[u8])> = Vec::new();
+            for (cid, blk) in &wave {
+                if blk.is_text {
+                    text_items.push((*cid, blk.data.as_slice()));
+                    self.indexed_cids.insert(*cid);
+                }
+            }
+            if !text_items.is_empty() {
+                builder.index_batch_parallel(&text_items);
+            }
+        }
+
+        // 2. Schedule largest blocks FIRST (LPT scheduling) so critical-path solid blocks start at t=0ms!
+        let mut work_order: Vec<usize> = (0..wave.len()).collect();
+        work_order.sort_by(|&a, &b| wave[b].1.data.len().cmp(&wave[a].1.data.len()));
+
+        let tier = self.tier;
+        let master_keys = self.master_keys;
+        let mem_budget = &self.mem_budget;
+        let emitter = self.emitter;
+        let progress_active = self.progress_active;
+        let done_bytes = self.done_bytes;
+        let done_chunks = self.done_chunks;
+        let total_planned_bytes = self.total_planned_bytes;
+        let phase_label = self.phase_label;
+        let progress_base = self.progress_base;
+        let progress_span = self.progress_span;
+
+        let mut encoded_pairs: Vec<(u32, (Codec, u32, [u8; 32], [u8; 24], Vec<u8>))> = work_order
+            .into_par_iter()
+            .map(|idx| -> Result<_, MizarError> {
+                let (cid, ref block) = wave[idx];
+                let _permit = if tier == Tier::Extreme && !block.skip_compress {
+                    let dict_est = (block.data.len() as u64).clamp(64 * 1024, 32 * 1024 * 1024);
+                    let est = dict_est * 12;
+                    Some(mem_budget.acquire(est))
+                } else {
+                    None
+                };
+                let on_bytes = |delta: u64| {
+                    let done = done_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+                    let chunks_done = done_chunks.load(Ordering::Relaxed);
+                    let denom = total_planned_bytes.max(done).max(1);
+                    let frac = progress_base + progress_span * (done as f32 / denom as f32).min(1.0);
+                    emitter.emit(
+                        false,
+                        phase_label,
+                        frac,
+                        done,
+                        denom,
+                        format!("已流式落盘 {chunks_done} 块（{}）", tier.display_name()),
+                    );
+                };
+                let (codec, comp) = compress_block_with_progress(
+                    &block.data,
+                    tier,
+                    block.skip_compress,
+                    block.use_bcj_x86,
+                    if progress_active { Some(&on_bytes) } else { None },
+                )?;
+                drop(_permit);
+                let chunks_done = done_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+                if progress_active {
+                    let done = done_bytes.load(Ordering::Relaxed);
+                    let denom = total_planned_bytes.max(done).max(1);
+                    let frac = progress_base + progress_span * (done as f32 / denom as f32).min(1.0);
+                    emitter.emit(
+                        false,
+                        phase_label,
+                        frac,
+                        done,
+                        denom,
+                        format!("已流式落盘 {chunks_done} 块（{}）", tier.display_name()),
+                    );
+                }
+                let raw_len = block.data.len() as u32;
+                let (nonce, payload) = if let Some(keys) = master_keys {
+                    keys.encrypt_chunk(cid, codec, raw_len, &comp)?
+                } else {
+                    ([0u8; 24], comp)
+                };
+                Ok((cid, (codec, raw_len, block.blake3, nonce, payload)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Immediately release raw wave memory BEFORE flushing compressed payloads to disk!
+        drop(wave);
+
+        // 3. Write compressed chunks sequentially in exact ascending `chunk_id` order & drop payloads!
+        encoded_pairs.sort_by_key(|(cid, _)| *cid);
+        for (_cid, (codec, raw_len, blake3, nonce, payload)) in encoded_pairs {
+            let offset = *self.cursor;
+            let comp_len = payload.len() as u32;
+            self.writer.write_all(&payload)?;
+            *self.cursor += payload.len() as u64;
+            self.unique_raw_written += raw_len as u64;
+            self.chunk_entries.push(ChunkEntry {
+                offset,
+                comp_len,
+                raw_len,
+                codec,
+                flags: 0,
+                blake3,
+                nonce,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct StreamedCompartment {
     manifest_entries: Vec<FileEntry>,
-    encoded_chunks: Vec<(Codec, u32, [u8; 32], [u8; 24], Vec<u8>)>,
+    chunk_entries: Vec<ChunkEntry>,
     built_buckets: Vec<(u32, IndexBucket)>,
     effective_num_buckets: u32,
     actually_write_index: bool,
@@ -572,29 +902,34 @@ struct EncodedCompartment {
     total_raw_bytes: u64,
 }
 
-fn encode_compartment_items(
+#[allow(clippy::too_many_arguments)]
+fn stream_encode_compartment_to_writer<W: Write>(
     mut items: Vec<InputFileItem>,
     opts: &PackOptions,
     master_keys: Option<&MasterKeys>,
+    writer: &mut W,
+    cursor: &mut u64,
     emitter: &ProgressThrottle<'_>,
     progress_active: bool,
-) -> Result<EncodedCompartment, MizarError> {
-    let planned_total_bytes: u64 = items.iter().map(|i| i.size).sum();
+    global_done_bytes: &AtomicU64,
+    global_done_chunks: &AtomicU64,
+    global_planned_bytes: u64,
+) -> Result<StreamedCompartment, MizarError> {
     let total_files = items.len();
-    emitter.emit(
-        true,
-        "读取与去重分块",
-        0.04,
-        0,
-        planned_total_bytes,
-        format!("共发现 {total_files} 个文件"),
-    );
     // Sort by extension & path to cluster similar files for 7-Zip-class cross-file solid compression!
-    // In Extreme tier, keep all extensions clustered together (e.g. Cover.jpg + *.mp3 share cover art!).
+    // In Extreme tier, unify native executable extensions (`.exe`, `.dll`, `.so`, `.dylib`, `.sys`, `.ocx`)
+    // into one shared `"~exec"` bucket sorted by directory + filename so sibling `.exe` and `.dll` files
+    // from the same application/runtime share one 32 MiB LZMA2 dictionary!
     if opts.tier == Tier::Extreme {
+        fn extreme_group(ext: &str) -> &str {
+            match ext {
+                "exe" | "dll" | "so" | "dylib" | "sys" | "ocx" | "pyd" | "node" => "~exec",
+                other => other,
+            }
+        }
         items.sort_by(|a, b| {
-            a.ext_key
-                .cmp(&b.ext_key)
+            extreme_group(&a.ext_key)
+                .cmp(extreme_group(&b.ext_key))
                 .then_with(|| a.archive_path.cmp(&b.archive_path))
         });
     } else {
@@ -610,62 +945,117 @@ fn encode_compartment_items(
     let target_text_chunk = opts.tier.target_chunk_size();
     let text_small_threshold = target_text_chunk / 2;
     let exec_solid_max = opts.tier.exec_solid_max();
-    let exec_small_threshold = exec_solid_max / 2;
+    let exec_small_threshold = if opts.tier == Tier::Extreme {
+        exec_solid_max
+    } else {
+        exec_solid_max / 2
+    };
+    let exec_flush_target = if opts.tier == Tier::Extreme {
+        let est_exec_total: u64 = items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.ext_key.as_str(),
+                    "exe" | "dll" | "so" | "dylib" | "sys" | "ocx" | "pyd" | "node"
+                ) && i.size < exec_small_threshold as u64
+            })
+            .map(|i| i.size)
+            .sum();
+        if est_exec_total > exec_solid_max as u64 {
+            let max_u64 = exec_solid_max as u64;
+            let num_blocks = est_exec_total.div_ceil(max_u64);
+            let balanced = est_exec_total.div_ceil(num_blocks) as usize;
+            balanced.saturating_add(4 * 1024 * 1024).min(exec_solid_max)
+        } else {
+            exec_solid_max
+        }
+    } else {
+        exec_solid_max
+    };
     let bin_solid_max = opts.tier.binary_solid_max();
     let bin_small_threshold = opts.tier.small_file_threshold();
     let large_bin_chunk = opts.tier.large_binary_chunk_size();
 
-    let mut raw_blocks: Vec<RawBlock> = Vec::new();
+    let max_index_buckets = opts.num_index_buckets.max(1);
+    let mut sink = ChunkStreamSink::new(
+        writer,
+        cursor,
+        opts.tier,
+        master_keys,
+        0,
+        if opts.build_index {
+            Some(IndexBuilder::new(max_index_buckets))
+        } else {
+            None
+        },
+        emitter,
+        progress_active,
+        global_done_bytes,
+        global_done_chunks,
+        global_planned_bytes,
+        "多核流式压缩",
+        0.04,
+        0.90,
+    );
+
     let mut dedup_map: HashMap<[u8; 32], u32> = HashMap::new();
     let mut file_dedup_map: HashMap<[u8; 32], usize> = HashMap::new();
     let mut deferred_file_clones: Vec<(usize, usize)> = Vec::new();
     let mut dedup_hits: usize = 0;
+    let mut pending_rich_docs: HashMap<usize, String> = HashMap::new();
 
-    let mut manifest_entries: Vec<FileEntry> = Vec::with_capacity(items.len());
+    let mut manifest_entries: Vec<FileEntry> = Vec::with_capacity(total_files);
     let mut total_raw_bytes: u64 = 0;
 
     // Three separate solid packing streams:
     // (a) Text stream -> keeps <= 4 MiB chunks so zero-extract search skips 99%+ of chunks!
     // (b) Native PE/ELF executable stream -> applies x86 BCJ filter across grouped DLLs/EXEs!
-    // (c) General binary stream -> up to 64 MiB solid blocks in Extreme (matches 7-Zip Ultra!).
+    // (c) General binary stream -> up to 24-36 MiB solid blocks in Extreme (matches 7-Zip Ultra!).
     let mut small_text_buf: Vec<u8> = Vec::new();
     let mut small_text_refs: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
     let mut small_exec_buf: Vec<u8> = Vec::new();
     let mut small_exec_refs: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
     let mut small_bin_buf: Vec<u8> = Vec::new();
     let mut small_bin_refs: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
-    // In Extreme tier, collect general binary files for fast sub-file FastCDC dedup BEFORE parallel solid packing!
+    // Bounded 128 MiB window for Extreme sub-file FastCDC dedup + persistent lightweight shared map!
     let mut extreme_bin_candidates: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut extreme_bin_bytes: usize = 0;
+    let mut shared_ext_map: HashMap<[u8; 32], (u32, u32, u32)> = HashMap::new();
 
-    let flush_solid = |buf: &mut Vec<u8>,
-                       refs: &mut Vec<(usize, usize, u32, u32, u32)>,
-                       is_text: bool,
-                       use_bcj_x86: bool,
-                       raw_blocks: &mut Vec<RawBlock>,
-                       dedup_map: &mut HashMap<[u8; 32], u32>,
-                       dedup_hits: &mut usize,
-                       manifest_entries: &mut [FileEntry]| {
+    #[allow(clippy::too_many_arguments)]
+    fn flush_solid_to_sink<W: Write>(
+        buf: &mut Vec<u8>,
+        refs: &mut Vec<(usize, usize, u32, u32, u32)>,
+        is_text: bool,
+        use_bcj_x86: bool,
+        sink: &mut ChunkStreamSink<'_, W>,
+        dedup_map: &mut HashMap<[u8; 32], u32>,
+        dedup_hits: &mut usize,
+        manifest_entries: &mut [FileEntry],
+        pending_rich_docs: &mut HashMap<usize, String>,
+    ) -> Result<(), MizarError> {
         if buf.is_empty() {
-            return;
+            return Ok(());
         }
         let data = std::mem::take(buf);
+        let data_len = data.len() as u64;
         let h = hash_blake3(&data);
         let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
             *dedup_hits += 1;
             if is_text {
-                raw_blocks[existing as usize].is_text = true;
+                sink.mark_existing_text(existing, &data);
             }
+            sink.record_skipped_bytes(data_len);
             existing
         } else {
-            let id = raw_blocks.len() as u32;
-            dedup_map.insert(h, id);
-            raw_blocks.push(RawBlock {
+            let id = sink.push_block(RawBlock {
                 data,
                 blake3: h,
                 is_text,
                 use_bcj_x86,
                 skip_compress: false,
-            });
+            })?;
+            dedup_map.insert(h, id);
             id
         };
         for (file_idx, slot, off, len, line_count) in refs.drain(..) {
@@ -675,186 +1065,38 @@ fn encode_compartment_items(
                 len,
                 line_count,
             };
-        }
-    };
-
-    for item in items {
-        let data = match item.source {
-            InputDataSource::Disk(ref p) => fs::read(p)?,
-            InputDataSource::Memory(v) => v,
-        };
-        let size = data.len() as u64;
-        total_raw_bytes += size;
-        let read_frac = if planned_total_bytes > 0 {
-            0.04 + 0.14 * (total_raw_bytes as f32 / planned_total_bytes as f32).min(1.0)
-        } else {
-            0.18
-        };
-        emitter.emit(
-            false,
-            "读取与去重分块",
-            read_frac,
-            total_raw_bytes,
-            planned_total_bytes.max(total_raw_bytes),
-            &item.archive_path,
-        );
-        let file_hash = hash_blake3(&data);
-        let is_text = !item.incompressible && is_likely_text(&data);
-        let is_exec = !is_text && !item.incompressible && is_native_executable(&item.archive_path, &data);
-        let skip_file = !is_text
-            && !is_exec
-            && is_file_effectively_incompressible(&item.archive_path, &data, opts.tier);
-
-        let file_idx = manifest_entries.len();
-        manifest_entries.push(FileEntry {
-            path: item.archive_path,
-            size,
-            mtime: item.mtime,
-            mode: 0o644,
-            is_text,
-            file_blake3: file_hash,
-            extents: Vec::new(),
-        });
-
-        if data.is_empty() {
-            continue;
-        }
-
-        // Exact whole-file deduplication (works even across files packed into solid blocks!)
-        if let Some(&orig_idx) = file_dedup_map.get(&file_hash) {
-            if manifest_entries[orig_idx].size == size {
-                dedup_hits += 1;
-                deferred_file_clones.push((file_idx, orig_idx));
-                continue;
-            }
-        }
-        file_dedup_map.insert(file_hash, file_idx);
-
-        if is_text && data.len() < text_small_threshold {
-            if !small_text_buf.is_empty() && small_text_buf.len() + data.len() > target_text_chunk {
-                flush_solid(
-                    &mut small_text_buf,
-                    &mut small_text_refs,
-                    true,
-                    false,
-                    &mut raw_blocks,
-                    &mut dedup_map,
-                    &mut dedup_hits,
-                    &mut manifest_entries,
-                );
-            }
-            let off = small_text_buf.len() as u32;
-            let lc = data.iter().filter(|&&b| b == b'\n').count() as u32;
-            small_text_buf.extend_from_slice(&data);
-            let slot = manifest_entries[file_idx].extents.len();
-            manifest_entries[file_idx].extents.push(FileExtent {
-                chunk_id: 0,
-                offset_in_chunk: 0,
-                len: 0,
-                line_count: 0,
-            });
-            small_text_refs.push((file_idx, slot, off, data.len() as u32, lc));
-        } else if is_exec && data.len() < exec_small_threshold {
-            if !small_exec_buf.is_empty() && small_exec_buf.len() + data.len() > exec_solid_max {
-                flush_solid(
-                    &mut small_exec_buf,
-                    &mut small_exec_refs,
-                    false,
-                    true,
-                    &mut raw_blocks,
-                    &mut dedup_map,
-                    &mut dedup_hits,
-                    &mut manifest_entries,
-                );
-            }
-            let off = small_exec_buf.len() as u32;
-            small_exec_buf.extend_from_slice(&data);
-            let slot = manifest_entries[file_idx].extents.len();
-            manifest_entries[file_idx].extents.push(FileExtent {
-                chunk_id: 0,
-                offset_in_chunk: 0,
-                len: 0,
-                line_count: 0,
-            });
-            small_exec_refs.push((file_idx, slot, off, data.len() as u32, 0));
-        } else if !is_text && !is_exec && !skip_file && data.len() <= bin_small_threshold {
-            if opts.tier == Tier::Extreme {
-                extreme_bin_candidates.push((file_idx, data));
-            } else {
-                if !small_bin_buf.is_empty() && small_bin_buf.len() + data.len() > bin_solid_max {
-                    flush_solid(
-                        &mut small_bin_buf,
-                        &mut small_bin_refs,
-                        false,
-                        false,
-                        &mut raw_blocks,
-                        &mut dedup_map,
-                        &mut dedup_hits,
-                        &mut manifest_entries,
-                    );
+            if slot == 0 {
+                if let Some(txt) = pending_rich_docs.remove(&file_idx) {
+                    sink.index_extra_text(chunk_id, &txt);
                 }
-                let off = small_bin_buf.len() as u32;
-                small_bin_buf.extend_from_slice(&data);
-                let slot = manifest_entries[file_idx].extents.len();
-                manifest_entries[file_idx].extents.push(FileExtent {
-                    chunk_id: 0,
-                    offset_in_chunk: 0,
-                    len: 0,
-                    line_count: 0,
-                });
-                small_bin_refs.push((file_idx, slot, off, data.len() as u32, 0));
-            }
-        } else {
-            let split_target = if is_text {
-                target_text_chunk
-            } else {
-                large_bin_chunk
-            };
-            let splits = fastcdc_split(&data, split_target, is_text);
-            for (s, e) in splits {
-                let slice = &data[s..e];
-                let h = hash_blake3(slice);
-                let lc = if is_text {
-                    slice.iter().filter(|&&b| b == b'\n').count() as u32
-                } else {
-                    0
-                };
-                let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
-                    dedup_hits += 1;
-                    if is_text {
-                        raw_blocks[existing as usize].is_text = true;
-                    }
-                    existing
-                } else {
-                    let id = raw_blocks.len() as u32;
-                    dedup_map.insert(h, id);
-                    raw_blocks.push(RawBlock {
-                        data: slice.to_vec(),
-                        blake3: h,
-                        is_text,
-                        use_bcj_x86: is_exec,
-                        skip_compress: skip_file,
-                    });
-                    id
-                };
-                manifest_entries[file_idx].extents.push(FileExtent {
-                    chunk_id,
-                    offset_in_chunk: 0,
-                    len: (e - s) as u32,
-                    line_count: lc,
-                });
             }
         }
+        Ok(())
     }
 
-    // Extreme tier sub-file FastCDC deduplication across general binary files:
-    // Eliminates duplicated embedded blobs (e.g. album covers in MP3s, fonts in PDFs, shared assets)
-    // BEFORE packing remaining unique bytes into parallel 16 MiB solid chunks across all CPU cores!
-    if !extreme_bin_candidates.is_empty() {
-        let total_cand_bytes: usize = extreme_bin_candidates.iter().map(|(_, d)| d.len()).sum();
-        if extreme_bin_candidates.len() >= 2 && total_cand_bytes >= 128 * 1024 {
-            // Parallel 32 KiB FastCDC + BLAKE3 fingerprinting across all CPU cores (< 15 ms for 50 MiB!)
-            let fingerprinted: Vec<Vec<(usize, usize, [u8; 32])>> = extreme_bin_candidates
+    #[allow(clippy::too_many_arguments)]
+    fn flush_extreme_bin_window<W: Write>(
+        extreme_bin_candidates: &mut Vec<(usize, Vec<u8>)>,
+        extreme_bin_bytes: &mut usize,
+        shared_ext_map: &mut HashMap<[u8; 32], (u32, u32, u32)>,
+        bin_solid_max: usize,
+        small_bin_buf: &mut Vec<u8>,
+        small_bin_refs: &mut Vec<(usize, usize, u32, u32, u32)>,
+        sink: &mut ChunkStreamSink<'_, W>,
+        dedup_map: &mut HashMap<[u8; 32], u32>,
+        dedup_hits: &mut usize,
+        manifest_entries: &mut [FileEntry],
+        pending_rich_docs: &mut HashMap<usize, String>,
+    ) -> Result<(), MizarError> {
+        if extreme_bin_candidates.is_empty() {
+            return Ok(());
+        }
+        let candidates = std::mem::take(extreme_bin_candidates);
+        let total_cand_bytes = *extreme_bin_bytes;
+        *extreme_bin_bytes = 0;
+
+        if (candidates.len() >= 2 || !shared_ext_map.is_empty()) && total_cand_bytes >= 128 * 1024 {
+            let fingerprinted: Vec<Vec<(usize, usize, [u8; 32])>> = candidates
                 .par_iter()
                 .map(|(_, data)| {
                     fastcdc_split(data, 32 * 1024, false)
@@ -871,54 +1113,57 @@ fn encode_compartment_items(
                 }
             }
 
-            // Step A: Pack each shared (repeated >= 2x) sub-block ONCE into dedicated shared solid chunks!
-            let mut shared_ext_map: HashMap<[u8; 32], (u32, u32, u32)> = HashMap::new();
+            // Step A: Pack each newly discovered shared (repeated >= 2x) sub-block ONCE!
             let mut shared_buf: Vec<u8> = Vec::new();
             let mut shared_pending: Vec<([u8; 32], u32, u32)> = Vec::new();
             let flush_shared = |sbuf: &mut Vec<u8>,
                                 spends: &mut Vec<([u8; 32], u32, u32)>,
                                 smap: &mut HashMap<[u8; 32], (u32, u32, u32)>,
-                                raw_blocks: &mut Vec<RawBlock>,
-                                dedup_map: &mut HashMap<[u8; 32], u32>| {
+                                sink: &mut ChunkStreamSink<'_, W>,
+                                dedup_map: &mut HashMap<[u8; 32], u32>|
+             -> Result<(), MizarError> {
                 if sbuf.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 let data = std::mem::take(sbuf);
+                let data_len = data.len() as u64;
                 let h = hash_blake3(&data);
                 let cid = if let Some(&existing) = dedup_map.get(&h) {
+                    sink.record_skipped_bytes(data_len);
                     existing
                 } else {
-                    let id = raw_blocks.len() as u32;
-                    dedup_map.insert(h, id);
-                    raw_blocks.push(RawBlock {
+                    let id = sink.push_block(RawBlock {
                         data,
                         blake3: h,
                         is_text: false,
                         use_bcj_x86: false,
                         skip_compress: false,
-                    });
+                    })?;
+                    dedup_map.insert(h, id);
                     id
                 };
                 for (sh, off, len) in spends.drain(..) {
                     smap.insert(sh, (cid, off, len));
                 }
+                Ok(())
             };
 
-            for ((_, data), subs) in extreme_bin_candidates.iter().zip(fingerprinted.iter()) {
+            let mut shared_pending_set: HashSet<[u8; 32]> = HashSet::new();
+            for ((_, data), subs) in candidates.iter().zip(fingerprinted.iter()) {
                 for &(s, e, h) in subs {
                     if sub_counts.get(&h).copied().unwrap_or(0) >= 2
                         && !shared_ext_map.contains_key(&h)
-                        && !shared_pending.iter().any(|(ph, _, _)| *ph == h)
+                        && shared_pending_set.insert(h)
                     {
                         let sl = &data[s..e];
                         if !shared_buf.is_empty() && shared_buf.len() + sl.len() > bin_solid_max {
                             flush_shared(
                                 &mut shared_buf,
                                 &mut shared_pending,
-                                &mut shared_ext_map,
-                                &mut raw_blocks,
-                                &mut dedup_map,
-                            );
+                                shared_ext_map,
+                                sink,
+                                dedup_map,
+                            )?;
                         }
                         let off = shared_buf.len() as u32;
                         shared_buf.extend_from_slice(sl);
@@ -929,41 +1174,42 @@ fn encode_compartment_items(
             flush_shared(
                 &mut shared_buf,
                 &mut shared_pending,
-                &mut shared_ext_map,
-                &mut raw_blocks,
-                &mut dedup_map,
-            );
+                shared_ext_map,
+                sink,
+                dedup_map,
+            )?;
 
-            // Step B: Walk each file in exact byte order, coalescing unique runs into parallel 16 MiB solid chunks
+            // Step B: Walk each file in exact byte order, coalescing unique runs into solid chunks
             // and referencing shared sub-blocks directly with zero duplicated bytes!
-            for ((file_idx, data), subs) in
-                extreme_bin_candidates.into_iter().zip(fingerprinted.into_iter())
-            {
+            for ((file_idx, data), subs) in candidates.into_iter().zip(fingerprinted.into_iter()) {
                 let mut unique_run: Option<(usize, usize)> = None;
                 let emit_unique = |run: (usize, usize),
                                    data: &[u8],
                                    file_idx: usize,
                                    small_bin_buf: &mut Vec<u8>,
                                    small_bin_refs: &mut Vec<(usize, usize, u32, u32, u32)>,
-                                   raw_blocks: &mut Vec<RawBlock>,
+                                   sink: &mut ChunkStreamSink<'_, W>,
                                    dedup_map: &mut HashMap<[u8; 32], u32>,
                                    dedup_hits: &mut usize,
-                                   manifest_entries: &mut [FileEntry]| {
+                                   manifest_entries: &mut [FileEntry],
+                                   pending_rich_docs: &mut HashMap<usize, String>|
+                 -> Result<(), MizarError> {
                     let sl = &data[run.0..run.1];
                     if sl.is_empty() {
-                        return;
+                        return Ok(());
                     }
                     if !small_bin_buf.is_empty() && small_bin_buf.len() + sl.len() > bin_solid_max {
-                        flush_solid(
+                        flush_solid_to_sink(
                             small_bin_buf,
                             small_bin_refs,
                             false,
                             false,
-                            raw_blocks,
+                            sink,
                             dedup_map,
                             dedup_hits,
                             manifest_entries,
-                        );
+                            pending_rich_docs,
+                        )?;
                     }
                     let off = small_bin_buf.len() as u32;
                     small_bin_buf.extend_from_slice(sl);
@@ -975,6 +1221,7 @@ fn encode_compartment_items(
                         line_count: 0,
                     });
                     small_bin_refs.push((file_idx, slot, off, sl.len() as u32, 0));
+                    Ok(())
                 };
 
                 for (s, e, h) in subs {
@@ -984,21 +1231,29 @@ fn encode_compartment_items(
                                 run,
                                 &data,
                                 file_idx,
-                                &mut small_bin_buf,
-                                &mut small_bin_refs,
-                                &mut raw_blocks,
-                                &mut dedup_map,
-                                &mut dedup_hits,
-                                &mut manifest_entries,
-                            );
+                                small_bin_buf,
+                                small_bin_refs,
+                                sink,
+                                dedup_map,
+                                dedup_hits,
+                                manifest_entries,
+                                pending_rich_docs,
+                            )?;
                         }
-                        dedup_hits += 1;
+                        *dedup_hits += 1;
+                        sink.record_skipped_bytes(len as u64);
+                        let is_first = manifest_entries[file_idx].extents.is_empty();
                         manifest_entries[file_idx].extents.push(FileExtent {
                             chunk_id: cid,
                             offset_in_chunk: off,
                             len,
                             line_count: 0,
                         });
+                        if is_first {
+                            if let Some(txt) = pending_rich_docs.remove(&file_idx) {
+                                sink.index_extra_text(cid, &txt);
+                            }
+                        }
                     } else {
                         unique_run = match unique_run {
                             Some((rs, _)) => Some((rs, e)),
@@ -1011,28 +1266,30 @@ fn encode_compartment_items(
                         run,
                         &data,
                         file_idx,
-                        &mut small_bin_buf,
-                        &mut small_bin_refs,
-                        &mut raw_blocks,
-                        &mut dedup_map,
-                        &mut dedup_hits,
-                        &mut manifest_entries,
-                    );
+                        small_bin_buf,
+                        small_bin_refs,
+                        sink,
+                        dedup_map,
+                        dedup_hits,
+                        manifest_entries,
+                        pending_rich_docs,
+                    )?;
                 }
             }
         } else {
-            for (file_idx, data) in extreme_bin_candidates {
+            for (file_idx, data) in candidates {
                 if !small_bin_buf.is_empty() && small_bin_buf.len() + data.len() > bin_solid_max {
-                    flush_solid(
-                        &mut small_bin_buf,
-                        &mut small_bin_refs,
+                    flush_solid_to_sink(
+                        small_bin_buf,
+                        small_bin_refs,
                         false,
                         false,
-                        &mut raw_blocks,
-                        &mut dedup_map,
-                        &mut dedup_hits,
-                        &mut manifest_entries,
-                    );
+                        sink,
+                        dedup_map,
+                        dedup_hits,
+                        manifest_entries,
+                        pending_rich_docs,
+                    )?;
                 }
                 let off = small_bin_buf.len() as u32;
                 small_bin_buf.extend_from_slice(&data);
@@ -1046,38 +1303,583 @@ fn encode_compartment_items(
                 small_bin_refs.push((file_idx, slot, off, data.len() as u32, 0));
             }
         }
+        Ok(())
     }
 
-    flush_solid(
+    struct PreparedItem {
+        archive_path: String,
+        mtime: i64,
+        data: Vec<u8>,
+        file_hash: [u8; 32],
+        is_text: bool,
+        is_exec: bool,
+        skip_file: bool,
+        line_count: u32,
+        rich_text: Option<String>,
+        /// Precomputed `(start, end, blake3, line_count)` splits when the item bypasses small solid clustering.
+        pre_splits: Option<Vec<(usize, usize, [u8; 32], u32)>>,
+    }
+
+    let mut item_iter = items.into_iter().peekable();
+
+    while let Some(peeked) = item_iter.peek() {
+        // Streaming path for giant single disk files (> 64 MiB): NEVER load the whole file into RAM!
+        if matches!(peeked.source, InputDataSource::Disk(_))
+            && peeked.size > STREAM_LARGE_FILE_THRESHOLD
+        {
+            let item = item_iter.next().unwrap();
+            let InputDataSource::Disk(disk_path) = item.source else {
+                unreachable!();
+            };
+            let (mut f, file_len, is_text, is_exec, skip_file) = probe_large_disk_file(
+                &disk_path,
+                &item.archive_path,
+                item.incompressible,
+                opts.tier,
+            )?;
+            let mut file_hasher = blake3::Hasher::new();
+            let mut extents = Vec::new();
+            let mut actual_size: u64 = 0;
+
+            if !is_text && opts.tier == Tier::Extreme && file_len > large_bin_chunk as u64 {
+                // Balanced 24–32 MiB solid blocks directly from disk -> zero extra full-file buffer!
+                let max_c = 32 * 1024 * 1024u64;
+                let n_blocks = file_len.div_ceil(max_c).max(1);
+                let step = file_len.div_ceil(n_blocks).clamp(1, max_c) as usize;
+                loop {
+                    let mut buf = vec![0u8; step];
+                    let n = read_exact_or_eof(&mut f, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.truncate(n);
+                    actual_size += n as u64;
+                    file_hasher.update_rayon(&buf);
+                    let h = hash_blake3(&buf);
+                    let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
+                        dedup_hits += 1;
+                        sink.record_skipped_bytes(n as u64);
+                        existing
+                    } else {
+                        let id = sink.push_block(RawBlock {
+                            data: buf,
+                            blake3: h,
+                            is_text: false,
+                            use_bcj_x86: is_exec,
+                            skip_compress: skip_file,
+                        })?;
+                        dedup_map.insert(h, id);
+                        id
+                    };
+                    extents.push(FileExtent {
+                        chunk_id,
+                        offset_in_chunk: 0,
+                        len: n as u32,
+                        line_count: 0,
+                    });
+                }
+            } else {
+                // Rolling-buffer FastCDC streaming (keeps <= 64 MiB read buffer for any file size!)
+                let split_target = if is_text {
+                    target_text_chunk
+                } else {
+                    large_bin_chunk
+                };
+                let read_window = (split_target * 4).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
+                let mut carry: Vec<u8> = Vec::with_capacity(read_window);
+                let mut hit_eof = false;
+                loop {
+                    if !hit_eof && carry.len() < read_window {
+                        let old_len = carry.len();
+                        let want = read_window - old_len;
+                        carry.resize(old_len + want, 0);
+                        let n = read_exact_or_eof(&mut f, &mut carry[old_len..])?;
+                        carry.truncate(old_len + n);
+                        if n > 0 {
+                            actual_size += n as u64;
+                            file_hasher.update_rayon(&carry[old_len..old_len + n]);
+                        }
+                        if n < want {
+                            hit_eof = true;
+                        }
+                    }
+                    if carry.is_empty() {
+                        break;
+                    }
+                    let splits = fastcdc_split(&carry, split_target, is_text);
+                    let emit_count = if hit_eof || splits.len() <= 1 {
+                        splits.len()
+                    } else {
+                        splits.len() - 1
+                    };
+                    let mut consumed = 0usize;
+                    for &(s, e) in &splits[..emit_count] {
+                        let slice = &carry[s..e];
+                        let h = hash_blake3(slice);
+                        let lc = if is_text {
+                            slice.iter().filter(|&&b| b == b'\n').count() as u32
+                        } else {
+                            0
+                        };
+                        let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
+                            dedup_hits += 1;
+                            if is_text {
+                                sink.mark_existing_text(existing, slice);
+                            }
+                            sink.record_skipped_bytes(slice.len() as u64);
+                            existing
+                        } else {
+                            let id = sink.push_block(RawBlock {
+                                data: slice.to_vec(),
+                                blake3: h,
+                                is_text,
+                                use_bcj_x86: is_exec,
+                                skip_compress: skip_file,
+                            })?;
+                            dedup_map.insert(h, id);
+                            id
+                        };
+                        extents.push(FileExtent {
+                            chunk_id,
+                            offset_in_chunk: 0,
+                            len: (e - s) as u32,
+                            line_count: lc,
+                        });
+                        consumed = e;
+                    }
+                    if consumed == carry.len() {
+                        carry.clear();
+                    } else if consumed > 0 {
+                        carry.drain(..consumed);
+                    }
+                    if hit_eof && carry.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            let file_hash = *file_hasher.finalize().as_bytes();
+            total_raw_bytes += actual_size;
+            let file_idx = manifest_entries.len();
+            manifest_entries.push(FileEntry {
+                path: item.archive_path,
+                size: actual_size,
+                mtime: item.mtime,
+                mode: 0o644,
+                is_text,
+                file_blake3: file_hash,
+                extents,
+            });
+            if actual_size > 0 {
+                file_dedup_map.entry(file_hash).or_insert(file_idx);
+            }
+            continue;
+        }
+
+        // Bounded parallel ingestion batch for normal files (<= 64 MiB each, batch <= 128 MiB)
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0u64;
+        while let Some(next) = item_iter.peek() {
+            if matches!(next.source, InputDataSource::Disk(_))
+                && next.size > STREAM_LARGE_FILE_THRESHOLD
+            {
+                break;
+            }
+            if !batch.is_empty() && batch_bytes + next.size > INGEST_BATCH_BYTES {
+                break;
+            }
+            batch_bytes += next.size;
+            batch.push(item_iter.next().unwrap());
+        }
+
+        // Stage 1 (Parallel): Read files, BLAKE3 hash, classify text/PE/incompressible,
+        // extract Office/PDF text for indexing, and FastCDC-split across all CPU cores!
+        let prepared_batch: Vec<PreparedItem> = batch
+            .into_par_iter()
+            .map(|item| -> Result<PreparedItem, MizarError> {
+                let data = match item.source {
+                    InputDataSource::Disk(ref p) => fs::read(p)?,
+                    InputDataSource::Memory(v) => v,
+                };
+                let file_hash = hash_blake3(&data);
+                let is_text = !item.incompressible && is_likely_text(&data);
+                let is_exec = !is_text
+                    && !item.incompressible
+                    && is_native_executable(&item.archive_path, &data);
+                let skip_file = !is_text
+                    && !is_exec
+                    && is_file_effectively_incompressible(&item.archive_path, &data, opts.tier);
+
+                let rich_text = if opts.build_index
+                    && !is_text
+                    && !data.is_empty()
+                    && (data.len() as u64) <= MAX_RICH_DOC_BYTES
+                    && is_rich_document(&item.archive_path)
+                {
+                    extract_document_text(&item.archive_path, &data)
+                } else {
+                    None
+                };
+
+                let goes_small_text = is_text && data.len() < text_small_threshold;
+                let goes_small_exec =
+                    !goes_small_text && is_exec && data.len() < exec_small_threshold;
+                let goes_small_bin = !goes_small_text
+                    && !goes_small_exec
+                    && !is_text
+                    && !is_exec
+                    && !skip_file
+                    && data.len() <= bin_small_threshold;
+
+                let line_count = if goes_small_text {
+                    data.iter().filter(|&&b| b == b'\n').count() as u32
+                } else {
+                    0
+                };
+
+                let pre_splits =
+                    if !data.is_empty() && !goes_small_text && !goes_small_exec && !goes_small_bin {
+                        let splits = if !is_text
+                            && opts.tier == Tier::Extreme
+                            && data.len() > large_bin_chunk
+                        {
+                            let max_c = 32 * 1024 * 1024usize;
+                            let n_blocks = data.len().div_ceil(max_c);
+                            let step = data.len().div_ceil(n_blocks);
+                            let mut out = Vec::with_capacity(n_blocks);
+                            let mut pos = 0usize;
+                            while pos < data.len() {
+                                let end = (pos + step).min(data.len());
+                                out.push((pos, end));
+                                pos = end;
+                            }
+                            out
+                        } else {
+                            let split_target = if is_text {
+                                target_text_chunk
+                            } else {
+                                large_bin_chunk
+                            };
+                            fastcdc_split(&data, split_target, is_text)
+                        };
+                        let single_full =
+                            splits.len() == 1 && splits[0].0 == 0 && splits[0].1 == data.len();
+                        let out_splits: Vec<(usize, usize, [u8; 32], u32)> = if splits.len() >= 4 {
+                            splits
+                                .into_par_iter()
+                                .map(|(s, e)| {
+                                    let slice = &data[s..e];
+                                    let h = hash_blake3(slice);
+                                    let lc = if is_text {
+                                        slice.iter().filter(|&&b| b == b'\n').count() as u32
+                                    } else {
+                                        0
+                                    };
+                                    (s, e, h, lc)
+                                })
+                                .collect()
+                        } else {
+                            splits
+                                .into_iter()
+                                .map(|(s, e)| {
+                                    let slice = &data[s..e];
+                                    let h = if single_full {
+                                        file_hash
+                                    } else {
+                                        hash_blake3(slice)
+                                    };
+                                    let lc = if is_text {
+                                        slice.iter().filter(|&&b| b == b'\n').count() as u32
+                                    } else {
+                                        0
+                                    };
+                                    (s, e, h, lc)
+                                })
+                                .collect()
+                        };
+                        Some(out_splits)
+                    } else {
+                        None
+                    };
+
+                Ok(PreparedItem {
+                    archive_path: item.archive_path,
+                    mtime: item.mtime,
+                    data,
+                    file_hash,
+                    is_text,
+                    is_exec,
+                    skip_file,
+                    line_count,
+                    rich_text,
+                    pre_splits,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for prep in prepared_batch {
+            let PreparedItem {
+                archive_path,
+                mtime,
+                data,
+                file_hash,
+                is_text,
+                is_exec,
+                skip_file,
+                line_count,
+                rich_text,
+                pre_splits,
+            } = prep;
+
+            let size = data.len() as u64;
+            total_raw_bytes += size;
+
+            let file_idx = manifest_entries.len();
+            manifest_entries.push(FileEntry {
+                path: archive_path,
+                size,
+                mtime,
+                mode: 0o644,
+                is_text,
+                file_blake3: file_hash,
+                extents: Vec::new(),
+            });
+
+            if data.is_empty() {
+                continue;
+            }
+
+            // Exact whole-file deduplication (works even across files packed into solid blocks!)
+            if let Some(&orig_idx) = file_dedup_map.get(&file_hash) {
+                if manifest_entries[orig_idx].size == size {
+                    dedup_hits += 1;
+                    sink.record_skipped_bytes(size);
+                    deferred_file_clones.push((file_idx, orig_idx));
+                    continue;
+                }
+            }
+            file_dedup_map.insert(file_hash, file_idx);
+
+            if is_text && data.len() < text_small_threshold {
+                if !small_text_buf.is_empty()
+                    && small_text_buf.len() + data.len() > target_text_chunk
+                {
+                    flush_solid_to_sink(
+                        &mut small_text_buf,
+                        &mut small_text_refs,
+                        true,
+                        false,
+                        &mut sink,
+                        &mut dedup_map,
+                        &mut dedup_hits,
+                        &mut manifest_entries,
+                        &mut pending_rich_docs,
+                    )?;
+                }
+                let off = small_text_buf.len() as u32;
+                small_text_buf.extend_from_slice(&data);
+                let slot = manifest_entries[file_idx].extents.len();
+                manifest_entries[file_idx].extents.push(FileExtent {
+                    chunk_id: 0,
+                    offset_in_chunk: 0,
+                    len: 0,
+                    line_count: 0,
+                });
+                small_text_refs.push((file_idx, slot, off, data.len() as u32, line_count));
+            } else if is_exec && data.len() < exec_small_threshold {
+                if !small_exec_buf.is_empty()
+                    && (small_exec_buf.len() + data.len() > exec_solid_max
+                        || small_exec_buf.len() >= exec_flush_target)
+                {
+                    flush_solid_to_sink(
+                        &mut small_exec_buf,
+                        &mut small_exec_refs,
+                        false,
+                        true,
+                        &mut sink,
+                        &mut dedup_map,
+                        &mut dedup_hits,
+                        &mut manifest_entries,
+                        &mut pending_rich_docs,
+                    )?;
+                }
+                let off = small_exec_buf.len() as u32;
+                small_exec_buf.extend_from_slice(&data);
+                let slot = manifest_entries[file_idx].extents.len();
+                manifest_entries[file_idx].extents.push(FileExtent {
+                    chunk_id: 0,
+                    offset_in_chunk: 0,
+                    len: 0,
+                    line_count: 0,
+                });
+                small_exec_refs.push((file_idx, slot, off, data.len() as u32, 0));
+            } else if !is_text && !is_exec && !skip_file && data.len() <= bin_small_threshold {
+                if let Some(txt) = rich_text {
+                    pending_rich_docs.insert(file_idx, txt);
+                }
+                if opts.tier == Tier::Extreme {
+                    extreme_bin_bytes = extreme_bin_bytes.saturating_add(data.len());
+                    extreme_bin_candidates.push((file_idx, data));
+                    if extreme_bin_bytes >= EXTREME_DEDUP_WINDOW_BYTES {
+                        flush_extreme_bin_window(
+                            &mut extreme_bin_candidates,
+                            &mut extreme_bin_bytes,
+                            &mut shared_ext_map,
+                            bin_solid_max,
+                            &mut small_bin_buf,
+                            &mut small_bin_refs,
+                            &mut sink,
+                            &mut dedup_map,
+                            &mut dedup_hits,
+                            &mut manifest_entries,
+                            &mut pending_rich_docs,
+                        )?;
+                    }
+                } else {
+                    if !small_bin_buf.is_empty() && small_bin_buf.len() + data.len() > bin_solid_max
+                    {
+                        flush_solid_to_sink(
+                            &mut small_bin_buf,
+                            &mut small_bin_refs,
+                            false,
+                            false,
+                            &mut sink,
+                            &mut dedup_map,
+                            &mut dedup_hits,
+                            &mut manifest_entries,
+                            &mut pending_rich_docs,
+                        )?;
+                    }
+                    let off = small_bin_buf.len() as u32;
+                    small_bin_buf.extend_from_slice(&data);
+                    let slot = manifest_entries[file_idx].extents.len();
+                    manifest_entries[file_idx].extents.push(FileExtent {
+                        chunk_id: 0,
+                        offset_in_chunk: 0,
+                        len: 0,
+                        line_count: 0,
+                    });
+                    small_bin_refs.push((file_idx, slot, off, data.len() as u32, 0));
+                }
+            } else if let Some(splits) = pre_splits {
+                let single_full =
+                    splits.len() == 1 && splits[0].0 == 0 && splits[0].1 == data.len();
+                let first_cid = if single_full {
+                    let (s, e, h, lc) = splits[0];
+                    let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
+                        dedup_hits += 1;
+                        if is_text {
+                            sink.mark_existing_text(existing, &data);
+                        }
+                        sink.record_skipped_bytes(data.len() as u64);
+                        existing
+                    } else {
+                        let id = sink.push_block(RawBlock {
+                            data,
+                            blake3: h,
+                            is_text,
+                            use_bcj_x86: is_exec,
+                            skip_compress: skip_file,
+                        })?;
+                        dedup_map.insert(h, id);
+                        id
+                    };
+                    manifest_entries[file_idx].extents.push(FileExtent {
+                        chunk_id,
+                        offset_in_chunk: 0,
+                        len: (e - s) as u32,
+                        line_count: lc,
+                    });
+                    Some(chunk_id)
+                } else {
+                    let mut first = None;
+                    for (s, e, h, lc) in splits {
+                        let slice = &data[s..e];
+                        let chunk_id = if let Some(&existing) = dedup_map.get(&h) {
+                            dedup_hits += 1;
+                            if is_text {
+                                sink.mark_existing_text(existing, slice);
+                            }
+                            sink.record_skipped_bytes(slice.len() as u64);
+                            existing
+                        } else {
+                            let id = sink.push_block(RawBlock {
+                                data: slice.to_vec(),
+                                blake3: h,
+                                is_text,
+                                use_bcj_x86: is_exec,
+                                skip_compress: skip_file,
+                            })?;
+                            dedup_map.insert(h, id);
+                            id
+                        };
+                        if first.is_none() {
+                            first = Some(chunk_id);
+                        }
+                        manifest_entries[file_idx].extents.push(FileExtent {
+                            chunk_id,
+                            offset_in_chunk: 0,
+                            len: (e - s) as u32,
+                            line_count: lc,
+                        });
+                    }
+                    first
+                };
+                if let (Some(cid), Some(txt)) = (first_cid, rich_text) {
+                    sink.index_extra_text(cid, &txt);
+                }
+            }
+        }
+    }
+
+    // Flush remaining Extreme dedup window, remaining solid buffers, and final compression wave to disk!
+    flush_extreme_bin_window(
+        &mut extreme_bin_candidates,
+        &mut extreme_bin_bytes,
+        &mut shared_ext_map,
+        bin_solid_max,
+        &mut small_bin_buf,
+        &mut small_bin_refs,
+        &mut sink,
+        &mut dedup_map,
+        &mut dedup_hits,
+        &mut manifest_entries,
+        &mut pending_rich_docs,
+    )?;
+    flush_solid_to_sink(
         &mut small_text_buf,
         &mut small_text_refs,
         true,
         false,
-        &mut raw_blocks,
+        &mut sink,
         &mut dedup_map,
         &mut dedup_hits,
         &mut manifest_entries,
-    );
-    flush_solid(
+        &mut pending_rich_docs,
+    )?;
+    flush_solid_to_sink(
         &mut small_exec_buf,
         &mut small_exec_refs,
         false,
         true,
-        &mut raw_blocks,
+        &mut sink,
         &mut dedup_map,
         &mut dedup_hits,
         &mut manifest_entries,
-    );
-    flush_solid(
+        &mut pending_rich_docs,
+    )?;
+    flush_solid_to_sink(
         &mut small_bin_buf,
         &mut small_bin_refs,
         false,
         false,
-        &mut raw_blocks,
+        &mut sink,
         &mut dedup_map,
         &mut dedup_hits,
         &mut manifest_entries,
-    );
+        &mut pending_rich_docs,
+    )?;
+    sink.flush_wave()?;
 
     // Resolve exact whole-file duplicates after all solid buffers have flushed
     for (dup_idx, orig_idx) in deferred_file_clones {
@@ -1087,179 +1889,24 @@ fn encode_compartment_items(
 
     // Sort manifest entries canonically by path for clean `ls` output
     manifest_entries.sort_by(|a, b| a.path.cmp(&b.path));
-    let file_count = manifest_entries.len();
 
-    // 3. Build adaptive search index over unique text blocks AND rich documents (.docx/.xlsx/.pptx/.pdf).
-    // If there is <= 1 indexed chunk total, an index cannot prune anything (scanning 1 chunk takes < 0.2ms!),
-    // so skipping it saves 100% of index overhead on small archives with zero speed penalty.
-    let rich_doc_texts: Vec<(u32, String)> = if opts.build_index {
-        let rich_entries: Vec<&FileEntry> = manifest_entries
-            .iter()
-            .filter(|e| {
-                !e.is_text
-                    && !e.extents.is_empty()
-                    && e.size > 0
-                    && e.size <= MAX_RICH_DOC_BYTES
-                    && is_rich_document(&e.path)
-            })
-            .collect();
-        if !rich_entries.is_empty() {
-            emitter.emit(
-                true,
-                "解析办公与 PDF 文档",
-                0.18,
-                0,
-                total_raw_bytes,
-                format!("正在内存中提取 {} 份 Office/PDF 文档正文...", rich_entries.len()),
-            );
-        }
-        rich_entries
-            .par_iter()
-            .filter_map(|entry| {
-                let mut buf = Vec::with_capacity(entry.size as usize);
-                for ext in &entry.extents {
-                    let blk = raw_blocks.get(ext.chunk_id as usize)?;
-                    let s = ext.offset_in_chunk as usize;
-                    let e = s.checked_add(ext.len as usize)?;
-                    if e > blk.data.len() {
-                        return None;
-                    }
-                    buf.extend_from_slice(&blk.data[s..e]);
-                }
-                let text = extract_document_text(&entry.path, &buf)?;
-                Some((entry.extents[0].chunk_id, text))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut indexed_cids: BTreeSet<u32> = raw_blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.is_text)
-        .map(|(cid, _)| cid as u32)
-        .collect();
-    for &(cid, _) in &rich_doc_texts {
-        indexed_cids.insert(cid);
-    }
-    let indexed_chunk_count = indexed_cids.len();
+    let indexed_chunk_count = sink.indexed_cids.len();
     let actually_write_index = opts.build_index && indexed_chunk_count >= 2;
     let effective_num_buckets = if actually_write_index {
-        ((indexed_chunk_count / 16) as u32).clamp(1, opts.num_index_buckets.max(1))
+        ((indexed_chunk_count / 16) as u32).clamp(1, max_index_buckets)
     } else {
         0
     };
-    let built_buckets: Vec<(u32, IndexBucket)> = if actually_write_index {
-        emitter.emit(
-            true,
-            "构建全文搜索索引",
-            0.20,
-            0,
-            total_raw_bytes,
-            format!("正在索引 {indexed_chunk_count} 个文本/文档块..."),
-        );
-        let mut idx_builder = IndexBuilder::new(effective_num_buckets);
-        for (cid, block) in raw_blocks.iter().enumerate() {
-            if block.is_text {
-                let text = String::from_utf8_lossy(&block.data);
-                idx_builder.index_chunk(cid as u32, &text);
-            }
+    let built_buckets = match sink.index_builder.take() {
+        Some(builder) if actually_write_index => {
+            builder.finish_repartitioned(effective_num_buckets)
         }
-        for (cid, text) in &rich_doc_texts {
-            idx_builder.index_chunk(*cid, text);
-        }
-        idx_builder.finish()
-    } else {
-        Vec::new()
+        _ => Vec::new(),
     };
 
-    // 4. Parallel multi-core compression & AEAD encryption across all CPU cores (with RAM budget guard for Extreme)!
-    let unique_raw_total: u64 = raw_blocks.iter().map(|b| b.data.len() as u64).sum();
-    let total_chunks_num = raw_blocks.len();
-    let compressed_done_bytes = AtomicU64::new(0);
-    let compressed_done_chunks = AtomicU64::new(0);
-    emitter.emit(
-        true,
-        "多核并行压缩",
-        0.22,
-        0,
-        unique_raw_total.max(1),
-        format!("0 / {total_chunks_num} 块（{}）", opts.tier.display_name()),
-    );
-
-    // Schedule largest chunks FIRST (LPT scheduling) so critical-path 64 MiB solid blocks start at t=0ms!
-    let mut work_order: Vec<usize> = (0..raw_blocks.len()).collect();
-    work_order.sort_by(|&a, &b| raw_blocks[b].data.len().cmp(&raw_blocks[a].data.len()));
-
-    let mem_budget = MemBudget::new(2 * 1024 * 1024 * 1024); // 2 GiB concurrent LZMA2 encoder cap
-    let mut encoded_pairs: Vec<(usize, (Codec, u32, [u8; 32], [u8; 24], Vec<u8>))> = work_order
-        .into_par_iter()
-        .map(|cid| -> Result<_, MizarError> {
-            let block = &raw_blocks[cid];
-            let _permit = if opts.tier == Tier::Extreme && !block.skip_compress {
-                let est = (block.data.len() as u64).clamp(64 * 1024, 64 * 1024 * 1024) * 12;
-                Some(mem_budget.acquire(est))
-            } else {
-                None
-            };
-            let on_bytes = |delta: u64| {
-                let done = compressed_done_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-                let chunks_done = compressed_done_chunks.load(Ordering::Relaxed);
-                let frac = if unique_raw_total > 0 {
-                    0.22 + 0.68 * (done as f32 / unique_raw_total as f32).min(1.0)
-                } else {
-                    0.90
-                };
-                emitter.emit(
-                    false,
-                    "多核并行压缩",
-                    frac,
-                    done,
-                    unique_raw_total,
-                    format!("已完成 {chunks_done} / {total_chunks_num} 块"),
-                );
-            };
-            let (codec, comp) = compress_block_with_progress(
-                &block.data,
-                opts.tier,
-                block.skip_compress,
-                block.use_bcj_x86,
-                if progress_active { Some(&on_bytes) } else { None },
-            )?;
-            drop(_permit);
-            let done_c = compressed_done_chunks.fetch_add(1, Ordering::Relaxed) + 1;
-            let done_b = compressed_done_bytes.load(Ordering::Relaxed);
-            let frac = if unique_raw_total > 0 {
-                0.22 + 0.68 * (done_b as f32 / unique_raw_total as f32).min(1.0)
-            } else {
-                0.90
-            };
-            emitter.emit(
-                false,
-                "多核并行压缩",
-                frac,
-                done_b,
-                unique_raw_total,
-                format!("已完成 {done_c} / {total_chunks_num} 块"),
-            );
-            let raw_len = block.data.len() as u32;
-            let (nonce, payload) = if let Some(keys) = master_keys {
-                keys.encrypt_chunk(cid as u32, codec, raw_len, &comp)?
-            } else {
-                ([0u8; 24], comp)
-            };
-            Ok((cid, (codec, raw_len, block.blake3, nonce, payload)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    encoded_pairs.sort_by_key(|(cid, _)| *cid);
-    let encoded_chunks: Vec<(Codec, u32, [u8; 32], [u8; 24], Vec<u8>)> =
-        encoded_pairs.into_iter().map(|(_, v)| v).collect();
-
-    let _ = file_count;
-    Ok(EncodedCompartment {
+    Ok(StreamedCompartment {
         manifest_entries,
-        encoded_chunks,
+        chunk_entries: sink.chunk_entries,
         built_buckets,
         effective_num_buckets,
         actually_write_index,
@@ -1280,6 +1927,7 @@ fn pack_items_with_progress(
 
     let start_time = Instant::now();
     let emitter = ProgressThrottle::new(progress);
+    let planned_total_bytes: u64 = items.iter().map(|i| i.size).sum();
 
     let final_output = opts.tier.resolve_output_path(output);
     if let Some(parent) = final_output.parent() {
@@ -1297,7 +1945,14 @@ fn pack_items_with_progress(
         if pw.is_empty() {
             return Err(MizarError::EmptyPassword);
         }
-        emitter.emit(true, "派生加密密钥", 0.02, 0, 0, "正在执行 Argon2id 抗暴力密钥派生...");
+        emitter.emit(
+            true,
+            "派生加密密钥",
+            0.02,
+            0,
+            0,
+            "正在执行 Argon2id 抗暴力密钥派生...",
+        );
         let kp = opts.kdf_preset.params();
         let keys = MasterKeys::derive(pw.as_bytes(), salt, kp)?;
         (kp, Some(keys))
@@ -1312,38 +1967,115 @@ fn pack_items_with_progress(
         )
     };
 
-    let encoded = encode_compartment_items(
-        items,
-        opts,
-        master_keys.as_ref(),
-        &emitter,
-        progress.is_some(),
-    )?;
-    let manifest_entries = encoded.manifest_entries;
-    let file_count = manifest_entries.len();
-    let encoded_chunks = encoded.encoded_chunks;
-    let built_buckets = encoded.built_buckets;
-    let effective_num_buckets = encoded.effective_num_buckets;
-    let actually_write_index = encoded.actually_write_index;
-    let dedup_hits = encoded.dedup_hits;
-    let total_raw_bytes = encoded.total_raw_bytes;
-
-    let unique_chunks = encoded_chunks.len();
-    let total_payload_bytes: u64 = encoded_chunks.iter().map(|c| c.4.len() as u64).sum();
     emitter.emit(
         true,
-        "原子写入磁盘",
-        0.91,
+        "多核流式压缩",
+        0.04,
         0,
-        total_payload_bytes.max(1),
-        "正在写入归档数据与校验尾...",
+        planned_total_bytes.max(1),
+        format!("共发现 {} 个文件，启动低内存流式管线...", items.len()),
     );
 
-    // 5. Atomic crash-safe write via temporary sibling file + fsync + rename
+    let replacing_existing = final_output.exists();
     let tmp_path = make_temp_sibling(&final_output);
-    let write_res = (|| -> Result<u64, MizarError> {
-        let mut file = File::create(&tmp_path)?;
+    let done_bytes = AtomicU64::new(0);
+    let done_chunks = AtomicU64::new(0);
 
+    let write_res = (|| -> Result<(u64, usize, usize, usize, u64, bool), MizarError> {
+        let raw_file = File::create(&tmp_path)?;
+        let mut file = BufWriter::with_capacity(4 * 1024 * 1024, raw_file);
+
+        // Reserve fixed FileHeader slot at offset 0 (backfilled once index flags are finalized)
+        file.write_all(&[0u8; HEADER_SIZE])?;
+        let mut cursor: u64 = HEADER_SIZE as u64;
+
+        let streamed = stream_encode_compartment_to_writer(
+            items,
+            opts,
+            master_keys.as_ref(),
+            &mut file,
+            &mut cursor,
+            &emitter,
+            progress.is_some(),
+            &done_bytes,
+            &done_chunks,
+            planned_total_bytes,
+        )?;
+
+        let file_count = streamed.manifest_entries.len();
+        let unique_chunks = streamed.chunk_entries.len();
+        let dedup_hits = streamed.dedup_hits;
+        let total_raw_bytes = streamed.total_raw_bytes;
+        let actually_write_index = streamed.actually_write_index;
+
+        emitter.emit(
+            true,
+            "写入索引与校验尾",
+            0.95,
+            total_raw_bytes,
+            total_raw_bytes.max(1),
+            "正在写入块表、清单与加密校验尾...",
+        );
+
+        let meta_keys = if opts.encryption.encrypts_metadata() {
+            master_keys.as_ref()
+        } else {
+            None
+        };
+        let index_keys = if opts.encryption.is_encrypted() {
+            master_keys.as_ref()
+        } else {
+            None
+        };
+
+        // Write Chunk Table Section
+        let ct_raw = encode_chunk_table(&streamed.chunk_entries);
+        let (ct_offset, ct_bytes) =
+            write_section(&mut file, &mut cursor, SectionType::ChunkTable, 0, &ct_raw, meta_keys)?;
+
+        // Write Manifest Section
+        let manifest = Manifest {
+            entries: streamed.manifest_entries,
+        };
+        let mf_raw = manifest.encode();
+        let (mf_offset, mf_bytes) =
+            write_section(&mut file, &mut cursor, SectionType::Manifest, 0, &mf_raw, meta_keys)?;
+
+        // Write Search Index Buckets + Index Directory Section (encode & compress buckets in parallel!)
+        let (idx_dir_offset, idx_dir_bytes) = if actually_write_index {
+            let encoded_buckets: Vec<(u32, Vec<u8>)> = streamed
+                .built_buckets
+                .into_par_iter()
+                .map(|(bid, bucket)| -> Result<(u32, Vec<u8>), MizarError> {
+                    let b_raw = bucket.encode()?;
+                    let sec =
+                        encode_section_bytes(SectionType::IndexBucket, bid, &b_raw, index_keys)?;
+                    Ok((bid, sec))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut bucket_refs = Vec::with_capacity(encoded_buckets.len());
+            for (bid, b_bytes) in encoded_buckets {
+                let b_off = cursor;
+                file.write_all(&b_bytes)?;
+                cursor += b_bytes.len() as u64;
+                bucket_refs.push(IndexBucketRef {
+                    bucket_id: bid,
+                    offset: b_off,
+                    len: b_bytes.len() as u64,
+                });
+            }
+            let idx_dir = IndexDirectory {
+                num_buckets: streamed.effective_num_buckets,
+                total_chunks: unique_chunks as u32,
+                buckets: bucket_refs,
+            };
+            let dir_raw = idx_dir.encode();
+            write_section(&mut file, &mut cursor, SectionType::IndexDir, 0, &dir_raw, index_keys)?
+        } else {
+            (0u64, Vec::new())
+        };
+
+        // Finalize & backfill FileHeader at offset 0 now that `FLAG_HAS_SEARCH_INDEX` is known
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1353,7 +2085,6 @@ fn pack_items_with_progress(
         } else {
             0
         };
-
         let mut header = FileHeader {
             version_major: FORMAT_VERSION_MAJOR,
             version_minor: FORMAT_VERSION_MINOR,
@@ -1371,98 +2102,11 @@ fn pack_items_with_progress(
             header.key_verifier = keys.key_verifier_for_header(&header.encode_prefix());
         }
         let header_bytes = header.encode();
+        file.flush()?;
+        file.seek(SeekFrom::Start(0))?;
         file.write_all(&header_bytes)?;
-        let mut cursor: u64 = HEADER_SIZE as u64;
-
-        // Write Data Chunk Region
-        let mut chunk_entries = Vec::with_capacity(encoded_chunks.len());
-        let mut written_payload: u64 = 0;
-        for (codec, raw_len, blake3, nonce, payload) in encoded_chunks {
-            let offset = cursor;
-            let comp_len = payload.len() as u32;
-            file.write_all(&payload)?;
-            cursor += payload.len() as u64;
-            written_payload += payload.len() as u64;
-            let wfrac = if total_payload_bytes > 0 {
-                0.91 + 0.07 * (written_payload as f32 / total_payload_bytes as f32).min(1.0)
-            } else {
-                0.98
-            };
-            emitter.emit(
-                false,
-                "原子写入磁盘",
-                wfrac,
-                written_payload,
-                total_payload_bytes,
-                "正在顺序落盘数据块...",
-            );
-            chunk_entries.push(ChunkEntry {
-                offset,
-                comp_len,
-                raw_len,
-                codec,
-                flags: 0,
-                blake3,
-                nonce,
-            });
-        }
-
-        let meta_keys = if opts.encryption.encrypts_metadata() {
-            master_keys.as_ref()
-        } else {
-            None
-        };
-        // SECURITY: Search index buckets contain literal ASCII trigrams & CJK bigrams extracted from
-        // file contents, so IndexDir & IndexBucket MUST ALWAYS be AEAD-encrypted whenever any
-        // encryption mode (`ContentOnly` or `FullStealth`) is enabled!
-        let index_keys = if opts.encryption.is_encrypted() {
-            master_keys.as_ref()
-        } else {
-            None
-        };
-
-        // Write Chunk Table Section
-        let ct_raw = encode_chunk_table(&chunk_entries);
-        let (ct_offset, ct_bytes) =
-            write_section(&mut file, &mut cursor, SectionType::ChunkTable, 0, &ct_raw, meta_keys)?;
-
-        // Write Manifest Section
-        let manifest = Manifest {
-            entries: manifest_entries,
-        };
-        let mf_raw = manifest.encode();
-        let (mf_offset, mf_bytes) =
-            write_section(&mut file, &mut cursor, SectionType::Manifest, 0, &mf_raw, meta_keys)?;
-
-        // Write Search Index Buckets + Index Directory Section
-        let (idx_dir_offset, idx_dir_bytes) = if actually_write_index {
-            let mut bucket_refs = Vec::with_capacity(built_buckets.len());
-            for (bid, bucket) in built_buckets {
-                let b_raw = bucket.encode()?;
-                let (b_off, b_bytes) = write_section(
-                    &mut file,
-                    &mut cursor,
-                    SectionType::IndexBucket,
-                    bid,
-                    &b_raw,
-                    index_keys,
-                )?;
-                bucket_refs.push(IndexBucketRef {
-                    bucket_id: bid,
-                    offset: b_off,
-                    len: b_bytes.len() as u64,
-                });
-            }
-            let idx_dir = IndexDirectory {
-                num_buckets: effective_num_buckets,
-                total_chunks: unique_chunks as u32,
-                buckets: bucket_refs,
-            };
-            let dir_raw = idx_dir.encode();
-            write_section(&mut file, &mut cursor, SectionType::IndexDir, 0, &dir_raw, index_keys)?
-        } else {
-            (0u64, Vec::new())
-        };
+        file.flush()?;
+        file.seek(SeekFrom::Start(cursor))?;
 
         // Compute snapshot root integrity hash (keyed BLAKE3 MAC when encrypted, unkeyed BLAKE3 otherwise)
         let root_hash = if let Some(ref keys) = master_keys {
@@ -1483,21 +2127,36 @@ fn pack_items_with_progress(
         };
         file.write_all(&footer.encode())?;
         cursor += FOOTER_SIZE as u64;
-        file.sync_all()?;
-        Ok(cursor)
+        let raw_file = file.into_inner().map_err(|e| e.into_error())?;
+        if replacing_existing {
+            raw_file.sync_all()?;
+        }
+        Ok((
+            cursor,
+            file_count,
+            unique_chunks,
+            dedup_hits,
+            total_raw_bytes,
+            actually_write_index,
+        ))
     })();
 
-    let archive_bytes = match write_res {
-        Ok(size) => {
-            atomic_replace_file(&tmp_path, &final_output)?;
-            emitter.emit(true, "压缩完成", 1.0, total_raw_bytes, total_raw_bytes, "完成");
-            size
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
+    let (archive_bytes, file_count, unique_chunks, dedup_hits, total_raw_bytes, actually_write_index) =
+        match write_res {
+            Ok(v) => {
+                if replacing_existing {
+                    atomic_replace_file(&tmp_path, &final_output)?;
+                } else {
+                    atomic_rename_new_file(&tmp_path, &final_output)?;
+                }
+                emitter.emit(true, "压缩完成", 1.0, v.4, v.4, "完成");
+                v
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
 
     Ok(PackStats {
         output_path: final_output,
@@ -1544,6 +2203,7 @@ fn pack_multi_scope_items_with_progress(
 ) -> Result<PackStats, MizarError> {
     let start_time = Instant::now();
     let emitter = ProgressThrottle::new(progress);
+    let planned_total_bytes: u64 = items.iter().map(|i| i.size).sum();
 
     let master_pw = opts.password.as_ref().ok_or(MizarError::PasswordRequired)?;
     if master_pw.is_empty() {
@@ -1623,7 +2283,10 @@ fn pack_multi_scope_items_with_progress(
         0.04,
         0,
         0,
-        format!("正在为 {} 把钥匙执行 Argon2id 抗暴力密钥派生...", 1 + normalized_specs.len()),
+        format!(
+            "正在为 {} 把钥匙执行 Argon2id 抗暴力密钥派生...",
+            1 + normalized_specs.len()
+        ),
     );
     let mut all_passwords: Vec<&str> = Vec::with_capacity(1 + normalized_specs.len());
     all_passwords.push(master_pw.as_str());
@@ -1635,45 +2298,157 @@ fn pack_multi_scope_items_with_progress(
         .map(|pw| SlotWrapKey::derive(pw.as_bytes(), salt, kdf_params))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut encoded_compartments: Vec<(u32, u64, [u8; 32], MasterKeys, EncodedCompartment)> =
-        Vec::with_capacity(compartment_groups.len());
-    let mut total_raw_bytes: u64 = 0;
-    let mut total_unique_chunks: usize = 0;
-    let mut total_dedup_hits: usize = 0;
-    let mut any_index_written = false;
-
-    for (idx, (mask, comp_items)) in compartment_groups.into_iter().enumerate() {
-        let domain_id = idx as u32;
-        let domain_key = generate_random_key();
-        let dkeys = MasterKeys::from_raw_key(&domain_key, salt);
-        let enc = encode_compartment_items(
-            comp_items,
-            opts,
-            Some(&dkeys),
-            &emitter,
-            progress.is_some(),
-        )?;
-        total_raw_bytes += enc.total_raw_bytes;
-        total_unique_chunks += enc.encoded_chunks.len();
-        total_dedup_hits += enc.dedup_hits;
-        if enc.actually_write_index {
-            any_index_written = true;
-        }
-        encoded_compartments.push((domain_id, mask, domain_key, dkeys, enc));
+    struct PendingMultiGrant {
+        domain_id: u32,
+        mask: u64,
+        domain_key: [u8; 32],
+        dkeys: MasterKeys,
+        ct_off: u64,
+        ct_bytes: Vec<u8>,
+        mf_off: u64,
+        mf_bytes: Vec<u8>,
+        idx_off: u64,
+        idx_bytes: Vec<u8>,
     }
 
-    emitter.emit(
-        true,
-        "写入分域加密归档",
-        0.92,
-        0,
-        total_raw_bytes.max(1),
-        format!("正在写入 {} 个隔离权限域与加密钥匙环...", encoded_compartments.len()),
-    );
-
+    let replacing_existing = final_output.exists();
     let tmp_path = make_temp_sibling(&final_output);
-    let write_res = (|| -> Result<u64, MizarError> {
-        let mut file = File::create(&tmp_path)?;
+    let done_bytes = AtomicU64::new(0);
+    let done_chunks = AtomicU64::new(0);
+
+    let write_res = (|| -> Result<(u64, u64, usize, usize, bool), MizarError> {
+        let raw_file = File::create(&tmp_path)?;
+        let mut file = BufWriter::with_capacity(4 * 1024 * 1024, raw_file);
+        // Reserve fixed FileHeader slot at offset 0 (backfilled once `any_index_written` is known)
+        file.write_all(&[0u8; HEADER_SIZE])?;
+        let mut cursor: u64 = HEADER_SIZE as u64;
+
+        let mut pending_grants: Vec<PendingMultiGrant> =
+            Vec::with_capacity(compartment_groups.len());
+        let mut total_raw_bytes: u64 = 0;
+        let mut total_unique_chunks: usize = 0;
+        let mut total_dedup_hits: usize = 0;
+        let mut any_index_written = false;
+
+        // Stream EVERY compartment directly to disk one by one -> zero cross-compartment chunk RAM!
+        for (idx, (mask, comp_items)) in compartment_groups.into_iter().enumerate() {
+            let domain_id = idx as u32;
+            let domain_key = generate_random_key();
+            let dkeys = MasterKeys::from_raw_key(&domain_key, salt);
+
+            let streamed = stream_encode_compartment_to_writer(
+                comp_items,
+                opts,
+                Some(&dkeys),
+                &mut file,
+                &mut cursor,
+                &emitter,
+                progress.is_some(),
+                &done_bytes,
+                &done_chunks,
+                planned_total_bytes,
+            )?;
+
+            total_raw_bytes += streamed.total_raw_bytes;
+            total_unique_chunks += streamed.chunk_entries.len();
+            total_dedup_hits += streamed.dedup_hits;
+            if streamed.actually_write_index {
+                any_index_written = true;
+            }
+
+            let ct_raw = encode_chunk_table(&streamed.chunk_entries);
+            let (ct_off, ct_bytes) = write_section(
+                &mut file,
+                &mut cursor,
+                SectionType::ChunkTable,
+                domain_id,
+                &ct_raw,
+                Some(&dkeys),
+            )?;
+
+            let manifest = Manifest {
+                entries: streamed.manifest_entries,
+            };
+            let mf_raw = manifest.encode();
+            let (mf_off, mf_bytes) = write_section(
+                &mut file,
+                &mut cursor,
+                SectionType::Manifest,
+                domain_id,
+                &mf_raw,
+                Some(&dkeys),
+            )?;
+
+            let (idx_off, idx_bytes) = if streamed.actually_write_index {
+                let encoded_buckets: Vec<(u32, Vec<u8>)> = streamed
+                    .built_buckets
+                    .into_par_iter()
+                    .map(|(bid, bucket)| -> Result<(u32, Vec<u8>), MizarError> {
+                        let b_raw = bucket.encode()?;
+                        let sec = encode_section_bytes(
+                            SectionType::IndexBucket,
+                            bid,
+                            &b_raw,
+                            Some(&dkeys),
+                        )?;
+                        Ok((bid, sec))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut bucket_refs = Vec::with_capacity(encoded_buckets.len());
+                for (bid, b_bytes) in encoded_buckets {
+                    let b_off = cursor;
+                    file.write_all(&b_bytes)?;
+                    cursor += b_bytes.len() as u64;
+                    bucket_refs.push(IndexBucketRef {
+                        bucket_id: bid,
+                        offset: b_off,
+                        len: b_bytes.len() as u64,
+                    });
+                }
+                let idx_dir = IndexDirectory {
+                    num_buckets: streamed.effective_num_buckets,
+                    total_chunks: streamed.chunk_entries.len() as u32,
+                    buckets: bucket_refs,
+                };
+                let dir_raw = idx_dir.encode();
+                write_section(
+                    &mut file,
+                    &mut cursor,
+                    SectionType::IndexDir,
+                    domain_id,
+                    &dir_raw,
+                    Some(&dkeys),
+                )?
+            } else {
+                (0u64, Vec::new())
+            };
+
+            pending_grants.push(PendingMultiGrant {
+                domain_id,
+                mask,
+                domain_key,
+                dkeys,
+                ct_off,
+                ct_bytes,
+                mf_off,
+                mf_bytes,
+                idx_off,
+                idx_bytes,
+            });
+        }
+
+        emitter.emit(
+            true,
+            "写入加密钥匙环",
+            0.95,
+            total_raw_bytes,
+            total_raw_bytes.max(1),
+            format!(
+                "正在密封 {} 个隔离权限域与加密钥匙环...",
+                pending_grants.len()
+            ),
+        );
+
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1698,107 +2473,33 @@ fn pack_multi_scope_items_with_progress(
         };
         let header_prefix = header.encode_prefix();
         let header_bytes = header.encode();
+        file.flush()?;
+        file.seek(SeekFrom::Start(0))?;
         file.write_all(&header_bytes)?;
-        let mut cursor: u64 = HEADER_SIZE as u64;
+        file.flush()?;
+        file.seek(SeekFrom::Start(cursor))?;
 
         let mut comp_grants: Vec<(u64, CompartmentGrant)> =
-            Vec::with_capacity(encoded_compartments.len());
-
-        for (domain_id, mask, domain_key, dkeys, enc) in encoded_compartments {
-            let mut chunk_entries = Vec::with_capacity(enc.encoded_chunks.len());
-            for (codec, raw_len, blake3, nonce, payload) in enc.encoded_chunks {
-                let offset = cursor;
-                let comp_len = payload.len() as u32;
-                file.write_all(&payload)?;
-                cursor += payload.len() as u64;
-                chunk_entries.push(ChunkEntry {
-                    offset,
-                    comp_len,
-                    raw_len,
-                    codec,
-                    flags: 0,
-                    blake3,
-                    nonce,
-                });
-            }
-
-            let ct_raw = encode_chunk_table(&chunk_entries);
-            let (ct_off, ct_bytes) = write_section(
-                &mut file,
-                &mut cursor,
-                SectionType::ChunkTable,
-                domain_id,
-                &ct_raw,
-                Some(&dkeys),
-            )?;
-
-            let manifest = Manifest {
-                entries: enc.manifest_entries,
-            };
-            let mf_raw = manifest.encode();
-            let (mf_off, mf_bytes) = write_section(
-                &mut file,
-                &mut cursor,
-                SectionType::Manifest,
-                domain_id,
-                &mf_raw,
-                Some(&dkeys),
-            )?;
-
-            let (idx_off, idx_bytes) = if enc.actually_write_index {
-                let mut bucket_refs = Vec::with_capacity(enc.built_buckets.len());
-                for (bid, bucket) in enc.built_buckets {
-                    let b_raw = bucket.encode()?;
-                    let (b_off, b_bytes) = write_section(
-                        &mut file,
-                        &mut cursor,
-                        SectionType::IndexBucket,
-                        bid,
-                        &b_raw,
-                        Some(&dkeys),
-                    )?;
-                    bucket_refs.push(IndexBucketRef {
-                        bucket_id: bid,
-                        offset: b_off,
-                        len: b_bytes.len() as u64,
-                    });
-                }
-                let idx_dir = IndexDirectory {
-                    num_buckets: enc.effective_num_buckets,
-                    total_chunks: chunk_entries.len() as u32,
-                    buckets: bucket_refs,
-                };
-                let dir_raw = idx_dir.encode();
-                write_section(
-                    &mut file,
-                    &mut cursor,
-                    SectionType::IndexDir,
-                    domain_id,
-                    &dir_raw,
-                    Some(&dkeys),
-                )?
-            } else {
-                (0u64, Vec::new())
-            };
-
-            let domain_root_mac = dkeys.compute_compartment_mac(
+            Vec::with_capacity(pending_grants.len());
+        for pg in pending_grants {
+            let domain_root_mac = pg.dkeys.compute_compartment_mac(
                 &header_prefix,
-                domain_id,
-                &ct_bytes,
-                &mf_bytes,
-                &idx_bytes,
+                pg.domain_id,
+                &pg.ct_bytes,
+                &pg.mf_bytes,
+                &pg.idx_bytes,
             );
             comp_grants.push((
-                mask,
+                pg.mask,
                 CompartmentGrant {
-                    domain_id,
-                    domain_key,
-                    chunk_table_offset: ct_off,
-                    chunk_table_len: ct_bytes.len() as u64,
-                    manifest_offset: mf_off,
-                    manifest_len: mf_bytes.len() as u64,
-                    index_dir_offset: idx_off,
-                    index_dir_len: idx_bytes.len() as u64,
+                    domain_id: pg.domain_id,
+                    domain_key: pg.domain_key,
+                    chunk_table_offset: pg.ct_off,
+                    chunk_table_len: pg.ct_bytes.len() as u64,
+                    manifest_offset: pg.mf_off,
+                    manifest_len: pg.mf_bytes.len() as u64,
+                    index_dir_offset: pg.idx_off,
+                    index_dir_len: pg.idx_bytes.len() as u64,
                     domain_root_mac,
                 },
             ));
@@ -1888,21 +2589,35 @@ fn pack_multi_scope_items_with_progress(
         };
         file.write_all(&footer.encode())?;
         cursor += FOOTER_SIZE as u64;
-        file.sync_all()?;
-        Ok(cursor)
+        let raw_file = file.into_inner().map_err(|e| e.into_error())?;
+        if replacing_existing {
+            raw_file.sync_all()?;
+        }
+        Ok((
+            cursor,
+            total_raw_bytes,
+            total_unique_chunks,
+            total_dedup_hits,
+            any_index_written,
+        ))
     })();
 
-    let archive_bytes = match write_res {
-        Ok(size) => {
-            atomic_replace_file(&tmp_path, &final_output)?;
-            emitter.emit(true, "多权限压缩完成", 1.0, total_raw_bytes, total_raw_bytes, "完成");
-            size
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    };
+    let (archive_bytes, total_raw_bytes, total_unique_chunks, total_dedup_hits, any_index_written) =
+        match write_res {
+            Ok(v) => {
+                if replacing_existing {
+                    atomic_replace_file(&tmp_path, &final_output)?;
+                } else {
+                    atomic_rename_new_file(&tmp_path, &final_output)?;
+                }
+                emitter.emit(true, "多权限压缩完成", 1.0, v.1, v.1, "完成");
+                v
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
 
     Ok(PackStats {
         output_path: final_output,
@@ -1916,6 +2631,35 @@ fn pack_multi_scope_items_with_progress(
         has_index: any_index_written,
         elapsed_ms: start_time.elapsed().as_millis(),
     })
+}
+
+pub(crate) fn atomic_rename_new_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING)
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1969,14 +2713,12 @@ pub(crate) fn compute_root_hash(
     *hasher.finalize().as_bytes()
 }
 
-pub(crate) fn write_section<W: Write>(
-    file: &mut W,
-    cursor: &mut u64,
+pub(crate) fn encode_section_bytes(
     section_type: SectionType,
     section_index: u32,
     raw: &[u8],
     meta_keys: Option<&MasterKeys>,
-) -> Result<(u64, Vec<u8>), MizarError> {
+) -> Result<Vec<u8>, MizarError> {
     let (codec, comp) = compress_section_block(raw)?;
     let raw_len = u32::try_from(raw.len()).map_err(|_| {
         MizarError::Format(FormatError::Malformed("section raw length exceeds u32".into()))
@@ -1999,7 +2741,18 @@ pub(crate) fn write_section<W: Write>(
     let mut full_bytes = Vec::with_capacity(SECTION_ENVELOPE_SIZE + payload.len());
     full_bytes.extend_from_slice(&env.encode());
     full_bytes.extend_from_slice(&payload);
+    Ok(full_bytes)
+}
 
+pub(crate) fn write_section<W: Write>(
+    file: &mut W,
+    cursor: &mut u64,
+    section_type: SectionType,
+    section_index: u32,
+    raw: &[u8],
+    meta_keys: Option<&MasterKeys>,
+) -> Result<(u64, Vec<u8>), MizarError> {
+    let full_bytes = encode_section_bytes(section_type, section_index, raw, meta_keys)?;
     let offset = *cursor;
     file.write_all(&full_bytes)?;
     *cursor += full_bytes.len() as u64;
@@ -2757,7 +3510,9 @@ impl MizarArchive {
 
         for ext in &entry.extents {
             let ext_start = file_cursor;
-            let ext_end = file_cursor + ext.len as u64;
+            let ext_end = file_cursor
+                .checked_add(ext.len as u64)
+                .ok_or_else(|| MizarError::IntegrityFailed("extent offset overflow".into()))?;
             file_cursor = ext_end;
 
             if ext_end <= offset {
@@ -2777,15 +3532,19 @@ impl MizarArchive {
             let take_to_file = target_end.min(ext_end);
             let rel_in_ext = (take_from_file - ext_start) as usize;
             let take_len = (take_to_file - take_from_file) as usize;
-            let chunk_start = ext.offset_in_chunk as usize + rel_in_ext;
-            let chunk_end = chunk_start + take_len;
-            if chunk_end > chunk_bytes.len() {
-                return Err(MizarError::IntegrityFailed(format!(
+            let chunk_start = (ext.offset_in_chunk as usize)
+                .checked_add(rel_in_ext)
+                .ok_or_else(|| MizarError::IntegrityFailed("extent start overflow".into()))?;
+            let chunk_end = chunk_start
+                .checked_add(take_len)
+                .ok_or_else(|| MizarError::IntegrityFailed("extent end overflow".into()))?;
+            let slice = chunk_bytes.get(chunk_start..chunk_end).ok_or_else(|| {
+                MizarError::IntegrityFailed(format!(
                     "extent out of bounds in chunk #{}",
                     ext.chunk_id
-                )));
-            }
-            out.extend_from_slice(&chunk_bytes[chunk_start..chunk_end]);
+                ))
+            })?;
+            out.extend_from_slice(slice);
         }
         Ok(out)
     }
@@ -2874,6 +3633,23 @@ impl MizarArchive {
 
         if !self.is_unlocked() {
             return Err(MizarError::PasswordRequired);
+        }
+
+        if entry.extents.len() == 1 {
+            let ext = &entry.extents[0];
+            if ext.offset_in_chunk == 0 {
+                let decoded = self.read_and_decode_chunk(ext.chunk_id, None)?;
+                if ext.len as usize == decoded.len()
+                    && self
+                        .chunks
+                        .get(ext.chunk_id as usize)
+                        .is_some_and(|c| c.blake3 == entry.file_blake3)
+                {
+                    // Cryptographically equivalent: `read_and_decode_chunk` already verified
+                    // `blake3(&decoded) == chunk_entry.blake3 == entry.file_blake3`!
+                    return Ok(decoded);
+                }
+            }
         }
 
         let mut out = Vec::with_capacity(entry.size.min(64 * 1024 * 1024) as usize);
@@ -3070,12 +3846,25 @@ impl MizarArchive {
 
         fs::create_dir_all(dest_dir)?;
 
-        // Pre-validate every output path against Zip Slip, symlink/junction escapes & overwrite policy
+        // Pre-validate every output path against Zip Slip, symlink/junction escapes,
+        // in-archive duplicate / case-colliding targets (parallel write race guard), & overwrite policy
         let mut target_paths = Vec::with_capacity(entries.len());
+        let mut seen_targets: HashSet<String> = HashSet::with_capacity(entries.len());
         for entry in entries {
             let dest_path =
                 safe_join_extract_path(dest_dir, &entry.path).map_err(FormatError::from)?;
             verify_no_symlink_escape(dest_dir, &dest_path).map_err(FormatError::from)?;
+            let norm_key = if cfg!(any(windows, target_os = "macos")) {
+                dest_path.to_string_lossy().to_lowercase()
+            } else {
+                dest_path.to_string_lossy().into_owned()
+            };
+            if !seen_targets.insert(norm_key) {
+                return Err(MizarError::IntegrityFailed(format!(
+                    "archive contains duplicate or case-colliding output path: '{}'",
+                    entry.path
+                )));
+            }
             if !opts.overwrite && dest_path.exists() {
                 return Err(MizarError::FileAlreadyExists(
                     dest_path.display().to_string(),
@@ -3115,7 +3904,7 @@ impl MizarArchive {
                     fs::create_dir_all(parent)?;
                 }
                 let write_res = (|| -> Result<u64, MizarError> {
-                    let mut out_file = File::create(dest_path)?;
+                    let mut out_file = BufWriter::with_capacity(4 * 1024 * 1024, File::create(dest_path)?);
                     let mut hasher = blake3::Hasher::new();
                     let mut local_written = 0u64;
                     let mut eidx = 0usize;
@@ -3143,12 +3932,28 @@ impl MizarArchive {
                         }
                         let decoded_map = self.decode_chunk_batch(&win_chunks)?;
                         for ext in &entry.extents[start_eidx..eidx] {
-                            let chunk = &decoded_map[&ext.chunk_id];
+                            let chunk = decoded_map.get(&ext.chunk_id).ok_or_else(|| {
+                                MizarError::IntegrityFailed(format!(
+                                    "missing decoded chunk #{}",
+                                    ext.chunk_id
+                                ))
+                            })?;
                             let s = ext.offset_in_chunk as usize;
-                            let e = s + ext.len as usize;
-                            let slice = &chunk[s..e];
+                            let e = s.checked_add(ext.len as usize).ok_or_else(|| {
+                                MizarError::IntegrityFailed("extent end overflow".into())
+                            })?;
+                            let slice = chunk.get(s..e).ok_or_else(|| {
+                                MizarError::IntegrityFailed(format!(
+                                    "extent out of bounds in chunk #{}",
+                                    ext.chunk_id
+                                ))
+                            })?;
                             out_file.write_all(slice)?;
-                            hasher.update(slice);
+                            if slice.len() >= 1024 * 1024 {
+                                hasher.update_rayon(slice);
+                            } else {
+                                hasher.update(slice);
+                            }
                             local_written += slice.len() as u64;
                             let total_now = bytes_written + local_written;
                             let frac = if declared_total > 0 {
@@ -3166,6 +3971,7 @@ impl MizarArchive {
                             );
                         }
                     }
+                    out_file.flush()?;
                     if *hasher.finalize().as_bytes() != entry.file_blake3 {
                         return Err(MizarError::IntegrityFailed(format!(
                             "extracted file '{}' BLAKE3 checksum mismatch",
@@ -3250,56 +4056,164 @@ impl MizarArchive {
                     .collect::<Result<HashMap<_, _>, _>>()?
             };
 
-            // Write and BLAKE3-verify every file in this batch, then immediately drop `decoded_map`!
+            // Pre-check symlink escapes and create unique parent directories ONCE per batch
+            let mut created_parents: HashSet<&Path> = HashSet::new();
             for f_i in batch_start..idx {
-                let entry = entries[f_i];
                 let dest_path = &target_paths[f_i];
                 verify_no_symlink_escape(dest_dir, dest_path).map_err(FormatError::from)?;
                 if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    if created_parents.insert(parent) {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
-                let write_res = (|| -> Result<u64, MizarError> {
-                    let mut out_file = File::create(dest_path)?;
-                    let mut hasher = blake3::Hasher::new();
-                    let mut written = 0u64;
-                    for ext in &entry.extents {
-                        let chunk = &decoded_map[&ext.chunk_id];
+            }
+
+            // Write and BLAKE3-verify all files in this batch IN PARALLEL across CPU cores, then drop `decoded_map`!
+            let batch_written_atomic = AtomicU64::new(bytes_written);
+            let batch_count = idx - batch_start;
+            let write_one = |f_i: usize| -> Result<u64, MizarError> {
+                let entry = entries[f_i];
+                let dest_path = &target_paths[f_i];
+                let res = (|| -> Result<u64, MizarError> {
+                    let whole_chunk_verified = entry.extents.len() == 1
+                        && entry.extents[0].offset_in_chunk == 0
+                        && self
+                            .chunks
+                            .get(entry.extents[0].chunk_id as usize)
+                            .is_some_and(|c| {
+                                c.raw_len == entry.extents[0].len && c.blake3 == entry.file_blake3
+                            });
+
+                    if entry.extents.len() == 1 {
+                        let ext = &entry.extents[0];
+                        let chunk = decoded_map.get(&ext.chunk_id).ok_or_else(|| {
+                            MizarError::IntegrityFailed(format!(
+                                "missing decoded chunk #{}",
+                                ext.chunk_id
+                            ))
+                        })?;
                         let s = ext.offset_in_chunk as usize;
-                        let e = s + ext.len as usize;
-                        let slice = &chunk[s..e];
-                        out_file.write_all(slice)?;
-                        hasher.update(slice);
-                        written += slice.len() as u64;
+                        let e = s.checked_add(ext.len as usize).ok_or_else(|| {
+                            MizarError::IntegrityFailed("extent end overflow".into())
+                        })?;
+                        let slice = chunk.get(s..e).ok_or_else(|| {
+                            MizarError::IntegrityFailed(format!(
+                                "extent out of bounds in chunk #{}",
+                                ext.chunk_id
+                            ))
+                        })?;
+                        if !whole_chunk_verified {
+                            let h = if batch_count == 1 && slice.len() >= 1024 * 1024 {
+                                hash_blake3(slice)
+                            } else {
+                                *blake3::hash(slice).as_bytes()
+                            };
+                            if h != entry.file_blake3 {
+                                return Err(MizarError::IntegrityFailed(format!(
+                                    "extracted file '{}' BLAKE3 checksum mismatch",
+                                    entry.path
+                                )));
+                            }
+                        }
+                        fs::write(dest_path, slice)?;
+                        Ok(slice.len() as u64)
+                    } else if entry.extents.is_empty() {
+                        if *blake3::hash(&[]).as_bytes() != entry.file_blake3 {
+                            return Err(MizarError::IntegrityFailed(format!(
+                                "extracted file '{}' BLAKE3 checksum mismatch",
+                                entry.path
+                            )));
+                        }
+                        File::create(dest_path)?;
+                        Ok(0)
+                    } else {
+                        let avg_ext = entry.size / (entry.extents.len().max(1) as u64);
+                        let use_buf = entry.extents.len() > 8 && avg_ext < 256 * 1024;
+                        let mut raw_out = File::create(dest_path)?;
+                        let mut buf_out = if use_buf {
+                            Some(BufWriter::with_capacity(1024 * 1024, raw_out.try_clone()?))
+                        } else {
+                            None
+                        };
+                        let mut hasher = blake3::Hasher::new();
+                        let mut written = 0u64;
+                        for ext in &entry.extents {
+                            let chunk = decoded_map.get(&ext.chunk_id).ok_or_else(|| {
+                                MizarError::IntegrityFailed(format!(
+                                    "missing decoded chunk #{}",
+                                    ext.chunk_id
+                                ))
+                            })?;
+                            let s = ext.offset_in_chunk as usize;
+                            let e = s.checked_add(ext.len as usize).ok_or_else(|| {
+                                MizarError::IntegrityFailed("extent end overflow".into())
+                            })?;
+                            let slice = chunk.get(s..e).ok_or_else(|| {
+                                MizarError::IntegrityFailed(format!(
+                                    "extent out of bounds in chunk #{}",
+                                    ext.chunk_id
+                                ))
+                            })?;
+                            if let Some(ref mut bw) = buf_out {
+                                bw.write_all(slice)?;
+                            } else {
+                                raw_out.write_all(slice)?;
+                            }
+                            if batch_count == 1 && slice.len() >= 4 * 1024 * 1024 {
+                                hasher.update_rayon(slice);
+                            } else {
+                                hasher.update(slice);
+                            }
+                            written += slice.len() as u64;
+                        }
+                        if let Some(ref mut bw) = buf_out {
+                            bw.flush()?;
+                        }
+                        if *hasher.finalize().as_bytes() != entry.file_blake3 {
+                            return Err(MizarError::IntegrityFailed(format!(
+                                "extracted file '{}' BLAKE3 checksum mismatch",
+                                entry.path
+                            )));
+                        }
+                        Ok(written)
                     }
-                    if *hasher.finalize().as_bytes() != entry.file_blake3 {
-                        return Err(MizarError::IntegrityFailed(format!(
-                            "extracted file '{}' BLAKE3 checksum mismatch",
-                            entry.path
-                        )));
-                    }
-                    Ok(written)
                 })();
-                match write_res {
-                    Ok(n) => bytes_written += n,
+                match res {
+                    Ok(n) => {
+                        let done = batch_written_atomic.fetch_add(n, Ordering::Relaxed) + n;
+                        if progress.is_some() {
+                            let frac = if declared_total > 0 {
+                                0.02 + 0.96 * (done as f32 / declared_total as f32).min(1.0)
+                            } else {
+                                1.0
+                            };
+                            emitter.emit(
+                                false,
+                                "写入目标文件",
+                                frac,
+                                done,
+                                declared_total,
+                                &entry.path,
+                            );
+                        }
+                        Ok(n)
+                    }
                     Err(e) => {
                         let _ = fs::remove_file(dest_path);
-                        return Err(e);
+                        Err(e)
                     }
                 }
-                let frac = if declared_total > 0 {
-                    0.02 + 0.96 * (bytes_written as f32 / declared_total as f32).min(1.0)
-                } else {
-                    1.0
-                };
-                emitter.emit(
-                    false,
-                    "写入目标文件",
-                    frac,
-                    bytes_written,
-                    declared_total,
-                    &entry.path,
-                );
-            }
+            };
+
+            let batch_sum: u64 = if batch_count > 1 {
+                (batch_start..idx)
+                    .into_par_iter()
+                    .map(write_one)
+                    .try_reduce(|| 0u64, |a, b| Ok(a + b))?
+            } else {
+                write_one(batch_start)?
+            };
+            bytes_written += batch_sum;
         }
 
         emitter.emit(true, "解压完成", 1.0, bytes_written, declared_total, "完成");
@@ -3928,139 +4842,13 @@ pub fn append_paths_with_progress(
     let planned_total: u64 = new_items.iter().map(|i| i.size).sum();
     emitter.emit(
         true,
-        "比对增量文件",
-        0.10,
+        "准备流式增量追加",
+        0.08,
         0,
-        planned_total,
+        planned_total.max(1),
         format!("共扫描 {} 个待追加文件...", new_items.len()),
     );
 
-    let mut files_added = 0usize;
-    let mut files_modified = 0usize;
-    let mut files_unchanged = 0usize;
-    let mut new_raw_blocks: Vec<RawBlock> = Vec::new();
-    let mut new_rich_doc_texts: Vec<(u32, String)> = Vec::new();
-    let mut scanned_bytes = 0u64;
-
-    let target_text_chunk = tier.target_chunk_size();
-    let large_bin_chunk = tier.large_binary_chunk_size();
-
-    for item in new_items {
-        let data = match item.source {
-            InputDataSource::Disk(ref p) => fs::read(p)?,
-            InputDataSource::Memory(v) => v,
-        };
-        let size = data.len() as u64;
-        scanned_bytes += size;
-        let file_hash = hash_blake3(&data);
-        let frac = if planned_total > 0 {
-            0.10 + 0.25 * (scanned_bytes as f32 / planned_total as f32).min(1.0)
-        } else {
-            0.35
-        };
-        emitter.emit(false, "比对增量文件", frac, scanned_bytes, planned_total, &item.archive_path);
-
-        if let Some(old_entry) = merged_files.get(&item.archive_path) {
-            if old_entry.file_blake3 == file_hash && old_entry.size == size {
-                files_unchanged += 1;
-                continue;
-            }
-            files_modified += 1;
-        } else {
-            files_added += 1;
-        }
-
-        let is_text = !item.incompressible && is_likely_text(&data);
-        let is_exec =
-            !is_text && !item.incompressible && is_native_executable(&item.archive_path, &data);
-        let skip_file = !is_text
-            && !is_exec
-            && is_file_effectively_incompressible(&item.archive_path, &data, tier);
-
-        // Whole-file dedup against previous snapshots (e.g., copied/renamed files need 0 new bytes!)
-        if let Some(prev_same) = existing_by_hash.get(&file_hash) {
-            if prev_same.size == size {
-                merged_files.insert(
-                    item.archive_path.clone(),
-                    FileEntry {
-                        path: item.archive_path,
-                        size,
-                        mtime: item.mtime,
-                        mode: 0o644,
-                        is_text,
-                        file_blake3: file_hash,
-                        extents: prev_same.extents.clone(),
-                    },
-                );
-                continue;
-            }
-        }
-
-        let mut extents = Vec::new();
-        if !data.is_empty() {
-            let split_target = if is_text {
-                target_text_chunk
-            } else {
-                large_bin_chunk
-            };
-            let splits = fastcdc_split(&data, split_target, is_text);
-            for (s, e) in splits {
-                let slice = &data[s..e];
-                let h = hash_blake3(slice);
-                let lc = if is_text {
-                    slice.iter().filter(|&&b| b == b'\n').count() as u32
-                } else {
-                    0
-                };
-                let chunk_id = if let Some(&existing_cid) = dedup_map.get(&h) {
-                    existing_cid
-                } else {
-                    let cid = base_chunk_count + new_raw_blocks.len() as u32;
-                    dedup_map.insert(h, cid);
-                    new_raw_blocks.push(RawBlock {
-                        data: slice.to_vec(),
-                        blake3: h,
-                        is_text,
-                        use_bcj_x86: is_exec,
-                        skip_compress: skip_file,
-                    });
-                    cid
-                };
-                extents.push(FileExtent {
-                    chunk_id,
-                    offset_in_chunk: 0,
-                    len: (e - s) as u32,
-                    line_count: lc,
-                });
-            }
-        }
-
-        let new_entry = FileEntry {
-            path: item.archive_path.clone(),
-            size,
-            mtime: item.mtime,
-            mode: 0o644,
-            is_text,
-            file_blake3: file_hash,
-            extents,
-        };
-        if !is_text
-            && !new_entry.extents.is_empty()
-            && size > 0
-            && size <= MAX_RICH_DOC_BYTES
-            && is_rich_document(&item.archive_path)
-        {
-            if let Some(txt) = extract_document_text(&item.archive_path, &data) {
-                new_rich_doc_texts.push((new_entry.extents[0].chunk_id, txt));
-            }
-        }
-        existing_by_hash.insert(file_hash, new_entry.clone());
-        merged_files.insert(item.archive_path, new_entry);
-    }
-
-    // Incrementally update existing search index buckets WITHOUT decompressing unchanged v1 chunks!
-    // If v1 had <= 1 indexed chunk (so index_dir was skipped) and appending pushes total >= 2,
-    // automatically construct the full-text index across v1 + v2 text & rich doc chunks!
     let existing_keys_arc = existing.keys.clone();
     let meta_keys_arc = if existing.header.encryption_mode.encrypts_metadata() {
         existing.keys.clone()
@@ -4073,7 +4861,12 @@ pub fn append_paths_with_progress(
     } else {
         None
     };
-    let updated_index: Option<(u32, Vec<(u32, IndexBucket)>)> =
+
+    // Prepare incremental search index builder BEFORE closing `existing` so new chunks can stream
+    // directly to EOF without holding raw text blocks in RAM!
+    let mut fixed_index_buckets: Option<u32> = None;
+    let mut baseline_indexed_cids: BTreeSet<u32> = BTreeSet::new();
+    let initial_index_builder: Option<IndexBuilder> =
         if let Some(ref old_idx_dir) = existing.index_dir {
             let mut loaded = Vec::with_capacity(old_idx_dir.buckets.len());
             for bref in &old_idx_dir.buckets {
@@ -4091,18 +4884,8 @@ pub fn append_paths_with_progress(
                 )?;
                 loaded.push((bref.bucket_id, IndexBucket::decode(&raw)?));
             }
-            let mut builder = IndexBuilder::from_existing(old_idx_dir.num_buckets, loaded);
-            for (local_idx, block) in new_raw_blocks.iter().enumerate() {
-                if block.is_text {
-                    let cid = base_chunk_count + local_idx as u32;
-                    let text = String::from_utf8_lossy(&block.data);
-                    builder.index_chunk(cid, &text);
-                }
-            }
-            for (cid, text) in &new_rich_doc_texts {
-                builder.index_chunk(*cid, text);
-            }
-            Some((old_idx_dir.num_buckets, builder.finish()))
+            fixed_index_buckets = Some(old_idx_dir.num_buckets);
+            Some(IndexBuilder::from_existing(old_idx_dir.num_buckets, loaded))
         } else {
             let existing_text_cids: BTreeSet<u32> = existing
                 .manifest
@@ -4123,162 +4906,431 @@ pub fn append_paths_with_progress(
                         && is_rich_document(&e.path)
                 })
                 .collect();
-            let mut total_indexed_cids = existing_text_cids.clone();
-            for e in &existing_rich_entries {
-                total_indexed_cids.insert(e.extents[0].chunk_id);
-            }
-            for (local_idx, block) in new_raw_blocks.iter().enumerate() {
-                if block.is_text {
-                    total_indexed_cids.insert(base_chunk_count + local_idx as u32);
-                }
-            }
-            for &(cid, _) in &new_rich_doc_texts {
-                total_indexed_cids.insert(cid);
-            }
-            let total_indexed_count = total_indexed_cids.len();
-            if total_indexed_count >= 2 && (existing_text_cids.len() + existing_rich_entries.len()) <= 1 {
-                let num_buckets = ((total_indexed_count / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS);
-                let mut builder = IndexBuilder::new(num_buckets);
+            if existing_text_cids.len() + existing_rich_entries.len() <= 1 {
+                let mut builder = IndexBuilder::new(DEFAULT_NUM_BUCKETS);
                 for cid in existing_text_cids {
                     let plain = existing.read_and_decode_chunk(cid, None)?;
-                    let text = String::from_utf8_lossy(&plain);
-                    builder.index_chunk(cid, &text);
+                    builder.index_batch_parallel(&[(cid, plain.as_slice())]);
+                    baseline_indexed_cids.insert(cid);
                 }
                 for e in existing_rich_entries {
                     if let Ok(bytes) = existing.read_file(&e.path) {
                         if let Some(txt) = extract_document_text(&e.path, &bytes) {
-                            builder.index_chunk(e.extents[0].chunk_id, &txt);
+                            builder.index_batch_parallel(&[(e.extents[0].chunk_id, txt.as_bytes())]);
+                            baseline_indexed_cids.insert(e.extents[0].chunk_id);
                         }
                     }
                 }
-                for (local_idx, block) in new_raw_blocks.iter().enumerate() {
-                    if block.is_text {
-                        let cid = base_chunk_count + local_idx as u32;
-                        let text = String::from_utf8_lossy(&block.data);
-                        builder.index_chunk(cid, &text);
-                    }
-                }
-                for (cid, text) in &new_rich_doc_texts {
-                    builder.index_chunk(*cid, text);
-                }
-                Some((num_buckets, builder.finish()))
+                Some(builder)
             } else {
                 None
             }
         };
 
-    // Compress & encrypt ONLY the new delta chunks in parallel (with 2 GiB RAM budget guard for Extreme)!
-    let delta_raw_total: u64 = new_raw_blocks.iter().map(|b| b.data.len() as u64).sum();
-    let delta_done = AtomicU64::new(0);
-    emitter.emit(
-        true,
-        "压缩增量数据块",
-        0.40,
-        0,
-        delta_raw_total.max(1),
-        format!("仅需压缩 {} 个新增/变更块", new_raw_blocks.len()),
-    );
-
-    let mem_budget = MemBudget::new(2 * 1024 * 1024 * 1024);
-    let encoded_new: Vec<(Codec, u32, [u8; 32], [u8; 24], Vec<u8>)> = new_raw_blocks
-        .par_iter()
-        .enumerate()
-        .map(|(local_idx, block)| -> Result<_, MizarError> {
-            let cid = base_chunk_count + local_idx as u32;
-            let _permit = if tier == Tier::Extreme && !block.skip_compress {
-                let est = (block.data.len() as u64).clamp(64 * 1024, 64 * 1024 * 1024) * 12;
-                Some(mem_budget.acquire(est))
-            } else {
-                None
-            };
-            let on_bytes = |d: u64| {
-                let done = delta_done.fetch_add(d, Ordering::Relaxed) + d;
-                let frac = if delta_raw_total > 0 {
-                    0.40 + 0.48 * (done as f32 / delta_raw_total as f32).min(1.0)
-                } else {
-                    0.88
-                };
-                emitter.emit(false, "压缩增量数据块", frac, done, delta_raw_total, "并行处理增量块...");
-            };
-            let (codec, comp) = compress_block_with_progress(
-                &block.data,
-                tier,
-                block.skip_compress,
-                block.use_bcj_x86,
-                if progress.is_some() { Some(&on_bytes) } else { None },
-            )?;
-            drop(_permit);
-            let raw_len = block.data.len() as u32;
-            let (nonce, payload) = if let Some(ref keys) = existing_keys_arc {
-                keys.encrypt_chunk(cid, codec, raw_len, &comp)?
-            } else {
-                ([0u8; 24], comp)
-            };
-            Ok((codec, raw_len, block.blake3, nonce, payload))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let new_chunks_written = encoded_new.len();
-
-    // Crash-safe append at exact EOF (old bytes 0..old_archive_size are NEVER modified!)
-    emitter.emit(true, "尾部原子提交快照", 0.90, 0, 0, format!("正在提交历史快照 v{new_version}..."));
     let mut all_chunks = existing.chunks.clone();
-    let mut manifest_entries: Vec<FileEntry> = merged_files.into_values().collect();
-    manifest_entries.sort_by(|a, b| a.path.cmp(&b.path));
-
     let header_raw = existing.header_raw;
     drop(existing);
 
-    let mut file = OpenOptions::new().read(true).write(true).open(archive_path)?;
-    // TOCTOU guard: verify archive size did not change between read & write open
-    if file.metadata()?.len() != old_archive_size {
+    // Open archive for crash-safe EOF streaming append (bytes 0..old_archive_size are NEVER modified!)
+    let mut raw_file = OpenOptions::new().read(true).write(true).open(archive_path)?;
+    if raw_file.metadata()?.len() != old_archive_size {
         return Err(MizarError::IntegrityFailed(
             "archive file was modified concurrently during append".into(),
         ));
     }
-    file.seek(SeekFrom::Start(old_archive_size))?;
-    let mut cursor = old_archive_size;
+    let rollback_handle = raw_file.try_clone()?;
+    raw_file.seek(SeekFrom::Start(old_archive_size))?;
 
-    let append_res = (|| -> Result<u64, MizarError> {
-        for (codec, raw_len, blake3, nonce, payload) in encoded_new {
-            let offset = cursor;
-            let comp_len = payload.len() as u32;
-            file.write_all(&payload)?;
-            cursor += payload.len() as u64;
-            all_chunks.push(ChunkEntry {
-                offset,
-                comp_len,
-                raw_len,
-                codec,
-                flags: 0,
-                blake3,
-                nonce,
-            });
+    let done_bytes = AtomicU64::new(0);
+    let done_chunks = AtomicU64::new(0);
+    let target_text_chunk = tier.target_chunk_size();
+    let large_bin_chunk = tier.large_binary_chunk_size();
+
+    let append_res = (|| -> Result<(u64, usize, usize, usize, usize, u64), MizarError> {
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, raw_file);
+        let mut cursor = old_archive_size;
+
+        let mut sink = ChunkStreamSink::new(
+            &mut writer,
+            &mut cursor,
+            tier,
+            existing_keys_arc.as_deref(),
+            base_chunk_count,
+            initial_index_builder,
+            &emitter,
+            progress.is_some(),
+            &done_bytes,
+            &done_chunks,
+            planned_total,
+            "流式增量追加",
+            0.10,
+            0.80,
+        );
+        sink.indexed_cids.extend(baseline_indexed_cids);
+
+        let mut files_added = 0usize;
+        let mut files_modified = 0usize;
+        let mut files_unchanged = 0usize;
+
+        for item in new_items {
+            if matches!(item.source, InputDataSource::Disk(_))
+                && item.size > STREAM_LARGE_FILE_THRESHOLD
+            {
+                let InputDataSource::Disk(disk_path) = item.source else {
+                    unreachable!();
+                };
+                // Fast streaming BLAKE3 pre-check if an entry with matching size already exists
+                let maybe_same_size = merged_files
+                    .get(&item.archive_path)
+                    .is_some_and(|old| old.size == item.size);
+                if maybe_same_size {
+                    let mut hf = File::open(&disk_path)?;
+                    let mut hbuf = vec![0u8; 4 * 1024 * 1024];
+                    let mut fh = blake3::Hasher::new();
+                    let mut actual = 0u64;
+                    loop {
+                        let n = read_exact_or_eof(&mut hf, &mut hbuf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        actual += n as u64;
+                        fh.update_rayon(&hbuf[..n]);
+                    }
+                    let digest = *fh.finalize().as_bytes();
+                    if let Some(old_entry) = merged_files.get(&item.archive_path) {
+                        if old_entry.file_blake3 == digest && old_entry.size == actual {
+                            files_unchanged += 1;
+                            sink.record_skipped_bytes(actual);
+                            continue;
+                        }
+                    }
+                }
+
+                if merged_files.contains_key(&item.archive_path) {
+                    files_modified += 1;
+                } else {
+                    files_added += 1;
+                }
+
+                let (mut f, file_len, is_text, is_exec, skip_file) = probe_large_disk_file(
+                    &disk_path,
+                    &item.archive_path,
+                    item.incompressible,
+                    tier,
+                )?;
+                let mut file_hasher = blake3::Hasher::new();
+                let mut extents = Vec::new();
+                let mut actual_size = 0u64;
+
+                if !is_text && tier == Tier::Extreme && file_len > large_bin_chunk as u64 {
+                    let max_c = 32 * 1024 * 1024u64;
+                    let n_blocks = file_len.div_ceil(max_c).max(1);
+                    let step = file_len.div_ceil(n_blocks).clamp(1, max_c) as usize;
+                    loop {
+                        let mut buf = vec![0u8; step];
+                        let n = read_exact_or_eof(&mut f, &mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.truncate(n);
+                        actual_size += n as u64;
+                        file_hasher.update_rayon(&buf);
+                        let h = hash_blake3(&buf);
+                        let chunk_id = if let Some(&existing_cid) = dedup_map.get(&h) {
+                            sink.record_skipped_bytes(n as u64);
+                            existing_cid
+                        } else {
+                            let cid = sink.push_block(RawBlock {
+                                data: buf,
+                                blake3: h,
+                                is_text: false,
+                                use_bcj_x86: is_exec,
+                                skip_compress: skip_file,
+                            })?;
+                            dedup_map.insert(h, cid);
+                            cid
+                        };
+                        extents.push(FileExtent {
+                            chunk_id,
+                            offset_in_chunk: 0,
+                            len: n as u32,
+                            line_count: 0,
+                        });
+                    }
+                } else {
+                    let split_target = if is_text {
+                        target_text_chunk
+                    } else {
+                        large_bin_chunk
+                    };
+                    let read_window = (split_target * 4).clamp(16 * 1024 * 1024, 64 * 1024 * 1024);
+                    let mut carry = Vec::with_capacity(read_window);
+                    let mut hit_eof = false;
+                    loop {
+                        if !hit_eof && carry.len() < read_window {
+                            let old_len = carry.len();
+                            let want = read_window - old_len;
+                            carry.resize(old_len + want, 0);
+                            let n = read_exact_or_eof(&mut f, &mut carry[old_len..])?;
+                            carry.truncate(old_len + n);
+                            if n > 0 {
+                                actual_size += n as u64;
+                                file_hasher.update_rayon(&carry[old_len..old_len + n]);
+                            }
+                            if n < want {
+                                hit_eof = true;
+                            }
+                        }
+                        if carry.is_empty() {
+                            break;
+                        }
+                        let splits = fastcdc_split(&carry, split_target, is_text);
+                        let emit_count = if hit_eof || splits.len() <= 1 {
+                            splits.len()
+                        } else {
+                            splits.len() - 1
+                        };
+                        let mut consumed = 0usize;
+                        for &(s, e) in &splits[..emit_count] {
+                            let slice = &carry[s..e];
+                            let h = hash_blake3(slice);
+                            let lc = if is_text {
+                                slice.iter().filter(|&&b| b == b'\n').count() as u32
+                            } else {
+                                0
+                            };
+                            let chunk_id = if let Some(&existing_cid) = dedup_map.get(&h) {
+                                if is_text {
+                                    sink.mark_existing_text(existing_cid, slice);
+                                }
+                                sink.record_skipped_bytes(slice.len() as u64);
+                                existing_cid
+                            } else {
+                                let cid = sink.push_block(RawBlock {
+                                    data: slice.to_vec(),
+                                    blake3: h,
+                                    is_text,
+                                    use_bcj_x86: is_exec,
+                                    skip_compress: skip_file,
+                                })?;
+                                dedup_map.insert(h, cid);
+                                cid
+                            };
+                            extents.push(FileExtent {
+                                chunk_id,
+                                offset_in_chunk: 0,
+                                len: (e - s) as u32,
+                                line_count: lc,
+                            });
+                            consumed = e;
+                        }
+                        if consumed == carry.len() {
+                            carry.clear();
+                        } else if consumed > 0 {
+                            carry.drain(..consumed);
+                        }
+                        if hit_eof && carry.is_empty() {
+                            break;
+                        }
+                    }
+                }
+
+                let file_hash = *file_hasher.finalize().as_bytes();
+                let new_entry = FileEntry {
+                    path: item.archive_path.clone(),
+                    size: actual_size,
+                    mtime: item.mtime,
+                    mode: 0o644,
+                    is_text,
+                    file_blake3: file_hash,
+                    extents,
+                };
+                existing_by_hash.insert(file_hash, new_entry.clone());
+                merged_files.insert(item.archive_path, new_entry);
+                continue;
+            }
+
+            let data = match item.source {
+                InputDataSource::Disk(ref p) => fs::read(p)?,
+                InputDataSource::Memory(v) => v,
+            };
+            let size = data.len() as u64;
+            let file_hash = hash_blake3(&data);
+
+            if let Some(old_entry) = merged_files.get(&item.archive_path) {
+                if old_entry.file_blake3 == file_hash && old_entry.size == size {
+                    files_unchanged += 1;
+                    sink.record_skipped_bytes(size);
+                    continue;
+                }
+                files_modified += 1;
+            } else {
+                files_added += 1;
+            }
+
+            let is_text = !item.incompressible && is_likely_text(&data);
+            let is_exec =
+                !is_text && !item.incompressible && is_native_executable(&item.archive_path, &data);
+            let skip_file = !is_text
+                && !is_exec
+                && is_file_effectively_incompressible(&item.archive_path, &data, tier);
+
+            // Whole-file dedup against previous snapshots (e.g., copied/renamed files need 0 new bytes!)
+            if let Some(prev_same) = existing_by_hash.get(&file_hash) {
+                if prev_same.size == size {
+                    sink.record_skipped_bytes(size);
+                    merged_files.insert(
+                        item.archive_path.clone(),
+                        FileEntry {
+                            path: item.archive_path,
+                            size,
+                            mtime: item.mtime,
+                            mode: 0o644,
+                            is_text,
+                            file_blake3: file_hash,
+                            extents: prev_same.extents.clone(),
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            let mut extents = Vec::new();
+            if !data.is_empty() {
+                let split_target = if is_text {
+                    target_text_chunk
+                } else {
+                    large_bin_chunk
+                };
+                let splits = fastcdc_split(&data, split_target, is_text);
+                for (s, e) in splits {
+                    let slice = &data[s..e];
+                    let h = hash_blake3(slice);
+                    let lc = if is_text {
+                        slice.iter().filter(|&&b| b == b'\n').count() as u32
+                    } else {
+                        0
+                    };
+                    let chunk_id = if let Some(&existing_cid) = dedup_map.get(&h) {
+                        if is_text {
+                            sink.mark_existing_text(existing_cid, slice);
+                        }
+                        sink.record_skipped_bytes(slice.len() as u64);
+                        existing_cid
+                    } else {
+                        let cid = sink.push_block(RawBlock {
+                            data: slice.to_vec(),
+                            blake3: h,
+                            is_text,
+                            use_bcj_x86: is_exec,
+                            skip_compress: skip_file,
+                        })?;
+                        dedup_map.insert(h, cid);
+                        cid
+                    };
+                    extents.push(FileExtent {
+                        chunk_id,
+                        offset_in_chunk: 0,
+                        len: (e - s) as u32,
+                        line_count: lc,
+                    });
+                }
+            }
+
+            let new_entry = FileEntry {
+                path: item.archive_path.clone(),
+                size,
+                mtime: item.mtime,
+                mode: 0o644,
+                is_text,
+                file_blake3: file_hash,
+                extents,
+            };
+            if !is_text
+                && !new_entry.extents.is_empty()
+                && size > 0
+                && size <= MAX_RICH_DOC_BYTES
+                && is_rich_document(&item.archive_path)
+            {
+                if let Some(txt) = extract_document_text(&item.archive_path, &data) {
+                    sink.index_extra_text(new_entry.extents[0].chunk_id, &txt);
+                }
+            }
+            existing_by_hash.insert(file_hash, new_entry.clone());
+            merged_files.insert(item.archive_path, new_entry);
         }
 
+        // Flush final wave of appended chunks to disk!
+        sink.flush_wave()?;
+
+        let new_chunks_written = sink.chunk_entries.len();
+        let delta_raw_total = sink.unique_raw_written;
+        all_chunks.extend(sink.chunk_entries);
+
+        let updated_index: Option<(u32, Vec<(u32, IndexBucket)>)> =
+            if let Some(nb) = fixed_index_buckets {
+                sink.index_builder
+                    .take()
+                    .map(|b| (nb, b.finish()))
+            } else if sink.indexed_cids.len() >= 2 {
+                let nb = ((sink.indexed_cids.len() / 16) as u32).clamp(1, DEFAULT_NUM_BUCKETS);
+                sink.index_builder
+                    .take()
+                    .map(|b| (nb, b.finish_repartitioned(nb)))
+            } else {
+                None
+            };
+
+        emitter.emit(
+            true,
+            "尾部原子提交快照",
+            0.92,
+            delta_raw_total,
+            delta_raw_total.max(1),
+            format!("正在提交历史快照 v{new_version}..."),
+        );
+
+        let mut manifest_entries: Vec<FileEntry> = merged_files.into_values().collect();
+        manifest_entries.sort_by(|a, b| a.path.cmp(&b.path));
+
         let ct_raw = encode_chunk_table(&all_chunks);
-        let (ct_offset, ct_bytes) =
-            write_section(&mut file, &mut cursor, SectionType::ChunkTable, 0, &ct_raw, meta_keys)?;
+        let (ct_offset, ct_bytes) = write_section(
+            &mut writer,
+            &mut cursor,
+            SectionType::ChunkTable,
+            0,
+            &ct_raw,
+            meta_keys,
+        )?;
 
         let manifest = Manifest {
             entries: manifest_entries,
         };
         let mf_raw = manifest.encode();
-        let (mf_offset, mf_bytes) =
-            write_section(&mut file, &mut cursor, SectionType::Manifest, 0, &mf_raw, meta_keys)?;
+        let (mf_offset, mf_bytes) = write_section(
+            &mut writer,
+            &mut cursor,
+            SectionType::Manifest,
+            0,
+            &mf_raw,
+            meta_keys,
+        )?;
 
         let (idx_dir_offset, idx_dir_bytes) = if let Some((num_buckets, buckets)) = updated_index {
-            let mut bucket_refs = Vec::with_capacity(buckets.len());
-            for (bid, bucket) in buckets {
-                let b_raw = bucket.encode()?;
-                let (b_off, b_bytes) = write_section(
-                    &mut file,
-                    &mut cursor,
-                    SectionType::IndexBucket,
-                    bid,
-                    &b_raw,
-                    index_keys,
-                )?;
+            let encoded_buckets: Vec<(u32, Vec<u8>)> = buckets
+                .into_par_iter()
+                .map(|(bid, bucket)| -> Result<(u32, Vec<u8>), MizarError> {
+                    let b_raw = bucket.encode()?;
+                    let sec =
+                        encode_section_bytes(SectionType::IndexBucket, bid, &b_raw, index_keys)?;
+                    Ok((bid, sec))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut bucket_refs = Vec::with_capacity(encoded_buckets.len());
+            for (bid, b_bytes) in encoded_buckets {
+                let b_off = cursor;
+                writer.write_all(&b_bytes)?;
+                cursor += b_bytes.len() as u64;
                 bucket_refs.push(IndexBucketRef {
                     bucket_id: bid,
                     offset: b_off,
@@ -4291,7 +5343,14 @@ pub fn append_paths_with_progress(
                 buckets: bucket_refs,
             };
             let dir_raw = idx_dir.encode();
-            write_section(&mut file, &mut cursor, SectionType::IndexDir, 0, &dir_raw, index_keys)?
+            write_section(
+                &mut writer,
+                &mut cursor,
+                SectionType::IndexDir,
+                0,
+                &dir_raw,
+                index_keys,
+            )?
         } else {
             (0u64, Vec::new())
         };
@@ -4323,22 +5382,44 @@ pub fn append_paths_with_progress(
             prev_footer_offset,
             root_hash,
         };
-        file.write_all(&footer.encode())?;
+        writer.write_all(&footer.encode())?;
         cursor += FOOTER_SIZE as u64;
-        file.sync_all()?;
-        Ok(cursor)
+        let inner_file = writer.into_inner().map_err(|e| e.into_error())?;
+        inner_file.sync_all()?;
+        Ok((
+            cursor,
+            files_added,
+            files_modified,
+            files_unchanged,
+            new_chunks_written,
+            delta_raw_total,
+        ))
     })();
 
-    let new_total_size = match append_res {
-        Ok(sz) => sz,
+    let (
+        new_total_size,
+        files_added,
+        files_modified,
+        files_unchanged,
+        new_chunks_written,
+        delta_raw_total,
+    ) = match append_res {
+        Ok(v) => v,
         Err(e) => {
             // Roll back cleanly to exact pre-append EOF so v1 remains 100% intact!
-            let _ = file.set_len(old_archive_size);
+            let _ = rollback_handle.set_len(old_archive_size);
             return Err(e);
         }
     };
 
-    emitter.emit(true, "增量追加完成", 1.0, delta_raw_total, delta_raw_total, "完成");
+    emitter.emit(
+        true,
+        "增量追加完成",
+        1.0,
+        delta_raw_total,
+        delta_raw_total,
+        "完成",
+    );
     Ok(AppendStats {
         archive_path: archive_path.to_path_buf(),
         new_version,

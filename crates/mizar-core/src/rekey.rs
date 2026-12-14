@@ -152,12 +152,16 @@ fn rewrite_multi_scope_tail(
         root_hash,
     };
     let footer_bytes = footer.encode();
-    let new_total_size = old_keyring_offset + kr_buf.len() as u64 + FOOTER_SIZE as u64;
+    let mut tail_buf = Vec::with_capacity(kr_buf.len() + footer_bytes.len());
+    tail_buf.extend_from_slice(&kr_buf);
+    tail_buf.extend_from_slice(&footer_bytes);
+    let new_total_size = old_keyring_offset + tail_buf.len() as u64;
 
     let mut file = OpenOptions::new().read(true).write(true).open(archive_path)?;
     file.seek(SeekFrom::Start(old_keyring_offset))?;
-    file.write_all(&kr_buf)?;
-    file.write_all(&footer_bytes)?;
+    // Write KeyRing + Footer in a single contiguous buffer + sync_data to minimize the crash window
+    file.write_all(&tail_buf)?;
+    file.sync_data()?;
 
     // Physically zero-wipe any leftover tail bytes if the new KeyRing is shorter (e.g. after key revocation!)
     if new_total_size < old_archive_size {

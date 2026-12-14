@@ -1,6 +1,26 @@
 # Changelog
 
-All notable changes to **Mizar (开阳星)** will be documented in this file.
+All notable changes to **Mizar** will be documented in this file.
+
+## [0.2.1] - 2026-12-14
+
+### Added
+- **3-Column Inspector Desktop UI (`mizar-gui`)**:
+  - Rebuilt the Tauri 2 desktop interface around a single-row 48px toolbar (no wrapping down to `820×520` and no duplicate icon/title below the native title bar), an inline search bar with nested `Content / .* / Aa` toggles, a 4-column file list, and a right-hand Inspector showing selected-item actions, compression ratio overview, and a 2×2 tool grid.
+  - Updated Light and Dark color palettes, replaced raw emojis in scope chips with vector SVG icons, and cleaned up the Welcome screen and Recent Archives list.
+- **4-Language Localization & External Locale Files (`i18n.js`, `docs/LOCALIZATION.md`)**:
+  - Added built-in translations for English (`en`), Simplified Chinese (`zh-CN`), Traditional Chinese (`zh-TW`), and Japanese (`ja`), external JSON locale loading, and Rust unit tests enforcing exact key and `{placeholder}` parity across all built-in locales.
+- **7-Zip Native ASM/C Microkernel & Fast `.7z` Writer (`mizar-chunk::sevenz_kernel`, `mizar-core::sevenz_writer`)**:
+  - Vendored the public-domain 7-Zip LZMA/LZMA2 C microkernel with x86-64 MASM assembly (`LzFindOpt.asm` / `LzmaDecOpt.asm`) on Windows and C fallback on Linux/macOS, speeding up `.mzx` compression and `.7z` writing while staying 100% compatible with `liblzma`.
+- **Streaming Low-Memory Compression & Windowed Extraction (`mizar-core`, `mizar-index`)**:
+  - Replaced full-file RAM buffering with bounded-memory disk-to-disk streaming for `.mzf / .mzb / .mzx` packing, incremental append, `.7z` writing, and 256 MiB+ windowed extraction, covered by the new `size_and_conversion_matrix` integration tests.
+
+### Fixed & Hardened
+- Added strict upper bounds to `mizar-index` Roaring bitmap deserialization and `mizar-chunk` Zstd decompression to block crafted OOM and zip-bomb inputs.
+- Removed caller-supplied path arguments from `open_drive_in_explorer` IPC and added a native-open allowlist blocking executables, scripts, and macro-enabled Office documents.
+- Hardened Windows virtual drive mount/unmount lifecycle, KeyRing rekey error handling, and Explorer Preview Pane stream-reader bounds.
+- Fixed the Inspector shell-integration toggle button (`#insp-shell`) not refreshing its displayed status immediately after toggling.
+- Unified branding across UI, installer, and documentation as **Mizar**.
 
 ## [0.2.0] - 2026-12-13
 

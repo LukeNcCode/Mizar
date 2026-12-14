@@ -1,0 +1,10 @@
+Official 7-Zip / LZMA SDK C & x86-64 Assembly Microkernel
+Upstream: https://github.com/ip7z/7zip (v26.06)
+Author:   Igor Pavlov
+License:  Public Domain (every vendored file carries the header `: Igor Pavlov : Public domain`)
+
+Included components:
+- LZMA / LZMA2 multi-threaded encoder & decoder (LzmaEnc, LzmaDec, Lzma2Enc, Lzma2Dec, LzFind, LzFindMt, LzFindOpt, MtCoder, MtDec)
+- XZ stream framing & filters (Xz, XzEnc, XzDec, XzIn, Bra, Bra86, BraIA64, Delta)
+- Runtime CPUID / SIMD dispatch (CpuArch, LzFind AVX2/SSE4.1/NEON, 7zCrcOpt, XzCrc64Opt, Sha256Opt)
+- Optional x86-64 hand-tuned assembly kernels (asm/7zAsm.asm, asm/LzFindOpt.asm, asm/LzmaDecOpt.asm)

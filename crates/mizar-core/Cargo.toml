@@ -15,6 +15,7 @@ mizar-crypto = { path = "../mizar-crypto" }
 mizar-chunk = { path = "../mizar-chunk" }
 mizar-index = { path = "../mizar-index" }
 blake3.workspace = true
+crc32fast.workspace = true
 rayon.workspace = true
 regex.workspace = true
 walkdir.workspace = true

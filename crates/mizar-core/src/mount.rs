@@ -20,6 +20,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::fs;
     use std::mem::{offset_of, size_of};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -461,44 +462,89 @@ mod win_impl {
             let _ = CfExecute(&op_info, &mut op_params);
         };
 
-        if info.CallbackContext.is_null()
-            || info.FileIdentity.is_null()
-            || info.FileIdentityLength < 4
-        {
-            transfer_err();
-            return;
-        }
-        let ctx = &*(info.CallbackContext as *const MountContext);
-        let id_slice = std::slice::from_raw_parts(info.FileIdentity as *const u8, 4);
-        let file_idx = u32::from_le_bytes([id_slice[0], id_slice[1], id_slice[2], id_slice[3]]) as usize;
-
-        // Stream in 1 MiB 4096-aligned pieces so even multi-GB files use bounded RAM!
-        // Clamp `end` to the actual archive file size so 4 KiB-rounded kernel requests finish cleanly at EOF.
-        const STEP: u64 = 1024 * 1024;
-        let file_size = ctx
-            .archive
-            .files()
-            .get(file_idx)
-            .map(|e| e.size)
-            .unwrap_or(0);
-        let mut cursor = req_offset;
-        let end = req_offset.saturating_add(req_len).min(file_size);
-        while cursor < end {
-            let take = (end - cursor).min(STEP) as usize;
-            let data = match ctx.archive.read_file_range_by_index(file_idx, cursor, take) {
-                Ok(d) => d,
-                Err(_) => {
-                    transfer_err();
-                    return;
-                }
-            };
-            if data.is_empty() && take > 0 {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if info.CallbackContext.is_null()
+                || info.FileIdentity.is_null()
+                || info.FileIdentityLength < 4
+            {
                 transfer_err();
                 return;
             }
+            let ctx = &*(info.CallbackContext as *const MountContext);
+            let id_slice = std::slice::from_raw_parts(info.FileIdentity as *const u8, 4);
+            let file_idx =
+                u32::from_le_bytes([id_slice[0], id_slice[1], id_slice[2], id_slice[3]]) as usize;
+
+            // Stream in 1 MiB 4096-aligned pieces so even multi-GB files use bounded RAM!
+            // Clamp `end` to the actual archive file size so 4 KiB-rounded kernel requests finish cleanly at EOF.
+            const STEP: u64 = 1024 * 1024;
+            let file_size = ctx
+                .archive
+                .files()
+                .get(file_idx)
+                .map(|e| e.size)
+                .unwrap_or(0);
+            let mut cursor = req_offset;
+            let end = req_offset.saturating_add(req_len).min(file_size);
+            while cursor < end {
+                let take = (end - cursor).min(STEP) as usize;
+                let data = match ctx.archive.read_file_range_by_index(file_idx, cursor, take) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        transfer_err();
+                        return;
+                    }
+                };
+                if data.is_empty() && take > 0 {
+                    transfer_err();
+                    return;
+                }
+                let op_info = CF_OPERATION_INFO {
+                    StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                    Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+                    ConnectionKey: info.ConnectionKey,
+                    TransferKey: info.TransferKey,
+                    CorrelationVector: info.CorrelationVector,
+                    SyncStatus: std::ptr::null(),
+                    RequestKey: info.RequestKey,
+                };
+                let mut op_params = CF_OPERATION_PARAMETERS {
+                    ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                        + size_of::<CF_OPERATION_PARAMETERS_0_6>())
+                        as u32,
+                    Anonymous: CF_OPERATION_PARAMETERS_0 {
+                        TransferData: CF_OPERATION_PARAMETERS_0_6 {
+                            Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                            CompletionStatus: STATUS_SUCCESS,
+                            Buffer: data.as_ptr() as *const c_void,
+                            Offset: cursor as i64,
+                            Length: data.len() as i64,
+                        },
+                    },
+                };
+                if CfExecute(&op_info, &mut op_params).is_err() {
+                    return;
+                }
+                cursor += data.len() as u64;
+            }
+        }));
+        if res.is_err() {
+            transfer_err();
+        }
+    }
+
+    unsafe extern "system" fn cf_on_deny_delete(
+        callback_info: *const CF_CALLBACK_INFO,
+        _callback_params: *const CF_CALLBACK_PARAMETERS,
+    ) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if callback_info.is_null() {
+                return;
+            }
+            let info = &*callback_info;
             let op_info = CF_OPERATION_INFO {
                 StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-                Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+                Type: CF_OPERATION_TYPE_ACK_DELETE,
                 ConnectionKey: info.ConnectionKey,
                 TransferKey: info.TransferKey,
                 CorrelationVector: info.CorrelationVector,
@@ -507,83 +553,48 @@ mod win_impl {
             };
             let mut op_params = CF_OPERATION_PARAMETERS {
                 ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-                    + size_of::<CF_OPERATION_PARAMETERS_0_6>())
-                    as u32,
+                    + size_of::<CF_OPERATION_PARAMETERS_0_2>()) as u32,
                 Anonymous: CF_OPERATION_PARAMETERS_0 {
-                    TransferData: CF_OPERATION_PARAMETERS_0_6 {
-                        Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                        CompletionStatus: STATUS_SUCCESS,
-                        Buffer: data.as_ptr() as *const c_void,
-                        Offset: cursor as i64,
-                        Length: data.len() as i64,
+                    AckDelete: CF_OPERATION_PARAMETERS_0_2 {
+                        Flags: CF_OPERATION_ACK_DELETE_FLAG_NONE,
+                        CompletionStatus: NTSTATUS(STATUS_ACCESS_DENIED.0),
                     },
                 },
             };
-            if CfExecute(&op_info, &mut op_params).is_err() {
-                return;
-            }
-            cursor += data.len() as u64;
-        }
-    }
-
-    unsafe extern "system" fn cf_on_deny_delete(
-        callback_info: *const CF_CALLBACK_INFO,
-        _callback_params: *const CF_CALLBACK_PARAMETERS,
-    ) {
-        if callback_info.is_null() {
-            return;
-        }
-        let info = &*callback_info;
-        let op_info = CF_OPERATION_INFO {
-            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-            Type: CF_OPERATION_TYPE_ACK_DELETE,
-            ConnectionKey: info.ConnectionKey,
-            TransferKey: info.TransferKey,
-            CorrelationVector: info.CorrelationVector,
-            SyncStatus: std::ptr::null(),
-            RequestKey: info.RequestKey,
-        };
-        let mut op_params = CF_OPERATION_PARAMETERS {
-            ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-                + size_of::<CF_OPERATION_PARAMETERS_0_2>()) as u32,
-            Anonymous: CF_OPERATION_PARAMETERS_0 {
-                AckDelete: CF_OPERATION_PARAMETERS_0_2 {
-                    Flags: CF_OPERATION_ACK_DELETE_FLAG_NONE,
-                    CompletionStatus: NTSTATUS(STATUS_ACCESS_DENIED.0),
-                },
-            },
-        };
-        let _ = CfExecute(&op_info, &mut op_params);
+            let _ = CfExecute(&op_info, &mut op_params);
+        }));
     }
 
     unsafe extern "system" fn cf_on_deny_rename(
         callback_info: *const CF_CALLBACK_INFO,
         _callback_params: *const CF_CALLBACK_PARAMETERS,
     ) {
-        if callback_info.is_null() {
-            return;
-        }
-        let info = &*callback_info;
-        let op_info = CF_OPERATION_INFO {
-            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-            Type: CF_OPERATION_TYPE_ACK_RENAME,
-            ConnectionKey: info.ConnectionKey,
-            TransferKey: info.TransferKey,
-            CorrelationVector: info.CorrelationVector,
-            SyncStatus: std::ptr::null(),
-            RequestKey: info.RequestKey,
-        };
-        let mut op_params = CF_OPERATION_PARAMETERS {
-            ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-                + size_of::<CF_OPERATION_PARAMETERS_0_3>()) as u32,
-            Anonymous: CF_OPERATION_PARAMETERS_0 {
-                AckRename: CF_OPERATION_PARAMETERS_0_3 {
-                    Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
-                    CompletionStatus: NTSTATUS(STATUS_ACCESS_DENIED.0),
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if callback_info.is_null() {
+                return;
+            }
+            let info = &*callback_info;
+            let op_info = CF_OPERATION_INFO {
+                StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                Type: CF_OPERATION_TYPE_ACK_RENAME,
+                ConnectionKey: info.ConnectionKey,
+                TransferKey: info.TransferKey,
+                CorrelationVector: info.CorrelationVector,
+                SyncStatus: std::ptr::null(),
+                RequestKey: info.RequestKey,
+            };
+            let mut op_params = CF_OPERATION_PARAMETERS {
+                ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
+                    + size_of::<CF_OPERATION_PARAMETERS_0_3>()) as u32,
+                Anonymous: CF_OPERATION_PARAMETERS_0 {
+                    AckRename: CF_OPERATION_PARAMETERS_0_3 {
+                        Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
+                        CompletionStatus: NTSTATUS(STATUS_ACCESS_DENIED.0),
+                    },
                 },
-            },
-        };
-        let _ = CfExecute(&op_info, &mut op_params);
+            };
+            let _ = CfExecute(&op_info, &mut op_params);
+        }));
     }
 
     fn mount_base_dir() -> Option<PathBuf> {

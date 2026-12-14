@@ -9,5 +9,10 @@ mizar-format = { path = "../mizar-format" }
 blake3.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
-liblzma.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+liblzma.workspace = true
+
+[build-dependencies]
+cc = "1"

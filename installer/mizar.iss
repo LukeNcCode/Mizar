@@ -1,8 +1,8 @@
-﻿; Mizar (开阳星) Windows Installer Script for Inno Setup 6
+﻿; Mizar Windows Installer Script for Inno Setup 6
 ; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user default, with optional all-users & CLI PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #ifndef MyBuildDir
@@ -19,7 +19,7 @@
 
 [Setup]
 AppId={{9A7E4C91-5B3D-4F2A-9E81-7C6D5E4F3A21}
-AppName=Mizar (开阳星)
+AppName=Mizar
 AppVersion={#MyAppVersion}
 AppVerName=Mizar {#MyAppVersion}
 AppPublisher=Mizar Open Source
@@ -36,7 +36,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 SetupIconFile=..\assets\mizar.ico
 UninstallDisplayIcon={app}\mizar-gui.exe
-UninstallDisplayName=Mizar (开阳星) {#MyAppVersion}
+UninstallDisplayName=Mizar {#MyAppVersion}
 OutputDir={#MyOutputDir}
 OutputBaseFilename={#MyOutputBaseFilename}
 Compression=lzma2/ultra64
@@ -66,13 +66,13 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\COPYING"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Mizar (开阳星)"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0
+Name: "{group}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0
 Name: "{group}\Uninstall Mizar"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "Registering Windows Explorer Preview Pane and file associations..."; Flags: runhidden waituntilterminated; Tasks: shellintegration
-Filename: "{app}\mizar-gui.exe"; Description: "Launch Mizar (立即启动 Mizar 开阳星)"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\mizar-gui.exe"; Description: "Launch Mizar"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "MizarUnregisterShell"; Flags: runhidden waituntilterminated

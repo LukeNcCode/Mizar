@@ -1,19 +1,22 @@
-/* Mizar 开阳星 — Windows 11 Fluent 2 Interactive Frontend (Zero-Bundler ES) */
+/* Mizar — Windows 11 Fluent 2 Interactive Frontend (Zero-Bundler ES) */
 (() => {
   'use strict';
 
   const tauri = window.__TAURI__;
   const invoke = tauri.core.invoke;
   const listen = tauri.event.listen;
+  const i18n = window.MizarI18n;
+  const t = (key, params) => i18n.t(key, params);
 
   const RECENT_KEY = 'mizar_recent_archives_v1';
   const THEME_KEY = 'mizar_theme_v1';
 
   const state = {
     theme: localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
-    version: '0.2.0',
+    version: '0.2.1',
     previewPaneEnabled: false,
     sidebarOpen: true,
+    inspectorOpen: true,
     busy: false,
 
     archive: null, // ArchivePayload
@@ -31,8 +34,9 @@
     searchReport: null,
 
     // Status bar
-    statusText: '就绪 · 支持 .mzf / .mzb / .mzx 以及 .zip / .7z / .tar.gz（拖入窗口即可打开或新建压缩）',
+    statusText: '',
     statusKind: 'normal', // 'normal' | 'success' | 'error'
+    statusIsReady: true,
 
     // Active modal: null | { type, ... }
     modal: null,
@@ -64,12 +68,62 @@
   }
 
   function parseErr(e) {
-    if (!e) return { code: 'ERROR', message: '未知错误' };
+    if (!e) return { code: 'ERROR', message: t('common.unknownError') };
     if (typeof e === 'string') return { code: 'ERROR', message: e };
     if (typeof e === 'object' && 'message' in e) {
       return { code: e.code || 'ERROR', message: String(e.message) };
     }
     return { code: 'ERROR', message: String(e) };
+  }
+
+  function formatTier(obj) {
+    if (!obj) return '';
+    const code = obj.tier_code || '';
+    if (code === 'fast') return t('tier.fast');
+    if (code === 'balanced') return t('tier.balanced');
+    if (code === 'extreme') return t('tier.extreme');
+    if (code === 'zip') return t('tier.legacy', { format: 'ZIP' });
+    if (code === '7z') return t('tier.legacy', { format: '7-Zip' });
+    if (code === 'tar') return t('tier.legacy', { format: 'TAR' });
+    if (code === 'tar.gz') return t('tier.legacy', { format: 'TAR.GZ' });
+    return obj.tier || code;
+  }
+
+  function formatEncryption(obj) {
+    if (!obj) return '';
+    const mode = obj.encryption_mode || '';
+    if (mode === 'none') return t('enc.none');
+    if (mode === 'content') return t('enc.content');
+    if (mode === 'stealth') return t('enc.stealth');
+    if (mode === 'multi') return t('enc.multi');
+    if (mode === 'legacy_unlocked') return t('enc.legacyUnlocked');
+    if (mode === 'legacy') return t('enc.legacy');
+    return obj.encryption || mode;
+  }
+
+  function formatFileKind(kind) {
+    const k = kind || 'binary';
+    return t(`fileKind.${k}`);
+  }
+
+  function syncWindowTitle() {
+    const arc = state.archive;
+    let title = t('app.name');
+    if (arc) {
+      if (arc.kind === 'legacy') {
+        title = t('app.title.legacy', { name: arc.name, format: arc.tier_ext || formatTier(arc) });
+      } else if (arc.is_remote) {
+        title = arc.access_label
+          ? t('app.title.remoteKey', { name: arc.name, key: arc.access_label })
+          : t('app.title.remote', { name: arc.name });
+      } else {
+        title = arc.access_label
+          ? t('app.title.mizarKey', { name: arc.name, key: arc.access_label })
+          : t('app.title.mizar', { name: arc.name });
+      }
+    }
+    document.title = title;
+    invoke('set_window_title', { title }).catch(() => {});
   }
 
   function loadRecent() {
@@ -97,9 +151,10 @@
     } catch {}
   }
 
-  function setStatus(text, kind = 'normal') {
+  function setStatus(text, kind = 'normal', isReady = false) {
     state.statusText = text;
     state.statusKind = kind;
+    state.statusIsReady = !!isReady;
     renderStatus();
   }
 
@@ -118,6 +173,8 @@
     search: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L16.8 16.8"/></svg>`,
     up: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15.5V4.8m0 0L5.8 9m4.2-4.2L14.2 9"/></svg>`,
     sidebar: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M7.5 4v12"/></svg>`,
+    inspector: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M12.5 4v12"/></svg>`,
+    archive: (s = 16) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="3.6" rx="1"/><path d="M4.5 7.6v7.9A1.5 1.5 0 006 17h8a1.5 1.5 0 001.5-1.5V7.6"/><path d="M8.4 11.2h3.2"/></svg>`,
     sun: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.8v1.6M10 15.6v1.6M2.8 10h1.6M15.6 10h1.6M4.9 4.9l1.1 1.1M14 14l1.1 1.1M15.1 4.9L14 6M6 14l-1.1 1.1"/></svg>`,
     moon: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15.8 12.2A6.2 6.2 0 017.8 4.2a6.4 6.4 0 108 8z"/></svg>`,
     ext: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4h5v5M16 4l-6.5 6.5M14 11.5V15a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 15V7.5A1.5 1.5 0 015 6h3.5"/></svg>`,
@@ -222,7 +279,7 @@
       const isExpanded = state.expandedDirs.has(path);
       result.push({
         path,
-        name: path === '' ? '全部文件' : path.split('/').pop(),
+        name: path === '' ? t('sidebar.allFiles') : path.split('/').pop(),
         depth,
         count: counts.get(path) || 0,
         hasChildren,
@@ -295,7 +352,7 @@
   async function doOpenArchive(path, password = null) {
     if (!path) return;
     state.busy = true;
-    setStatus(`正在打开 ${path}...`, 'normal');
+    setStatus(t('status.opening', { path }), 'normal');
     renderCommandBar();
     try {
       const arc = await invoke('open_archive', { path, password });
@@ -316,14 +373,15 @@
         state.modal = null;
       }
       recordRecent(arc);
-      const snapTag = arc.total_snapshots > 1 ? ` · ${arc.total_snapshots} 个历史快照` : '';
-      const volTag = arc.volume_count > 1 ? ` · ${arc.volume_count} 卷免合并直读` : '';
-      const keyTag = arc.is_multi_scope && arc.access_label ? ` · 钥匙: ${arc.access_label}` : '';
+      syncWindowTitle();
+      const snapTag = arc.total_snapshots > 1 ? t('status.tagSnapshots', { count: arc.total_snapshots }) : '';
+      const volTag = arc.volume_count > 1 ? t('status.tagVolumes', { count: arc.volume_count }) : '';
+      const keyTag = arc.is_multi_scope && arc.access_label ? t('status.tagKey', { label: arc.access_label }) : '';
       setStatus(
         arc.kind === 'legacy'
-          ? `已打开传统 ${arc.tier} 归档 ${arc.name}（${arc.files.length} 个文件）· 可安全解压或一键转为 Mizar 开启全文秒搜`
-          : `已打开 ${arc.name}（${arc.files.length} 个文件 · ${arc.tier}${volTag}${snapTag}${keyTag}）`,
-        'success'
+          ? t('status.openedLegacy', { tier: formatTier(arc), name: arc.name, count: arc.files.length })
+          : t('status.openedMizar', { name: arc.name, count: arc.files.length, tier: formatTier(arc), volTag, snapTag, keyTag }),
+        'normal'
       );
     } catch (e) {
       const err = parseErr(e);
@@ -361,7 +419,7 @@
     const url = (opts && opts.url || '').trim();
     if (!url) return;
     state.busy = true;
-    setStatus(`正在通过 HTTP Range 连接网络归档 ${url}...`, 'normal');
+    setStatus(t('status.connectingRemote', { url }), 'normal');
     renderCommandBar();
     try {
       const arc = await invoke('open_remote_archive', {
@@ -388,12 +446,13 @@
         state.modal = null;
       }
       recordRecent(arc);
+      syncWindowTitle();
       const st = arc.remote_stats;
       const netTag = st
-        ? ` · 仅下载 ${formatBytes(st.bytes_downloaded)} / ${formatBytes(st.total_size)}（节省 ${calcSavedPct(st)}%）`
+        ? t('status.remoteNetTag', { downloaded: formatBytes(st.bytes_downloaded), total: formatBytes(st.total_size), pct: calcSavedPct(st) })
         : '';
-      const keyTag = arc.is_multi_scope && arc.access_label ? ` · 钥匙: ${arc.access_label}` : '';
-      setStatus(`已连接网络归档 ${arc.name}（${arc.files.length} 个文件${keyTag}${netTag}）`, 'success');
+      const keyTag = arc.is_multi_scope && arc.access_label ? t('status.tagKey', { label: arc.access_label }) : '';
+      setStatus(t('status.connectedRemote', { name: arc.name, count: arc.files.length, keyTag, netTag }), 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
@@ -425,7 +484,11 @@
     if (!state.archive || state.busy) return;
     const selectedPaths = selectedOnly ? Array.from(state.selected) : [];
     state.busy = true;
-    showProgressModal(selectedPaths.length > 0 ? `正在提取已选 ${selectedPaths.length} 项` : '正在并行解压全部文件');
+    showProgressModal(
+      selectedPaths.length > 0
+        ? t('prog.extractSelected', { count: selectedPaths.length })
+        : t('prog.extractAll')
+    );
     try {
       const res = await invoke('extract_archive', {
         req: {
@@ -438,22 +501,27 @@
       });
       await refreshRemoteStats();
       setStatus(
-        `解压成功：${res.files_extracted} 个文件（${formatBytes(res.bytes_extracted)}）→ ${res.dest_dir}（耗时 ${res.elapsed_ms} ms）`,
+        t('status.extractDone', {
+          count: res.files_extracted,
+          size: formatBytes(res.bytes_extracted),
+          dest: res.dest_dir,
+          ms: res.elapsed_ms,
+        }),
         'success'
       );
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'CANCELLED') {
-        setStatus('已取消解压', 'normal');
+        setStatus(t('status.extractCancelled'), 'normal');
       } else if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
         openPasswordModal({
           mode: state.archive.is_remote ? 'open_remote' : 'open',
           targetPath: state.archive.path,
-          errorMsg: '此归档文件内容已加密，请先解锁后再解压',
+          errorMsg: t('pw.errExtract'),
         });
         setStatus(err.message, 'error');
       } else {
-        setStatus(`解压失败：${err.message}`, 'error');
+        setStatus(t('status.extractFailed', { msg: err.message }), 'error');
       }
     } finally {
       state.busy = false;
@@ -464,7 +532,7 @@
 
   async function doQuickExtract(archivePath, toSubfolder, password = null) {
     state.busy = true;
-    showProgressModal(toSubfolder ? '快捷解压到文件夹' : '快捷解压到当前位置');
+    showProgressModal(toSubfolder ? t('prog.quickExtractSub') : t('prog.quickExtractHere'));
     try {
       const res = await invoke('extract_archive', {
         req: {
@@ -477,7 +545,12 @@
       });
       if (state.modal && state.modal.type === 'password') state.modal = null;
       setStatus(
-        `快捷解压完成：${res.files_extracted} 个文件（${formatBytes(res.bytes_extracted)}）→ ${res.dest_dir}（${res.elapsed_ms} ms）`,
+        t('status.quickExtractDone', {
+          count: res.files_extracted,
+          size: formatBytes(res.bytes_extracted),
+          dest: res.dest_dir,
+          ms: res.elapsed_ms,
+        }),
         'success'
       );
     } catch (e) {
@@ -500,17 +573,23 @@
 
   async function doQuickPack(tier, targetPath) {
     state.busy = true;
-    showProgressModal(`右键快捷压缩 — ${tier}`);
+    showProgressModal(t('prog.quickPack', { tier }));
     try {
       const stats = await invoke('quick_pack', { tier, target: targetPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
       setStatus(
-        `快捷压缩完成：${stats.output_path}（${formatBytes(stats.raw_bytes)} → ${formatBytes(stats.archive_bytes)}，${ratio}% · ${stats.elapsed_ms} ms）`,
+        t('status.quickPackDone', {
+          path: stats.output_path,
+          raw: formatBytes(stats.raw_bytes),
+          arc: formatBytes(stats.archive_bytes),
+          ratio,
+          ms: stats.elapsed_ms,
+        }),
         'success'
       );
       await doOpenArchive(stats.output_path, null);
     } catch (e) {
-      setStatus(`快捷压缩失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.quickPackFailed', { msg: parseErr(e).message }), 'error');
     } finally {
       state.busy = false;
       hideProgressModal();
@@ -520,15 +599,21 @@
 
   async function doQuickPackLegacy(format, targetPath) {
     state.busy = true;
-    showProgressModal(`右键快捷压缩 — 传统 ${format.toUpperCase()}`);
+    showProgressModal(t('prog.quickPackLegacy', { format: format.toUpperCase() }));
     try {
       const stats = await invoke('quick_pack_legacy', { format, target: targetPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
-      const msg = `传统格式打包完成：${stats.output_path}（${formatBytes(stats.raw_bytes)} → ${formatBytes(stats.archive_bytes)}，${ratio}% · ${stats.elapsed_ms} ms）`;
+      const msg = t('status.legacyPackDone', {
+        path: stats.output_path,
+        raw: formatBytes(stats.raw_bytes),
+        arc: formatBytes(stats.archive_bytes),
+        ratio,
+        ms: stats.elapsed_ms,
+      });
       await doOpenArchive(stats.output_path, null);
       setStatus(msg, 'success');
     } catch (e) {
-      setStatus(`传统格式打包失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.legacyPackFailed', { msg: parseErr(e).message }), 'error');
     } finally {
       state.busy = false;
       hideProgressModal();
@@ -539,15 +624,21 @@
   async function doConvertLegacy(tier, inputPath = null) {
     if (state.busy) return;
     state.busy = true;
-    showProgressModal(`零临时文件流式转换 — ${tier}`);
+    showProgressModal(t('prog.convert', { tier }));
     try {
       const stats = await invoke('convert_legacy', { tier, inputPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
-      const msg = `零落盘转换成功：${stats.output_path}（${formatBytes(stats.raw_bytes)} → ${formatBytes(stats.archive_bytes)}，${ratio}% · ${stats.elapsed_ms} ms）`;
+      const msg = t('status.convertDone', {
+        path: stats.output_path,
+        raw: formatBytes(stats.raw_bytes),
+        arc: formatBytes(stats.archive_bytes),
+        ratio,
+        ms: stats.elapsed_ms,
+      });
       await doOpenArchive(stats.output_path, null);
       setStatus(msg, 'success');
     } catch (e) {
-      setStatus(`转换失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.convertFailed', { msg: parseErr(e).message }), 'error');
     } finally {
       state.busy = false;
       hideProgressModal();
@@ -558,19 +649,19 @@
   async function doExtractSingle(archivePath) {
     if (state.busy) return;
     state.busy = true;
-    setStatus(`正在单文件秒抽 ${archivePath}...`, 'normal');
+    setStatus(t('status.extractingSingle', { path: archivePath }), 'normal');
     try {
       const saved = await invoke('extract_single_file', { archivePath });
       await refreshRemoteStats();
-      setStatus(`单文件秒抽成功 → ${saved}`, 'success');
+      setStatus(t('status.extractSingleDone', { dest: saved }), 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'CANCELLED') {
-        setStatus('已取消提取', 'normal');
+        setStatus(t('status.extractSingleCancelled'), 'normal');
       } else if (err.code === 'PASSWORD_REQUIRED') {
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: err.message });
       } else {
-        setStatus(`提取失败：${err.message}`, 'error');
+        setStatus(t('status.extractSingleFailed', { msg: err.message }), 'error');
       }
     } finally {
       state.busy = false;
@@ -590,18 +681,25 @@
     if (!inputs || inputs.length === 0) return;
 
     state.busy = true;
-    showProgressModal('正在尾部增量追加');
+    showProgressModal(t('prog.append'));
     try {
       const st = await invoke('append_files', { inputs });
-      const msg = `增量快照 v${st.new_version} 提交成功（新增 ${st.files_added} / 修改 ${st.files_modified} / 未变免重压 ${st.files_unchanged} · 追加 ${formatBytes(st.bytes_appended)} · ${st.elapsed_ms} ms）`;
+      const msg = t('status.appendDone', {
+        ver: st.new_version,
+        added: st.files_added,
+        modified: st.files_modified,
+        unchanged: st.files_unchanged,
+        bytes: formatBytes(st.bytes_appended),
+        ms: st.elapsed_ms,
+      });
       await reloadCurrentArchive();
       setStatus(msg, 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再增量追加' });
+        openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errAppend') });
       }
-      setStatus(`增量追加失败：${err.message}`, 'error');
+      setStatus(t('status.appendFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       hideProgressModal();
@@ -615,19 +713,24 @@
     if (targets.length === 0) return;
 
     state.busy = true;
-    showProgressModal('正在零重压移除所选条目');
+    showProgressModal(t('prog.remove'));
     try {
       const st = await invoke('remove_selected', { targets });
       state.selected.clear();
-      const msg = `增量移除成功（快照 v${st.new_version} · 已移除 ${st.files_removed} 个文件 · 剩余 ${st.files_remaining} 个 · ${st.elapsed_ms} ms）`;
+      const msg = t('status.removeDone', {
+        ver: st.new_version,
+        removed: st.files_removed,
+        remaining: st.files_remaining,
+        ms: st.elapsed_ms,
+      });
       await reloadCurrentArchive();
       setStatus(msg, 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再移除文件' });
+        openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errRemove') });
       }
-      setStatus(`增量移除失败：${err.message}`, 'error');
+      setStatus(t('status.removeFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       hideProgressModal();
@@ -639,26 +742,33 @@
     if (!state.archive) return;
     state.archive = await invoke('reload_archive');
     state.searchReport = null;
+    syncWindowTitle();
   }
 
   async function doVerify() {
     if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
     state.busy = true;
-    setStatus('正在逐块验证 BLAKE3 与 AEAD 完整性...', 'normal');
+    setStatus(t('status.verifying'), 'normal');
     renderCommandBar();
     try {
       const r = await invoke('verify_archive');
       await refreshRemoteStats();
       setStatus(
-        `校验全部通过：${r.chunks_checked} 块与 ${r.files_checked} 个文件 100% 完整无篡改（${r.tier} · ${r.encryption} · ${r.elapsed_ms} ms）`,
+        t('status.verifyOk', {
+          chunks: r.chunks_checked,
+          files: r.files_checked,
+          tier: formatTier(r),
+          enc: formatEncryption(r),
+          ms: r.elapsed_ms,
+        }),
         'success'
       );
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: '请输入密码解锁后进行全量完整性校验' });
+        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errVerify') });
       }
-      setStatus(`校验警报：${err.message}`, 'error');
+      setStatus(t('status.verifyFail', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -679,7 +789,7 @@
       return;
     }
     state.busy = true;
-    setStatus(`正在免解压全文检索「${q}」...`, 'normal');
+    setStatus(t('status.searching', { query: q }), 'normal');
     try {
       const rep = await invoke('search_archive', {
         query: q,
@@ -689,17 +799,24 @@
       state.searchReport = rep;
       await refreshRemoteStats();
       const ms = (rep.elapsed_us / 1000).toFixed(2);
-      const mode = rep.used_index ? '索引剪枝' : '全量扫描';
+      const mode = rep.used_index ? t('search.modeIndex') : t('search.modeScan');
       setStatus(
-        `搜索「${q}」命中 ${rep.hits.length} 处 · 仅扫描 ${rep.candidate_chunks}/${rep.total_chunks} 块（${mode}）· ${ms} ms`,
+        t('status.searchDone', {
+          query: q,
+          hits: rep.hits.length,
+          scanned: rep.candidate_chunks,
+          total: rep.total_chunks,
+          mode,
+          ms,
+        }),
         'success'
       );
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再搜索' });
+        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errSearch') });
       }
-      setStatus(`搜索失败：${err.message}`, 'error');
+      setStatus(t('status.searchFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -709,17 +826,17 @@
   async function doOpenNative(archivePath) {
     if (state.busy) return;
     state.busy = true;
-    setStatus(`正在调用本机默认软件打开 ${archivePath}...`, 'normal');
+    setStatus(t('status.openingNative', { path: archivePath }), 'normal');
     try {
       await invoke('open_native', { archivePath });
       await refreshRemoteStats();
-      setStatus(`已调用本机软件打开 ${archivePath}（退出 Mizar 时自动清理临时沙箱）`, 'success');
+      setStatus(t('status.openedNative', { path: archivePath }), 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再打开' });
+        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errOpen') });
       }
-      setStatus(`调用本机软件打开失败：${err.message}`, 'error');
+      setStatus(t('status.openNativeFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -729,18 +846,18 @@
   async function doPreviewText(archivePath, highlightLine = null) {
     if (state.busy) return;
     state.busy = true;
-    setStatus(`正在内存无痕读取 ${archivePath}...`, 'normal');
+    setStatus(t('status.readingText', { path: archivePath }), 'normal');
     try {
       const data = await invoke('preview_text', { archivePath, highlightLine });
       await refreshRemoteStats();
       state.modal = { type: 'text_preview', data };
-      setStatus(`无痕预览：${archivePath}（纯内存读取零落盘）`, 'success');
+      setStatus(t('status.previewTextOk', { path: archivePath }), 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再预览' });
+        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errPreview') });
       }
-      setStatus(`预览失败：${err.message}`, 'error');
+      setStatus(t('status.previewTextFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -751,21 +868,26 @@
     if (state.busy) return;
     const sibs = siblings || currentSiblingImages();
     state.busy = true;
-    setStatus(`正在内存无痕解码图片 ${archivePath}...`, 'normal');
+    setStatus(t('status.decodingImg', { path: archivePath }), 'normal');
     try {
       const data = await invoke('preview_image', { archivePath });
       await refreshRemoteStats();
       state.modal = { type: 'image_preview', data, siblings: sibs, zoom: 0 };
       setStatus(
-        `无痕看图：${archivePath}（${data.width} × ${data.height} · ${formatBytes(data.file_bytes)} · 纯内存零落盘）`,
+        t('status.previewImgOk', {
+          path: archivePath,
+          w: data.width,
+          h: data.height,
+          size: formatBytes(data.file_bytes),
+        }),
         'success'
       );
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再看图' });
+        openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errImg') });
       }
-      setStatus(`无痕看图失败：${err.message}`, 'error');
+      setStatus(t('status.previewImgFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -773,13 +895,18 @@
   }
 
   async function doToggleShell() {
+    if (state.shellBusy) return;
+    state.shellBusy = true;
     try {
       const res = await invoke('toggle_preview_pane');
-      state.previewPaneEnabled = res.enabled;
-      setStatus(res.message, res.enabled ? 'success' : 'normal');
+      state.previewPaneEnabled = !!res.enabled;
+      setStatus(state.previewPaneEnabled ? t('status.shellToggleOn') : t('status.shellToggleOff'), state.previewPaneEnabled ? 'success' : 'normal');
       renderCommandBar();
+      refreshInspector();
     } catch (e) {
-      setStatus(`切换系统集成失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.shellToggleFailed', { msg: parseErr(e).message }), 'error');
+    } finally {
+      state.shellBusy = false;
     }
   }
 
@@ -816,7 +943,7 @@
       };
       renderModal();
     } catch (e) {
-      setStatus(`读取历史快照失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.historyLoadFailed', { msg: parseErr(e).message }), 'error');
     }
   }
 
@@ -872,14 +999,14 @@
   async function doMountDrive(driveLetter = null) {
     if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
     state.busy = true;
-    setStatus('正在挂载 Windows 原生免驱虚拟盘（只读按需解密）...', 'normal');
+    setStatus(t('status.mounting'), 'normal');
     renderCommandBar();
     try {
       const info = await invoke('mount_current_archive', { driveLetter });
       state.mountedDrive = info;
       if (state.modal && state.modal.type === 'mount_pick') state.modal = null;
       setStatus(
-        `虚拟盘已挂载至 ${info.drive_root}（${info.file_count} 个文件 · 只读 · 硬盘零解压占用），已自动在资源管理器中打开`,
+        t('status.mounted', { root: info.drive_root, count: info.file_count }),
         'success'
       );
     } catch (e) {
@@ -887,7 +1014,7 @@
       if (state.modal && state.modal.type === 'mount_pick') {
         state.modal.errorMsg = err.message;
       }
-      setStatus(`挂载虚拟盘失败：${err.message}`, 'error');
+      setStatus(t('status.mountFailed', { msg: err.message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -898,14 +1025,14 @@
     if (!state.mountedDrive || state.busy) return;
     const prevRoot = state.mountedDrive.drive_root;
     state.busy = true;
-    setStatus(`正在安全卸载虚拟盘 ${prevRoot}...`, 'normal');
+    setStatus(t('status.unmounting', { root: prevRoot }), 'normal');
     renderCommandBar();
     try {
       await invoke('unmount_current_archive');
       state.mountedDrive = null;
-      setStatus(`已安全卸载虚拟盘 ${prevRoot}（零残留）`, 'success');
+      setStatus(t('status.unmounted', { root: prevRoot }), 'success');
     } catch (e) {
-      setStatus(`卸载虚拟盘失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.unmountFailed', { msg: parseErr(e).message }), 'error');
     } finally {
       state.busy = false;
       renderAll();
@@ -915,27 +1042,32 @@
   async function doOpenMountedDrive() {
     if (!state.mountedDrive) return;
     try {
-      await invoke('open_drive_in_explorer', { driveRoot: state.mountedDrive.drive_root });
+      await invoke('open_drive_in_explorer');
     } catch (e) {
-      setStatus(`打开虚拟盘失败：${parseErr(e).message}`, 'error');
+      setStatus(t('status.openDriveFailed', { msg: parseErr(e).message }), 'error');
     }
   }
 
   async function doMergeVolumes(explicitPartPath = null) {
     if (state.busy) return;
     state.busy = true;
-    showProgressModal('正在合并分卷归档');
+    showProgressModal(t('prog.merge'));
     try {
       const res = await invoke('merge_volume_archive', { partPath: explicitPartPath });
-      const msg = `合卷成功：已将 ${res.parts_merged} 个分卷合并为 ${res.output_path}（${formatBytes(res.total_bytes)} · ${res.elapsed_ms} ms）`;
+      const msg = t('status.mergeDone', {
+        parts: res.parts_merged,
+        path: res.output_path,
+        size: formatBytes(res.total_bytes),
+        ms: res.elapsed_ms,
+      });
       await doOpenArchive(res.output_path, null);
       setStatus(msg, 'success');
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'CANCELLED') {
-        setStatus('已取消合卷', 'normal');
+        setStatus(t('status.mergeCancelled'), 'normal');
       } else {
-        setStatus(`合卷失败：${err.message}`, 'error');
+        setStatus(t('status.mergeFailed', { msg: err.message }), 'error');
       }
     } finally {
       state.busy = false;
@@ -1026,7 +1158,7 @@
       type: 'mount_pick',
       drives,
       selected: preferred,
-      errorMsg: drives.length === 0 ? '当前没有可用的空闲 Windows 盘符' : null,
+      errorMsg: drives.length === 0 ? t('mount.noFreeDrives') : null,
     };
     renderModal();
   }
@@ -1053,7 +1185,7 @@
     state.modal = {
       type: 'password',
       mode: opts.mode || 'open',
-      title: opts.title || '输入密码解锁归档',
+      title: opts.title || t('pw.titleDefault'),
       hint: opts.hint || null,
       targetPath: opts.targetPath || '',
       toSubfolder: !!opts.toSubfolder,
@@ -1071,11 +1203,11 @@
   function showProgressModal(title) {
     state.progress = {
       title,
-      phase: '准备中',
+      phase: t('prog.preparing'),
       fraction: 0,
       done_bytes: 0,
       total_bytes: 0,
-      detail: '正在初始化多线程引擎...',
+      detail: t('prog.initEngine'),
       elapsed_ms: 0,
     };
     renderModal();
@@ -1097,112 +1229,124 @@
     const selCount = state.selected.size;
     const busy = state.busy;
 
-    const extractLabel = isLegacy || selCount === 0 ? '全部解压' : `提取已选 (${selCount})`;
+    const wasSearchFocused = document.activeElement && document.activeElement.id === 'search-input';
+    const prevSelStart = wasSearchFocused ? document.activeElement.selectionStart : null;
+    const prevSelEnd = wasSearchFocused ? document.activeElement.selectionEnd : null;
 
-    let leftHtml = '';
+    el.classList.toggle('welcome-bar', !hasArc);
+
     if (!hasArc) {
-      leftHtml = `
-        <button class="btn-primary" id="cmd-new-pack" ${busy ? 'disabled' : ''}>${IC.newPack(15)}<span>新建压缩</span></button>
-        <button class="btn-ghost" id="cmd-open" ${busy ? 'disabled' : ''}><span class="ic">${IC.open(15)}</span><span>打开归档</span></button>
-        <button class="btn-ghost" id="cmd-open-remote" ${busy ? 'disabled' : ''} title="通过 HTTP / HTTPS / NAS / WebDAV 直链免全量下载直读与秒搜"><span class="ic">${IC.globe(15)}</span><span>网络归档</span></button>
-        <button class="btn-ghost" id="cmd-multi-search" ${busy ? 'disabled' : ''} title="跨多个压缩包与目录并行全文秒搜（纯文本 / Office / PDF）"><span class="ic">${IC.multiSearch(15)}</span><span>跨包秒搜</span></button>
-        <button class="btn-ghost" id="cmd-merge-vol" ${busy ? 'disabled' : ''} title="将分卷归档（.part001.mzb 或 .001）合并为单个压缩包"><span class="ic">${IC.split(15)}</span><span>合并分卷</span></button>
-      `;
-    } else if (isLegacy) {
-      leftHtml = `
-        <button class="btn-primary" id="cmd-extract" ${busy ? 'disabled' : ''}>${IC.extract(15)}<span>全部解压</span></button>
-        <button class="btn-ghost" id="cmd-new-pack" ${busy ? 'disabled' : ''}><span class="ic">${IC.newPack(15)}</span><span>新建</span></button>
-        <button class="btn-ghost" id="cmd-open" ${busy ? 'disabled' : ''}><span class="ic">${IC.open(15)}</span><span>打开</span></button>
-        <button class="btn-ghost" id="cmd-open-remote" ${busy ? 'disabled' : ''} title="打开 HTTP / NAS / WebDAV 网络归档"><span class="ic">${IC.globe(15)}</span><span>网络归档</span></button>
-        <button class="btn-ghost" id="cmd-multi-search" ${busy ? 'disabled' : ''} title="跨多个压缩包并行全文秒搜"><span class="ic">${IC.multiSearch(15)}</span><span>跨包秒搜</span></button>
-        <span class="cmd-divider"></span>
-        <button class="btn-ghost" id="cmd-conv-mzb" ${busy ? 'disabled' : ''} title="零临时文件流式转换为 Mizar 均衡归档并建立全文索引"><span class="ic">${IC.convert(15)}</span><span>转为 .mzb</span></button>
-        <button class="btn-ghost" id="cmd-conv-mzx" ${busy ? 'disabled' : ''} title="零临时文件流式转换为 Mizar 极限压缩归档"><span class="ic">${IC.convert(15)}</span><span>转为 .mzx</span></button>
-        <span class="cmd-divider"></span>
-        <button class="btn-ghost" id="cmd-info" ${busy ? 'disabled' : ''}><span class="ic">${IC.info(15)}</span><span>属性</span></button>
+      el.innerHTML = `
+        <div class="tb-left"></div>
+        <div class="tb-right">
+          <button class="btn-ghost" id="cmd-shell" title="${esc(t('cmd.shellTip'))}">
+            <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
+            <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
+          </button>
+          <span class="tb-sep"></span>
+          <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
+            <span>${esc(i18n.shortLabel())}</span>
+            ${IC.chevDown(11)}
+          </button>
+          <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
+            <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
+          </button>
+        </div>
       `;
     } else {
-      const isMulti = !!state.archive.is_multi_scope;
-      const isRemote = !!state.archive.is_remote;
-      const isSplit = (state.archive.volume_count || 1) > 1;
-      const isEncrypted = !!state.archive.is_encrypted;
+      const crumbs = state.curDir ? state.curDir.split('/') : [];
+      const crumbHtml = [
+        `<button class="crumb-btn ${crumbs.length === 0 ? 'current' : ''}" data-dir="" title="${esc(state.archive.path)}">${esc(t('sidebar.allFiles'))}</button>`,
+        ...crumbs.map((c, idx) => {
+          const target = crumbs.slice(0, idx + 1).join('/');
+          const cur = idx === crumbs.length - 1;
+          return `<span class="crumb-sep">›</span><button class="crumb-btn ${cur ? 'current' : ''}" data-dir="${esc(target)}">${esc(c)}</button>`;
+        }),
+      ].join('');
+
+      const placeholder = state.searchContent && isMizar
+        ? t('nav.searchContentPlaceholder')
+        : t('nav.searchNamePlaceholder');
+
+      const extractLabel = isLegacy || selCount === 0
+        ? t('cmd.extractAll')
+        : t('cmd.extractSelected', { count: selCount });
+
+      const isMulti = isMizar && !!state.archive.is_multi_scope;
+      const isRemote = isMizar && !!state.archive.is_remote;
+      const isSplit = isMizar && (state.archive.volume_count || 1) > 1;
       const canMutate = viewingLatest && !isMulti && !isRemote && !isSplit;
       const mutTip = isRemote
-        ? '网络直读归档为只读视图，不支持原地修改'
+        ? t('cmd.mutDisabledRemote')
         : isSplit
-          ? '分卷归档暂不支持原地增量修改，请先合并为单包'
+          ? t('cmd.mutDisabledSplit')
           : isMulti
-            ? '多密码分权限归档暂不支持尾部增量修改'
+            ? t('cmd.mutDisabledMulti')
             : '';
-      const mountBtnHtml = state.mountedDrive
-        ? `<button class="btn-ghost success-pill" id="cmd-mount-menu" ${busy ? 'disabled' : ''} title="点击在资源管理器打开或卸载虚拟盘"><span class="ic">${IC.drive(15)}</span><span>已挂载 ${esc(state.mountedDrive.drive_root)}</span>${IC.chevDown(11)}</button>`
-        : `<button class="btn-ghost" id="cmd-mount" ${busy ? 'disabled' : ''} title="免驱动挂载为 Windows 只读虚拟盘（如 M:\\），硬盘零解压占用"><span class="ic">${IC.drive(15)}</span><span>挂载盘</span></button>`;
-      const keyBtnHtml = isEncrypted
-        ? (isMulti && isRemote
-          ? `<button class="btn-ghost active-pill" id="cmd-switch-key" ${busy ? 'disabled' : ''} title="输入另一把钥匙密码切换当前权限视角"><span class="ic">${IC.key(15)}</span><span>切换钥匙</span></button>`
-          : `<button class="btn-ghost ${isMulti ? 'active-pill' : ''}" id="cmd-keys" ${busy || isRemote ? 'disabled' : ''} title="${isRemote ? '网络直读归档不支持远程改密' : isMulti ? '切换钥匙、0.1 秒极速改密与管理员钥匙环增删重置' : '极速修改归档加密密码（免解压重压）'}"><span class="ic">${IC.key(15)}</span><span>${isMulti ? '钥匙管理' : '改密'}</span></button>`)
-        : '';
 
-      leftHtml = `
-        <button class="btn-primary" id="cmd-extract" ${busy ? 'disabled' : ''}>${IC.extract(15)}<span>${esc(extractLabel)}</span></button>
-        <button class="btn-ghost" id="cmd-new-pack" ${busy ? 'disabled' : ''}><span class="ic">${IC.newPack(15)}</span><span>新建</span></button>
-        <button class="btn-ghost" id="cmd-open" ${busy ? 'disabled' : ''}><span class="ic">${IC.open(15)}</span><span>打开</span></button>
-        <button class="btn-ghost" id="cmd-open-remote" ${busy ? 'disabled' : ''} title="打开 HTTP / NAS / WebDAV 网络归档"><span class="ic">${IC.globe(15)}</span><span>网络</span></button>
-        <button class="btn-ghost" id="cmd-multi-search" ${busy ? 'disabled' : ''} title="跨多个压缩包与目录并行全文秒搜"><span class="ic">${IC.multiSearch(15)}</span><span>跨包搜</span></button>
-        <span class="cmd-divider"></span>
-        ${mountBtnHtml}
-        ${keyBtnHtml}
-        <button class="btn-ghost" id="cmd-append" ${busy || !canMutate ? 'disabled' : ''} title="${mutTip || '零重压向归档尾部追加文件或文件夹'}"><span class="ic">${IC.append(15)}</span><span>追加</span>${IC.chevDown(11)}</button>
-        <button class="btn-ghost danger" id="cmd-remove" ${busy || !canMutate || selCount === 0 ? 'disabled' : ''} title="${mutTip || '零重压移除勾选条目，历史版本仍可回溯'}"><span class="ic">${IC.trash(15)}</span><span>${selCount > 0 ? `移除 (${selCount})` : '移除'}</span></button>
-        <button class="btn-ghost" id="cmd-history" ${busy ? 'disabled' : ''} title="查看多版本快照、跨版本差异对比与整理瘦身"><span class="ic">${IC.history(15)}</span><span>历史</span></button>
-        <button class="btn-ghost" id="cmd-tools" ${busy ? 'disabled' : ''} title="智能分卷 / 合并分卷 / 选择盘符挂载 / 校验 / 属性"><span class="ic">${IC.more(15)}</span><span>工具</span>${IC.chevDown(11)}</button>
+      el.innerHTML = `
+        <div class="tb-left">
+          <button class="btn-ghost btn-icon ${state.sidebarOpen ? 'active-pill' : ''}" id="cmd-sidebar" title="${esc(t('cmd.sidebarTip'))}">
+            <span class="ic">${IC.sidebar(15)}</span>
+          </button>
+          <button class="btn-ghost btn-icon" id="nav-up" ${!state.curDir ? 'disabled' : ''} title="${esc(t('nav.upTip'))}">
+            <span class="ic">${IC.up(14)}</span>
+          </button>
+          <div class="tb-crumbs" id="nav-crumbs">${crumbHtml}</div>
+        </div>
+
+        <div class="tb-search">
+          <span class="tb-search-ic">${IC.search(13)}</span>
+          <input type="text" id="search-input" value="${esc(state.searchQuery)}" placeholder="${esc(placeholder)}" autocomplete="off" />
+          <button class="search-clear-btn ${state.searchQuery ? '' : 'hidden'}" id="search-clear" title="${esc(t('nav.clearSearchTip'))}">✕</button>
+          ${isMizar ? `
+            <div class="search-toggles">
+              <button class="s-pill ${state.searchContent ? 'on' : ''}" id="tog-content" title="${esc(t('nav.searchContentTip'))}">${esc(t('nav.searchContentBtn'))}</button>
+              <button class="s-pill mono ${state.searchRegex ? 'on' : ''}" id="tog-regex" title="${esc(t('nav.regexTip'))}">.*</button>
+              <button class="s-pill ${!state.searchIcase ? 'on' : ''}" id="tog-case" title="${esc(t('nav.caseTip'))}">Aa</button>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="tb-right">
+          ${isMizar ? `
+            <button class="btn-std" id="cmd-append" ${busy || !canMutate ? 'disabled' : ''} title="${esc(mutTip || t('cmd.appendTip'))}">
+              <span class="ic">${IC.append(14)}</span><span>${esc(t('cmd.append'))}</span>
+            </button>
+          ` : ''}
+          <button class="btn-primary" id="cmd-extract" ${busy ? 'disabled' : ''}>
+            ${IC.extract(14)}<span>${esc(extractLabel)}</span>
+          </button>
+          <button class="btn-ghost btn-icon ${state.inspectorOpen ? 'active-pill' : ''}" id="cmd-inspector" title="${esc(t('cmd.inspectorTip'))}">
+            <span class="ic">${IC.inspector(15)}</span>
+          </button>
+          <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
+            <span>${esc(i18n.shortLabel())}</span>
+            <span class="lang-chev">${IC.chevDown(10)}</span>
+          </button>
+          <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
+            <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
+          </button>
+        </div>
       `;
     }
-
-    const rightHtml = `
-      <button class="btn-ghost" id="cmd-shell" title="一键开关 Windows 资源管理器右侧预览窗格（Alt+P）与右键菜单">
-        <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
-        <span>系统集成: ${state.previewPaneEnabled ? '开' : '关'}</span>
-      </button>
-      ${hasArc ? `<button class="btn-ghost btn-icon ${state.sidebarOpen ? 'active-pill' : ''}" id="cmd-sidebar" title="展开/收起左侧目录树"><span class="ic">${IC.sidebar(15)}</span></button>` : ''}
-      <button class="btn-ghost btn-icon" id="cmd-theme" title="切换浅色 / 深色模式"><span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span></button>
-    `;
-
-    el.innerHTML = `<div class="cmd-group">${leftHtml}</div><div class="cmd-group">${rightHtml}</div>`;
 
     const bind = (id, fn) => {
       const b = document.getElementById(id);
       if (b) b.addEventListener('click', fn);
     };
-    bind('cmd-new-pack', () => openPackModal([]));
-    bind('cmd-open', () => doPickAndOpen());
-    bind('cmd-open-remote', () => openRemoteModal(state.archive && state.archive.is_remote ? state.archive.path : ''));
-    bind('cmd-multi-search', () => openMultiSearchModal());
-    bind('cmd-merge-vol', () => doMergeVolumes(null));
-    bind('cmd-mount', () => doMountDrive(null));
-    bind('cmd-mount-menu', (ev) => {
-      ev.stopPropagation();
-      const menu = document.getElementById('context-menu');
-      if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'mount') {
-        hideContextMenu();
-      } else {
-        showMountMenu(ev.currentTarget);
-      }
+    bind('cmd-shell', () => doToggleShell());
+    bind('cmd-sidebar', () => {
+      state.sidebarOpen = !state.sidebarOpen;
+      renderCommandBar();
+      renderWorkspace();
     });
-    bind('cmd-keys', () => openKeysModal());
-    bind('cmd-switch-key', () => {
-      if (!state.archive) return;
-      openPasswordModal({
-        mode: state.archive.is_remote ? 'open_remote' : 'open',
-        title: '切换分权限钥匙',
-        hint: '输入管理员主密码或其他部门的专属密码，即可立即切换查看对应的加密权限域。',
-        targetPath: state.archive.path,
-        errorMsg: null,
-      });
+    bind('cmd-inspector', () => {
+      state.inspectorOpen = !state.inspectorOpen;
+      renderCommandBar();
+      renderWorkspace();
     });
     bind('cmd-extract', () => doExtract(state.selected.size > 0 && isMizar));
-    bind('cmd-conv-mzb', () => doConvertLegacy('balanced'));
-    bind('cmd-conv-mzx', () => doConvertLegacy('extreme'));
     bind('cmd-append', (ev) => {
       ev.stopPropagation();
       const menu = document.getElementById('context-menu');
@@ -1212,82 +1356,32 @@
         showAppendMenu(ev.currentTarget);
       }
     });
-    bind('cmd-remove', () => doRemoveSelected());
-    bind('cmd-history', () => openHistoryModal());
-    bind('cmd-tools', (ev) => {
+    bind('cmd-lang', (ev) => {
       ev.stopPropagation();
       const menu = document.getElementById('context-menu');
-      if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'tools') {
+      if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'lang') {
         hideContextMenu();
       } else {
-        showToolsMenu(ev.currentTarget);
+        showLangMenu(ev.currentTarget);
       }
     });
-    bind('cmd-verify', () => doVerify());
-    bind('cmd-info', () => openInfoModal());
-    bind('cmd-shell', () => doToggleShell());
-    bind('cmd-sidebar', () => {
-      state.sidebarOpen = !state.sidebarOpen;
-      renderCommandBar();
-      renderWorkspace();
-    });
     bind('cmd-theme', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
-  }
 
-  /* ---------------- Rendering: Nav / Breadcrumb + Search ---------------- */
+    if (!hasArc) return;
 
-  function renderNavBar() {
-    const el = document.getElementById('nav-bar');
-    if (!state.archive) {
-      el.classList.add('hidden');
-      return;
-    }
-    el.classList.remove('hidden');
-
-    const crumbs = state.curDir ? state.curDir.split('/') : [];
-    const crumbHtml = [
-      `<button class="crumb-btn ${crumbs.length === 0 ? 'current' : ''}" data-dir="">${esc(state.archive.name)}</button>`,
-      ...crumbs.map((c, idx) => {
-        const target = crumbs.slice(0, idx + 1).join('/');
-        const cur = idx === crumbs.length - 1;
-        return `<span class="crumb-sep">›</span><button class="crumb-btn ${cur ? 'current' : ''}" data-dir="${esc(target)}">${esc(c)}</button>`;
-      }),
-    ].join('');
-
-    const isMizar = state.archive.kind === 'mizar';
-    const placeholder = state.searchContent && isMizar
-      ? '免解压搜正文（文本 / Word / PDF，回车秒搜）'
-      : '按文件名实时筛选...';
-
-    el.innerHTML = `
-      <div class="nav-left">
-        <button class="btn-ghost btn-icon" id="nav-up" ${!state.curDir ? 'disabled' : ''} title="返回上一级 (Backspace)">
-          <span class="ic">${IC.up(15)}</span>
-        </button>
-        <div class="fluent-input breadcrumb-box" id="nav-crumbs">${crumbHtml}</div>
-      </div>
-
-      <div class="search-area">
-        <div class="fluent-input search-box">
-          <span style="color:var(--text-muted);display:inline-flex">${IC.search(14)}</span>
-          <input type="text" id="search-input" value="${esc(state.searchQuery)}" placeholder="${esc(placeholder)}" autocomplete="off" />
-          <button class="search-clear-btn ${state.searchQuery ? '' : 'hidden'}" id="search-clear" title="清空搜索">✕</button>
-        </div>
-        ${isMizar ? `
-          <button class="btn-ghost btn-sm ${state.searchContent ? 'active-pill' : ''}" id="tog-content" title="切换免解压正文搜索 / 文件名筛选">搜正文</button>
-          <button class="btn-ghost btn-sm mono ${state.searchRegex ? 'active-pill' : ''}" id="tog-regex" title="启用正则表达式匹配">.*</button>
-          <button class="btn-ghost btn-sm ${!state.searchIcase ? 'active-pill' : ''}" id="tog-case" title="区分大小写">Aa</button>
-        ` : ''}
-      </div>
-    `;
-
-    document.getElementById('nav-up')?.addEventListener('click', goUpDir);
+    bind('nav-up', goUpDir);
     el.querySelectorAll('.crumb-btn').forEach((btn) => {
       btn.addEventListener('click', () => enterDir(btn.dataset.dir || ''));
     });
 
     const input = document.getElementById('search-input');
     const clearBtn = document.getElementById('search-clear');
+    if (wasSearchFocused && input) {
+      input.focus();
+      if (prevSelStart !== null && prevSelEnd !== null) {
+        try { input.setSelectionRange(prevSelStart, prevSelEnd); } catch {}
+      }
+    }
     input?.addEventListener('input', (ev) => {
       state.searchQuery = ev.target.value;
       clearBtn?.classList.toggle('hidden', !state.searchQuery);
@@ -1307,34 +1401,40 @@
       }
     });
 
-    document.getElementById('search-clear')?.addEventListener('click', clearSearch);
-    document.getElementById('tog-content')?.addEventListener('click', () => {
+    bind('search-clear', clearSearch);
+    bind('tog-content', () => {
       state.searchContent = !state.searchContent;
       if (state.searchQuery.trim()) {
         doSearch();
       } else {
-        renderNavBar();
+        renderCommandBar();
         renderWorkspace();
       }
     });
-    document.getElementById('tog-regex')?.addEventListener('click', () => {
+    bind('tog-regex', () => {
       state.searchRegex = !state.searchRegex;
-      renderNavBar();
+      renderCommandBar();
       if (state.searchQuery.trim() && state.searchContent) doSearch();
     });
-    document.getElementById('tog-case')?.addEventListener('click', () => {
+    bind('tog-case', () => {
       state.searchIcase = !state.searchIcase;
-      renderNavBar();
+      renderCommandBar();
       if (state.searchQuery.trim() && state.searchContent) doSearch();
     });
+  }
+
+  /* ---------------- Rendering: Nav / Breadcrumb + Search ---------------- */
+
+  function renderNavBar() {
+    renderCommandBar();
   }
 
   function enterDir(dir) {
     state.curDir = dir;
     ensureAncestorsExpanded(dir);
     state.selected.clear();
+    state.focusedKey = null;
     state.searchReport = null;
-    renderNavBar();
     renderCommandBar();
     renderWorkspace();
   }
@@ -1367,27 +1467,50 @@
     const mainHtml = state.searchContent && state.searchReport
       ? renderSearchResultsHtml()
       : renderFileTableHtml();
+    const inspectorHtml = state.inspectorOpen ? renderInspectorHtml() : '';
 
-    ws.innerHTML = `${sidebarHtml}<section class="content-pane">${mainHtml}</section>`;
+    ws.innerHTML = `${sidebarHtml}<section class="content-pane">${mainHtml}</section>${inspectorHtml}`;
     bindWorkspaceEvents(ws);
+    if (state.inspectorOpen) {
+      const inspEl = ws.querySelector('#inspector-pane');
+      if (inspEl) bindInspectorEvents(inspEl);
+    }
+  }
+
+  function refreshInspector() {
+    if (!state.archive || !state.inspectorOpen) return;
+    const oldEl = document.getElementById('inspector-pane');
+    if (!oldEl) return;
+    const wrap = document.createElement('div');
+    wrap.innerHTML = renderInspectorHtml().trim();
+    const nextEl = wrap.firstElementChild;
+    if (!nextEl) return;
+    oldEl.replaceWith(nextEl);
+    bindInspectorEvents(nextEl);
   }
 
   function renderWelcomeHtml() {
     const recentHtml = state.recent.length > 0 ? `
       <div class="recent-panel">
         <div class="recent-head">
-          <span>最近打开</span>
-          <button class="btn-ghost btn-sm" id="welcome-clear-recent" style="height:22px;color:var(--text-muted)">清空</button>
+          <span>${esc(t('welcome.recent'))}</span>
+          <button class="btn-ghost btn-sm" id="welcome-clear-recent" style="height:22px;color:var(--text-muted)">${esc(t('common.clear'))}</button>
         </div>
-        <div>
+        <div class="recent-list">
           ${state.recent.map((r, i) => `
             <button class="recent-item" data-recent-idx="${i}">
-              ${r.isRemote ? `<span style="color:var(--accent-fg);display:inline-flex">${IC.globe(18)}</span>` : fileIcon('folder', 18)}
+              <span class="recent-ic">${r.isRemote ? IC.globe(16) : IC.archive(16)}</span>
               <div class="recent-meta">
-                <div class="recent-name">${esc(r.name)}${r.isRemote ? ' <span style="font-size:11px;color:var(--accent-fg);font-weight:500">· 网络</span>' : ''}</div>
+                <div class="recent-name-row">
+                  <span class="recent-name">${esc(r.name)}</span>
+                  ${r.isRemote
+                    ? `<span class="recent-tag">${esc(t('welcome.remoteBadge'))}</span>`
+                    : (r.tier ? `<span class="recent-tag mono">${esc(r.tier)}</span>` : '')
+                  }
+                </div>
                 <div class="recent-path mono">${esc(r.path)}</div>
               </div>
-              <span class="mono" style="font-size:12px;color:var(--text-muted)">${esc(formatBytes(r.size))}</span>
+              <span class="mono" style="font-size:11.5px;color:var(--text-muted);flex-shrink:0">${esc(formatBytes(r.size))}</span>
             </button>
           `).join('')}
         </div>
@@ -1396,16 +1519,22 @@
 
     return `
       <div class="welcome-view">
-        <div class="welcome-logo">${IC.logo(38)}</div>
-        <h1 class="welcome-title">Mizar 开阳星</h1>
-        <p class="welcome-sub">支持 .mzf / .mzb / .mzx、智能分卷直读、.zip / .7z / .tar.gz 及 HTTP / NAS 免全量直读。<br/>将压缩包拖入窗口直接打开，或拖入文件与文件夹快速新建加密归档。</p>
-        <div class="welcome-actions">
-          <button class="btn-std" id="welcome-open">${IC.open(15)}<span>打开压缩包</span></button>
-          <button class="btn-std" id="welcome-remote">${IC.globe(15)}<span>打开网络归档</span></button>
-          <button class="btn-std" id="welcome-multi-search">${IC.multiSearch(15)}<span>跨包秒搜</span></button>
-          <button class="btn-primary" id="welcome-pack">${IC.newPack(15)}<span>新建压缩</span></button>
+        <div class="welcome-container">
+          <div class="welcome-logo">${IC.logo(34)}</div>
+          <h1 class="welcome-title">${esc(t('app.name'))}</h1>
+          <p class="welcome-sub">${esc(t('welcome.subtitle')).replace(/\n/g, '<br/>')}</p>
+          <div class="welcome-actions">
+            <button class="btn-primary" id="welcome-pack">${IC.newPack(15)}<span>${esc(t('welcome.newPack'))}</span></button>
+            <button class="btn-std" id="welcome-open"><span class="ic">${IC.open(15)}</span><span>${esc(t('welcome.open'))}</span></button>
+            <button class="btn-std" id="welcome-remote"><span class="ic">${IC.globe(15)}</span><span>${esc(t('welcome.remote'))}</span></button>
+            <button class="btn-std" id="welcome-multi-search"><span class="ic">${IC.multiSearch(15)}</span><span>${esc(t('welcome.multiSearch'))}</span></button>
+          </div>
+          <div class="welcome-drop-hint">
+            <span>${esc(t('drop.sub'))}</span>
+            <button type="button" id="welcome-merge-vol">${esc(t('cmd.mergeVol'))}</button>
+          </div>
+          ${recentHtml}
         </div>
-        ${recentHtml}
       </div>
     `;
   }
@@ -1415,6 +1544,7 @@
     ws.querySelector('#welcome-remote')?.addEventListener('click', () => openRemoteModal(''));
     ws.querySelector('#welcome-multi-search')?.addEventListener('click', () => openMultiSearchModal());
     ws.querySelector('#welcome-pack')?.addEventListener('click', () => openPackModal([]));
+    ws.querySelector('#welcome-merge-vol')?.addEventListener('click', () => doMergeVolumes(null));
     ws.querySelector('#welcome-clear-recent')?.addEventListener('click', () => {
       state.recent = [];
       try { localStorage.removeItem(RECENT_KEY); } catch {}
@@ -1436,8 +1566,8 @@
 
   function renderSidebarHtml() {
     const arc = state.archive;
+    const busy = state.busy;
     const { nodes: tree, childrenMap } = computeDirTree(arc.files || []);
-    const ratio = arc.raw_total > 0 ? ((arc.archive_size / arc.raw_total) * 100).toFixed(1) : '100.0';
     let hasNested = false;
     let allExpanded = true;
     for (const [dirPath, kids] of childrenMap.entries()) {
@@ -1449,22 +1579,42 @@
 
     return `
       <aside class="sidebar">
+        <div class="sidebar-section-head" style="padding-top:2px">
+          <span class="sidebar-section-title">${esc(t('sidebar.workspace'))}</span>
+        </div>
+        <div class="sidebar-nav">
+          <button class="nav-rail-btn" id="sb-new-pack" ${busy ? 'disabled' : ''}>
+            <span class="ic">${IC.newPack(14)}</span><span>${esc(t('welcome.newPack'))}</span>
+          </button>
+          <button class="nav-rail-btn" id="sb-open" ${busy ? 'disabled' : ''}>
+            <span class="ic">${IC.open(14)}</span><span>${esc(t('welcome.open'))}</span>
+          </button>
+          <button class="nav-rail-btn" id="sb-open-remote" ${busy ? 'disabled' : ''} title="${esc(t('cmd.remoteTip'))}">
+            <span class="ic">${IC.globe(14)}</span><span>${esc(t('cmd.remoteArchive'))}</span>
+          </button>
+          <button class="nav-rail-btn" id="sb-multi-search" ${busy ? 'disabled' : ''} title="${esc(t('cmd.multiSearchTip'))}">
+            <span class="ic">${IC.multiSearch(14)}</span><span>${esc(t('cmd.multiSearch'))}</span>
+          </button>
+        </div>
+
+        <div class="sidebar-sep"></div>
+
         <div class="sidebar-section-head">
-          <span class="sidebar-section-title">目录结构</span>
-          ${hasNested ? `<button type="button" class="sidebar-head-btn" id="tree-toggle-all" title="${allExpanded ? '收起所有次级目录' : '展开全部目录'}">${allExpanded ? '全部收起' : '全部展开'}</button>` : ''}
+          <span class="sidebar-section-title">${esc(t('sidebar.structure'))}</span>
+          ${hasNested ? `<button type="button" class="sidebar-head-btn" id="tree-toggle-all" title="${esc(allExpanded ? t('sidebar.collapseAllTip') : t('sidebar.expandAllTip'))}">${esc(allExpanded ? t('sidebar.collapseAll') : t('sidebar.expandAll'))}</button>` : ''}
         </div>
         <div class="tree-scroll" id="tree-scroll">
           ${tree.map((node) => {
             const active = !state.searchReport && state.curDir === node.path;
             const padLeft = 6 + Math.min(node.depth, 6) * 14;
             return `
-              <div class="tree-item ${active ? 'active' : ''}" role="button" tabindex="0" data-tree-dir="${esc(node.path)}" data-has-children="${node.hasChildren ? '1' : '0'}" style="padding-left:${padLeft}px" title="${esc(node.path || '根目录')}">
+              <div class="tree-item ${active ? 'active' : ''}" role="button" tabindex="0" data-tree-dir="${esc(node.path)}" data-has-children="${node.hasChildren ? '1' : '0'}" style="padding-left:${padLeft}px" title="${esc(node.path || t('sidebar.rootDir'))}">
                 <span class="tree-item-label">
                   ${node.hasChildren
-                    ? `<button type="button" class="tree-chevron ${node.isExpanded ? 'open' : ''}" data-tree-toggle="${esc(node.path)}" title="${node.isExpanded ? '收起子目录' : '展开子目录'}">${IC.chevRight(11)}</button>`
+                    ? `<button type="button" class="tree-chevron ${node.isExpanded ? 'open' : ''}" data-tree-toggle="${esc(node.path)}" title="${esc(node.isExpanded ? t('sidebar.collapseSubTip') : t('sidebar.expandSubTip'))}">${IC.chevRight(11)}</button>`
                     : `<span class="tree-chevron-spacer"></span>`
                   }
-                  ${fileIcon('folder', 15)}
+                  ${fileIcon('folder', 14)}
                   <span class="tree-item-text">${esc(node.name)}</span>
                 </span>
                 <span class="tree-item-count mono">${node.count}</span>
@@ -1472,22 +1622,290 @@
             `;
           }).join('')}
         </div>
-        <div class="sidebar-summary">
-          <div class="summary-row"><span class="summary-k">格式挡位</span><span class="summary-v">${esc(arc.tier)}</span></div>
-          <div class="summary-row"><span class="summary-k">原始大小</span><span class="summary-v mono">${esc(formatBytes(arc.raw_total))}</span></div>
-          <div class="summary-row"><span class="summary-k">归档体积</span><span class="summary-v mono">${esc(formatBytes(arc.archive_size))}</span></div>
-          <div class="summary-row"><span class="summary-k">压缩比率</span><span class="summary-v mono accent">${ratio}%</span></div>
-          ${arc.kind === 'mizar' ? `
-            <div class="summary-row"><span class="summary-k">安全加密</span><span class="summary-v">${esc(arc.encryption)}</span></div>
-            ${arc.is_multi_scope && arc.access_label ? `<div class="summary-row"><span class="summary-k">当前钥匙</span><span class="summary-v accent" title="${esc(arc.access_scopes.join(', '))}">${esc(arc.access_label)}</span></div>` : ''}
-            ${(arc.volume_count || 1) > 1 ? `<div class="summary-row"><span class="summary-k">分卷数量</span><span class="summary-v mono accent">${arc.volume_count} 卷直读</span></div>` : ''}
-            ${state.mountedDrive ? `<div class="summary-row"><span class="summary-k">虚拟盘</span><span class="summary-v mono" style="color:var(--success)">${esc(state.mountedDrive.drive_root)}</span></div>` : ''}
-            ${arc.is_remote && arc.remote_stats ? `<div class="summary-row"><span class="summary-k">网络传输</span><span class="summary-v mono accent" title="已节省 ${calcSavedPct(arc.remote_stats)}% 流量">${esc(formatBytes(arc.remote_stats.bytes_downloaded))}</span></div>` : ''}
-            <div class="summary-row"><span class="summary-k">快照版本</span><span class="summary-v mono">v${arc.active_version} / ${arc.total_snapshots}</span></div>
+      </aside>
+    `;
+  }
+
+  function resolveInspectorRow() {
+    const rows = computeVisibleRows();
+    if (state.focusedKey) {
+      const hit = rows.find((r) => (r.kind === 'folder' ? r.fullPath : r.entry.path) === state.focusedKey);
+      if (hit) return hit;
+    }
+    if (state.selected.size === 1) {
+      const only = Array.from(state.selected)[0];
+      const hit = rows.find((r) => (r.kind === 'folder' ? r.fullPath : r.entry.path) === only);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function renderInspectorHtml() {
+    const arc = state.archive;
+    const isMizar = arc.kind === 'mizar';
+    const isMulti = isMizar && !!arc.is_multi_scope;
+    const isRemote = isMizar && !!arc.is_remote;
+    const isSplit = isMizar && (arc.volume_count || 1) > 1;
+    const isEncrypted = isMizar && !!arc.is_encrypted;
+    const canMutate = isMizar && arc.viewing_latest && !isMulti && !isRemote && !isSplit;
+    const busy = state.busy;
+
+    // Card 1: Contextual Selected / Focused Item Card
+    let itemCardHtml = '';
+    if (state.selected.size > 1 && isMizar) {
+      const selSet = state.selected;
+      let totalBytes = 0;
+      for (const f of arc.files || []) {
+        if (selSet.has(f.path)) {
+          totalBytes += Number(f.size) || 0;
+        } else {
+          for (const k of selSet) {
+            if (f.path.startsWith(k + '/')) {
+              totalBytes += Number(f.size) || 0;
+              break;
+            }
+          }
+        }
+      }
+      itemCardHtml = `
+        <div class="insp-card">
+          <div class="insp-item-head">
+            ${IC.archive(28)}
+            <div class="insp-item-meta">
+              <div class="insp-fn">${esc(t('inspector.multiSelected', { count: selSet.size }))}</div>
+              <div class="insp-sub mono">${esc(formatBytes(totalBytes))}</div>
+            </div>
+          </div>
+          <div class="insp-btns">
+            <button class="ib-pri" id="insp-extract-sel" ${busy ? 'disabled' : ''}>${IC.extract(13)}<span>${esc(t('common.extract'))}</span></button>
+            <button class="ib-std" id="insp-clear-sel">${esc(t('common.deselectAll'))}</button>
+          </div>
+          ${canMutate ? `<button class="ib-del" id="insp-remove-sel" ${busy ? 'disabled' : ''}>${IC.trash(13)}<span>${esc(t('inspector.removeItem'))}</span></button>` : ''}
+        </div>
+      `;
+    } else {
+      const row = resolveInspectorRow();
+      if (row && row.kind === 'folder') {
+        itemCardHtml = `
+          <div class="insp-card">
+            <div class="insp-item-head">
+              ${fileIcon('folder', 32)}
+              <div class="insp-item-meta">
+                <div class="insp-fn" title="${esc(row.fullPath)}">${esc(row.name)}</div>
+                <div class="insp-sub mono">${esc(t('table.folderItems', { count: row.itemCount }))} · ${esc(formatFileKind('folder'))}</div>
+              </div>
+            </div>
+            <div class="insp-btns ${isMizar ? '' : 'single'}">
+              <button class="ib-pri" id="insp-enter-dir" data-dir="${esc(row.fullPath)}">${IC.open(13)}<span>${esc(t('table.enter'))}</span></button>
+              ${isMizar ? `<button class="ib-std" id="insp-extract-dir" data-dir="${esc(row.fullPath)}" ${busy ? 'disabled' : ''}>${IC.extract(13)}<span>${esc(t('common.extract'))}</span></button>` : ''}
+            </div>
+            ${canMutate ? `<button class="ib-del" id="insp-remove-one" data-key="${esc(row.fullPath)}" ${busy ? 'disabled' : ''}>${IC.trash(13)}<span>${esc(t('inspector.removeItem'))}</span></button>` : ''}
+          </div>
+        `;
+      } else if (row && row.kind === 'file') {
+        const e = row.entry;
+        const isImg = e.file_kind === 'image';
+        const isDoc = ['word', 'excel', 'ppt', 'pdf', 'doc'].includes(e.file_kind);
+        let primaryBtn = '';
+        if (isImg) {
+          primaryBtn = `<button class="ib-pri" id="insp-view-img" data-path="${esc(e.path)}" title="${esc(t('table.viewImgTip'))}">${IC.eye(13)}<span>${esc(t('table.viewImg'))}</span></button>`;
+        } else if (isDoc) {
+          primaryBtn = `<button class="ib-pri" id="insp-open-native" data-path="${esc(e.path)}" title="${esc(t('table.openDocTip'))}">${IC.ext(13)}<span>${esc(t('common.open'))}</span></button>`;
+        } else if (e.is_text) {
+          primaryBtn = `<button class="ib-pri" id="insp-preview-text" data-path="${esc(e.path)}">${IC.eye(13)}<span>${esc(t('common.preview'))}</span></button>`;
+        }
+        itemCardHtml = `
+          <div class="insp-card">
+            <div class="insp-item-head">
+              ${fileIcon(e.file_kind, 32)}
+              <div class="insp-item-meta">
+                <div class="insp-fn" title="${esc(e.path)}">${esc(row.name)}</div>
+                <div class="insp-sub mono">${esc(formatBytes(e.size))} · ${esc(formatFileKind(e.file_kind))}</div>
+              </div>
+            </div>
+            <div class="insp-btns ${primaryBtn ? '' : 'single'}">
+              ${primaryBtn}
+              <button class="ib-std" id="insp-extract-one" data-path="${esc(e.path)}" ${busy ? 'disabled' : ''}>${IC.extract(13)}<span>${esc(t('common.extract'))}</span></button>
+            </div>
+            ${isImg ? `<button class="ib-std" id="insp-open-native" data-path="${esc(e.path)}" style="width:100%">${IC.ext(13)}<span>${esc(t('ctx.openNative'))}</span></button>` : ''}
+            ${canMutate ? `<button class="ib-del" id="insp-remove-one" data-key="${esc(e.path)}" ${busy ? 'disabled' : ''}>${IC.trash(13)}<span>${esc(t('inspector.removeItem'))}</span></button>` : ''}
+          </div>
+        `;
+      } else {
+        itemCardHtml = `
+          <div class="insp-card">
+            <div class="insp-empty-hint">${esc(t('inspector.emptyHint'))}</div>
+          </div>
+        `;
+      }
+    }
+
+    // Card 2: Archive Overview Card
+    const ratioNum = arc.raw_total > 0 ? (arc.archive_size / arc.raw_total) * 100 : 100;
+    const ratioStr = ratioNum.toFixed(1);
+    const barPct = Math.max(2, Math.min(100, ratioNum)).toFixed(1);
+
+    const extraKv = [];
+    if (isMizar && arc.is_multi_scope && arc.access_label) {
+      extraKv.push(`<div class="kv-item"><div class="kv-k">${esc(t('sidebar.activeKey'))}</div><div class="kv-v accent" title="${esc((arc.access_scopes || []).join(', '))}">${esc(arc.access_label)}</div></div>`);
+    }
+    if ((arc.volume_count || 1) > 1) {
+      extraKv.push(`<div class="kv-item"><div class="kv-k">${esc(t('sidebar.volumes'))}</div><div class="kv-v mono accent">${esc(t('sidebar.volumesVal', { count: arc.volume_count }))}</div></div>`);
+    }
+    if (state.mountedDrive) {
+      extraKv.push(`<div class="kv-item"><div class="kv-k">${esc(t('sidebar.virtualDrive'))}</div><div class="kv-v mono ok">${esc(state.mountedDrive.drive_root)}</div></div>`);
+    }
+    if (arc.is_remote && arc.remote_stats) {
+      extraKv.push(`<div class="kv-item"><div class="kv-k">${esc(t('sidebar.netTransfer'))}</div><div class="kv-v mono accent" title="${esc(t('sidebar.netSavedTip', { pct: calcSavedPct(arc.remote_stats) }))}">${esc(formatBytes(arc.remote_stats.bytes_downloaded))}</div></div>`);
+    }
+
+    const overviewCardHtml = `
+      <div class="insp-card">
+        <div class="insp-title">${esc(t('inspector.overview'))}</div>
+        <div class="ratio-row">
+          <span class="ratio-big mono">${ratioStr}%</span>
+          <span class="ratio-sub mono">${esc(formatBytes(arc.archive_size))} / ${esc(formatBytes(arc.raw_total))}</span>
+        </div>
+        <div class="ratio-track"><div class="ratio-fill" style="width:${barPct}%"></div></div>
+        <div class="kv-grid">
+          <div class="kv-item"><div class="kv-k">${esc(t('sidebar.tier'))}</div><div class="kv-v">${esc(formatTier(arc))}</div></div>
+          <div class="kv-item"><div class="kv-k">${esc(t('sidebar.encryption'))}</div><div class="kv-v">${esc(formatEncryption(arc))}</div></div>
+          ${isMizar ? `
+            <div class="kv-item"><div class="kv-k">${esc(t('sidebar.snapshot'))}</div><div class="kv-v mono">v${arc.active_version} / ${arc.total_snapshots}</div></div>
+            <div class="kv-item"><div class="kv-k">${esc(t('inspector.index'))}</div><div class="kv-v ${arc.has_index ? 'ok' : ''}">${esc(arc.has_index ? t('inspector.indexOn') : t('inspector.indexOff'))}</div></div>
           ` : ''}
+          ${extraKv.join('')}
+        </div>
+      </div>
+    `;
+
+    // Section 3: 2x2 Archive Tool Grid
+    let toolGridHtml = '';
+    if (isMizar) {
+      const mountBtn = state.mountedDrive
+        ? `<button class="tg-btn success-pill" id="insp-mount-menu" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountedTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mounted', { root: state.mountedDrive.drive_root }))}</span></button>`
+        : `<button class="tg-btn" id="insp-mount" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mount'))}</span></button>`;
+
+      let secondBtn = '';
+      if (isEncrypted) {
+        if (isMulti && isRemote) {
+          secondBtn = `<button class="tg-btn active-pill" id="insp-switch-key" ${busy ? 'disabled' : ''} title="${esc(t('cmd.switchKeyTip'))}"><span class="ic">${IC.key(14)}</span><span>${esc(t('cmd.switchKey'))}</span></button>`;
+        } else {
+          secondBtn = `<button class="tg-btn ${isMulti ? 'active-pill' : ''}" id="insp-keys" ${busy || isRemote ? 'disabled' : ''} title="${esc(isRemote ? t('cmd.keysTipRemote') : isMulti ? t('cmd.keysTipMulti') : t('cmd.keysTipSingle'))}"><span class="ic">${IC.key(14)}</span><span>${esc(isMulti ? t('cmd.keys') : t('cmd.passwd'))}</span></button>`;
+        }
+      } else {
+        secondBtn = `<button class="tg-btn" id="insp-verify" ${busy ? 'disabled' : ''} title="${esc(t('ctx.verify'))}"><span class="ic">${IC.shield(14)}</span><span>${esc(t('cmd.verify'))}</span></button>`;
+      }
+
+      toolGridHtml = `
+        <div class="tool-grid">
+          ${mountBtn}
+          ${secondBtn}
+          <button class="tg-btn" id="insp-history" ${busy ? 'disabled' : ''} title="${esc(t('cmd.historyTip'))}"><span class="ic">${IC.history(14)}</span><span>${esc(t('cmd.history'))}</span></button>
+          <button class="tg-btn" id="insp-tools" ${busy ? 'disabled' : ''} title="${esc(t('cmd.toolsTip'))}"><span class="ic">${IC.more(14)}</span><span>${esc(t('cmd.tools'))}</span></button>
+        </div>
+      `;
+    } else {
+      toolGridHtml = `
+        <div class="tool-grid">
+          <button class="tg-btn" id="insp-conv-mzb" ${busy ? 'disabled' : ''} title="${esc(t('cmd.convMzbTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convMzb'))}</span></button>
+          <button class="tg-btn" id="insp-conv-mzx" ${busy ? 'disabled' : ''} title="${esc(t('cmd.convMzxTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convMzx'))}</span></button>
+          <button class="tg-btn" id="insp-info" ${busy ? 'disabled' : ''}><span class="ic">${IC.info(14)}</span><span>${esc(t('cmd.properties'))}</span></button>
+          <button class="tg-btn" id="insp-extract-all" ${busy ? 'disabled' : ''}><span class="ic">${IC.extract(14)}</span><span>${esc(t('cmd.extractAll'))}</span></button>
+        </div>
+      `;
+    }
+
+    return `
+      <aside class="inspector" id="inspector-pane">
+        ${itemCardHtml}
+        ${overviewCardHtml}
+        ${toolGridHtml}
+        <div class="insp-foot">
+          <button class="insp-shell-btn" id="insp-shell" title="${esc(t('cmd.shellTip'))}">
+            <span class="insp-shell-l">
+              <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
+              <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
+            </span>
+            <span class="insp-shell-r">${esc(t('inspector.toggle'))}</span>
+          </button>
         </div>
       </aside>
     `;
+  }
+
+  function bindInspectorEvents(el) {
+    el.querySelector('#insp-extract-sel')?.addEventListener('click', () => doExtract(true));
+    el.querySelector('#insp-clear-sel')?.addEventListener('click', () => {
+      state.selected.clear();
+      renderCommandBar();
+      renderWorkspace();
+      renderStatus();
+    });
+    el.querySelector('#insp-remove-sel')?.addEventListener('click', () => doRemoveSelected());
+    el.querySelector('#insp-enter-dir')?.addEventListener('click', (ev) => {
+      enterDir(ev.currentTarget.dataset.dir || '');
+    });
+    el.querySelector('#insp-extract-dir')?.addEventListener('click', (ev) => {
+      const dir = ev.currentTarget.dataset.dir || '';
+      if (!dir) return;
+      state.selected = new Set([dir]);
+      doExtract(true);
+    });
+    el.querySelector('#insp-view-img')?.addEventListener('click', (ev) => {
+      doPreviewImage(ev.currentTarget.dataset.path || '');
+    });
+    el.querySelector('#insp-open-native')?.addEventListener('click', (ev) => {
+      doOpenNative(ev.currentTarget.dataset.path || '');
+    });
+    el.querySelector('#insp-preview-text')?.addEventListener('click', (ev) => {
+      doPreviewText(ev.currentTarget.dataset.path || '', null);
+    });
+    el.querySelector('#insp-extract-one')?.addEventListener('click', (ev) => {
+      doExtractSingle(ev.currentTarget.dataset.path || '');
+    });
+    el.querySelector('#insp-remove-one')?.addEventListener('click', (ev) => {
+      const k = ev.currentTarget.dataset.key || '';
+      if (k) doRemoveSelected([k]);
+    });
+
+    el.querySelector('#insp-mount')?.addEventListener('click', () => doMountDrive(null));
+    el.querySelector('#insp-mount-menu')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const menu = document.getElementById('context-menu');
+      if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'mount') {
+        hideContextMenu();
+      } else {
+        showMountMenu(ev.currentTarget);
+      }
+    });
+    el.querySelector('#insp-keys')?.addEventListener('click', () => openKeysModal());
+    el.querySelector('#insp-switch-key')?.addEventListener('click', () => {
+      if (!state.archive) return;
+      openPasswordModal({
+        mode: state.archive.is_remote ? 'open_remote' : 'open',
+        title: t('pw.titleSwitch'),
+        hint: t('pw.hintSwitch'),
+        targetPath: state.archive.path,
+        errorMsg: null,
+      });
+    });
+    el.querySelector('#insp-verify')?.addEventListener('click', () => doVerify());
+    el.querySelector('#insp-history')?.addEventListener('click', () => openHistoryModal());
+    el.querySelector('#insp-tools')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const menu = document.getElementById('context-menu');
+      if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'tools') {
+        hideContextMenu();
+      } else {
+        showToolsMenu(ev.currentTarget);
+      }
+    });
+    el.querySelector('#insp-conv-mzb')?.addEventListener('click', () => doConvertLegacy('balanced'));
+    el.querySelector('#insp-conv-mzx')?.addEventListener('click', () => doConvertLegacy('extreme'));
+    el.querySelector('#insp-info')?.addEventListener('click', () => openInfoModal());
+    el.querySelector('#insp-extract-all')?.addEventListener('click', () => doExtract(false));
+    el.querySelector('#insp-shell')?.addEventListener('click', () => doToggleShell());
   }
 
   function highlightSnippet(text, query, regexMode, icase) {
@@ -1522,8 +1940,14 @@
     const st = arc.remote_stats;
     return `
       <div class="banner-bar">
-        <span>网络直读（免全量下载）· 总大小 <span class="mono">${esc(formatBytes(st.total_size))}</span> · 仅传输 <strong class="mono">${esc(formatBytes(st.bytes_downloaded))}</strong>（节省 <strong>${calcSavedPct(st)}%</strong> 流量 · ${st.requests} 次 Range 请求 · 缓存命中 ${st.cache_hits} 次）</span>
-        <button class="banner-link" id="btn-banner-remote-open">切换链接</button>
+        <span>${esc(t('banner.remote', {
+          total: formatBytes(st.total_size),
+          downloaded: formatBytes(st.bytes_downloaded),
+          pct: calcSavedPct(st),
+          requests: st.requests,
+          cacheHits: st.cache_hits,
+        }))}</span>
+        <button class="banner-link" id="btn-banner-remote-open">${esc(t('banner.remoteSwitch'))}</button>
       </div>
     `;
   }
@@ -1533,10 +1957,10 @@
     if (!md) return '';
     return `
       <div class="banner-bar success">
-        <span>虚拟盘已挂载：<strong class="mono">${esc(md.drive_root)}</strong>（${md.file_count} 个文件 · 只读按需解密 · 硬盘零解压占用）</span>
+        <span>${esc(t('banner.mounted', { root: md.drive_root, count: md.file_count }))}</span>
         <div class="banner-actions">
-          <button class="banner-link" id="btn-banner-open-drive">打开 ${esc(md.drive_root)}</button>
-          <button class="banner-link" id="btn-banner-unmount">卸载虚拟盘</button>
+          <button class="banner-link" id="btn-banner-open-drive">${esc(t('banner.openDrive', { root: md.drive_root }))}</button>
+          <button class="banner-link" id="btn-banner-unmount">${esc(t('banner.unmount'))}</button>
         </div>
       </div>
     `;
@@ -1546,8 +1970,8 @@
     if (!arc || (arc.volume_count || 1) <= 1) return '';
     return `
       <div class="banner-bar">
-        <span>分卷免合并直读模式（共 <strong>${arc.volume_count}</strong> 卷）· 支持直接浏览、全文秒搜、单文件提取与挂载虚拟盘</span>
-        <button class="banner-link" id="btn-banner-merge-vol">合并为单包</button>
+        <span>${esc(t('banner.volume', { count: arc.volume_count }))}</span>
+        <button class="banner-link" id="btn-banner-merge-vol">${esc(t('banner.mergeVol'))}</button>
       </div>
     `;
   }
@@ -1555,29 +1979,35 @@
   function renderSearchResultsHtml() {
     const rep = state.searchReport;
     const ms = (rep.elapsed_us / 1000).toFixed(2);
-    const mode = rep.used_index ? '倒排索引剪枝' : '全量扫描';
+    const mode = rep.used_index ? t('search.modeIndex') : t('search.modeScan');
 
     const banner = `
       ${renderMountedBannerHtml()}
       ${renderRemoteBannerHtml(state.archive)}
       ${renderVolumeBannerHtml(state.archive)}
       <div class="banner-bar">
-        <span>命中 <strong>${rep.hits.length}</strong> 处 · 扫描 ${rep.candidate_chunks} / ${rep.total_chunks} 数据块（${mode}）· <span class="mono">${ms} ms</span></span>
-        <button class="banner-link" id="search-back-btn">返回文件列表</button>
+        <span>${esc(t('search.banner', {
+          hits: rep.hits.length,
+          scanned: rep.candidate_chunks,
+          total: rep.total_chunks,
+          mode,
+          ms,
+        }))}</span>
+        <button class="banner-link" id="search-back-btn">${esc(t('search.backToFiles'))}</button>
       </div>
     `;
 
     if (rep.hits.length === 0) {
-      return `${banner}<div class="empty-state"><div>未命中任何正文内容（支持纯文本、Word、Excel、PPT、PDF 免解压检索）</div></div>`;
+      return `${banner}<div class="empty-state"><div>${esc(t('search.noHits'))}</div></div>`;
     }
 
     return `
       ${banner}
       <div class="table-header search-grid">
-        <div>命中文件</div>
-        <div style="text-align:right;padding-right:12px">行号</div>
-        <div>正文片段</div>
-        <div style="text-align:right">操作</div>
+        <div>${esc(t('search.colFile'))}</div>
+        <div style="text-align:right;padding-right:12px">${esc(t('search.colLine'))}</div>
+        <div>${esc(t('search.colSnippet'))}</div>
+        <div style="text-align:right">${esc(t('search.colAction'))}</div>
       </div>
       <div class="table-scroll">
         ${rep.hits.map((h, i) => `
@@ -1589,8 +2019,8 @@
             <div class="cell-line mono">:${h.line_number}</div>
             <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, state.searchRegex, state.searchIcase)}</div>
             <div class="cell-actions">
-              <button class="row-act" data-hit-open="${i}">${h.is_native_doc ? '本机打开' : '预览'}</button>
-              <button class="row-act muted" data-hit-extract="${i}">提取</button>
+              <button class="row-act" data-hit-open="${i}">${esc(h.is_native_doc ? t('search.openNative') : t('common.preview'))}</button>
+              <button class="row-act muted" data-hit-extract="${i}">${esc(t('common.extract'))}</button>
             </div>
           </div>
         `).join('')}
@@ -1609,21 +2039,21 @@
       if (arc.access_is_master) {
         bannerHtml += `
           <div class="banner-bar">
-            <span>管理员主密钥视角：<strong>${esc(arc.access_label)}</strong> · 已解锁全部加密权限域</span>
+            <span>${esc(t('banner.masterKey', { label: arc.access_label }))}</span>
             <div class="banner-actions">
-              ${canManageKeys ? `<button class="banner-link" id="btn-banner-manage-keys">0.1 秒管理钥匙环</button>` : ''}
-              <button class="banner-link" id="btn-banner-switch-key">切换其他钥匙</button>
+              ${canManageKeys ? `<button class="banner-link" id="btn-banner-manage-keys">${esc(t('banner.manageKeys'))}</button>` : ''}
+              <button class="banner-link" id="btn-banner-switch-key">${esc(t('banner.switchOtherKey'))}</button>
             </div>
           </div>
         `;
       } else {
-        const scopesText = (arc.access_scopes || []).join('、') || '*';
+        const scopesText = (arc.access_scopes || []).join(', ') || '*';
         bannerHtml += `
           <div class="banner-bar warn">
-            <span>当前钥匙视角：<strong>${esc(arc.access_label)}</strong> · 授权目录：<span class="mono">${esc(scopesText)}</span>（其他未授权目录在密码学上完全不可见）</span>
+            <span>${esc(t('banner.scopedKey', { label: arc.access_label, scopes: scopesText }))}</span>
             <div class="banner-actions">
-              ${canManageKeys ? `<button class="banner-link" id="btn-banner-manage-keys">改密 / 管理</button>` : ''}
-              <button class="banner-link" id="btn-banner-switch-key">切换钥匙</button>
+              ${canManageKeys ? `<button class="banner-link" id="btn-banner-manage-keys">${esc(t('banner.passwdManage'))}</button>` : ''}
+              <button class="banner-link" id="btn-banner-switch-key">${esc(t('cmd.switchKey'))}</button>
             </div>
           </div>
         `;
@@ -1632,8 +2062,8 @@
     if (isMizar && !arc.viewing_latest) {
       bannerHtml += `
         <div class="banner-bar warn">
-          <span>当前正在浏览历史只读快照 <strong>v${arc.active_version}</strong>（共 ${arc.total_snapshots} 个快照，支持只读搜索与回溯提取）</span>
-          <button class="banner-link" id="btn-back-latest">切回最新版本 v${arc.total_snapshots}</button>
+          <span>${esc(t('banner.history', { active: arc.active_version, total: arc.total_snapshots }))}</span>
+          <button class="banner-link" id="btn-back-latest">${esc(t('banner.backLatest', { total: arc.total_snapshots }))}</button>
         </div>
       `;
     }
@@ -1644,19 +2074,18 @@
     });
 
     if (rows.length === 0) {
-      return `${bannerHtml}<div class="empty-state"><div>当前目录没有匹配的文件</div></div>`;
+      return `${bannerHtml}<div class="empty-state"><div>${esc(t('table.empty'))}</div></div>`;
     }
 
     return `
       ${bannerHtml}
       <div class="table-header browse-grid">
         <div>
-          ${isMizar ? `<button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="全选 / 取消全选">${allChecked ? IC.check() : ''}</button>` : ''}
+          ${isMizar ? `<button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="${esc(t('table.selectAllTip'))}">${allChecked ? IC.check() : ''}</button>` : ''}
         </div>
-        <div>名称</div>
-        <div style="text-align:right;padding-right:14px">原始大小</div>
-        <div>类型</div>
-        <div style="text-align:right">快捷操作</div>
+        <div>${esc(t('table.name'))}</div>
+        <div style="text-align:right;padding-right:16px">${esc(t('table.size'))}</div>
+        <div>${esc(t('table.type'))}</div>
       </div>
       <div class="table-scroll" id="file-table-scroll">
         ${rows.map((r, idx) => {
@@ -1670,14 +2099,11 @@
                   ${isMizar ? `<button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>` : ''}
                 </div>
                 <div class="cell-name">
-                  ${fileIcon('folder', 18)}
+                  ${fileIcon('folder', 17)}
                   <span class="cell-name-text folder" title="${esc(r.name)}">${esc(r.name)}</span>
                 </div>
-                <div class="cell-size mono">${r.itemCount} 项</div>
-                <div class="cell-type">文件夹</div>
-                <div class="cell-actions">
-                  <button class="row-act" data-enter-dir="${esc(r.fullPath)}">进入</button>
-                </div>
+                <div class="cell-size mono">${esc(t('table.folderItems', { count: r.itemCount }))}</div>
+                <div class="cell-type">${esc(formatFileKind('folder'))}</div>
               </div>
             `;
           }
@@ -1685,30 +2111,17 @@
           const key = e.path;
           const checked = state.selected.has(key);
           const focused = state.focusedKey === key;
-          const isImg = e.file_kind === 'image';
-          const isDoc = ['word', 'excel', 'ppt', 'pdf', 'doc'].includes(e.file_kind);
           return `
             <div class="file-row browse-grid ${checked || focused ? 'selected' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="0">
               <div>
                 ${isMizar ? `<button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>` : ''}
               </div>
               <div class="cell-name">
-                ${fileIcon(e.file_kind, 18)}
+                ${fileIcon(e.file_kind, 17)}
                 <span class="cell-name-text" title="${esc(e.path)}">${esc(r.name)}</span>
               </div>
               <div class="cell-size mono">${esc(formatBytes(e.size))}</div>
-              <div class="cell-type">${esc(e.type_label)}</div>
-              <div class="cell-actions">
-                ${isImg
-                  ? `<button class="row-act" data-act-img="${esc(key)}" title="纯内存无痕看图（不写硬盘）；双击整行则调用本机看图软件">无痕看图</button>`
-                  : isDoc
-                    ? `<button class="row-act" data-act-native="${esc(key)}" title="调用本机默认办公/PDF软件打开">打开</button>`
-                    : e.is_text
-                      ? `<button class="row-act" data-act-text="${esc(key)}">预览</button>`
-                      : ''
-                }
-                <button class="row-act muted" data-act-extract="${esc(key)}">提取</button>
-              </div>
+              <div class="cell-type">${esc(formatFileKind(e.file_kind))}</div>
             </div>
           `;
         }).join('')}
@@ -1725,6 +2138,13 @@
   }
 
   function bindWorkspaceEvents(ws) {
+    ws.querySelector('#sb-new-pack')?.addEventListener('click', () => openPackModal([]));
+    ws.querySelector('#sb-open')?.addEventListener('click', () => doPickAndOpen());
+    ws.querySelector('#sb-open-remote')?.addEventListener('click', () => {
+      openRemoteModal(state.archive && state.archive.is_remote ? state.archive.path : '');
+    });
+    ws.querySelector('#sb-multi-search')?.addEventListener('click', () => openMultiSearchModal());
+
     ws.querySelector('#tree-toggle-all')?.addEventListener('click', () => {
       if (!state.archive) return;
       const { childrenMap } = buildDirHierarchy(state.archive.files || []);
@@ -1781,8 +2201,8 @@
       if (!state.archive) return;
       openPasswordModal({
         mode: state.archive.is_remote ? 'open_remote' : 'open',
-        title: '切换分权限钥匙',
-        hint: '输入管理员主密码或其他部门的专属密码，即可立即切换查看对应的加密权限域。',
+        title: t('pw.titleSwitch'),
+        hint: t('pw.hintSwitch'),
         targetPath: state.archive.path,
         errorMsg: null,
       });
@@ -1794,7 +2214,7 @@
         state.mountedDrive = null;
         state.curDir = '';
         state.selected.clear();
-        setStatus(`已切回最新快照 v${state.archive.total_snapshots}`, 'success');
+        setStatus(t('status.switchLatest', { ver: state.archive.total_snapshots }), 'success');
         renderAll();
       } catch (e) {
         setStatus(parseErr(e).message, 'error');
@@ -1835,6 +2255,8 @@
     // File table bindings
     const rows = computeVisibleRows();
     ws.querySelector('#chk-all')?.addEventListener('click', () => {
+      const scrollEl = document.getElementById('file-table-scroll');
+      const savedTop = scrollEl ? scrollEl.scrollTop : 0;
       const allSelected = rows.length > 0 && rows.every((r) => state.selected.has(r.kind === 'folder' ? r.fullPath : r.entry.path));
       state.selected.clear();
       if (!allSelected) {
@@ -1845,11 +2267,15 @@
       renderCommandBar();
       renderWorkspace();
       renderStatus();
+      const nextScroll = document.getElementById('file-table-scroll');
+      if (nextScroll) nextScroll.scrollTop = savedTop;
     });
 
     ws.querySelectorAll('[data-chk]').forEach((btn) => {
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        const scrollEl = document.getElementById('file-table-scroll');
+        const savedTop = scrollEl ? scrollEl.scrollTop : 0;
         const k = btn.dataset.chk;
         if (state.selected.has(k)) state.selected.delete(k);
         else state.selected.add(k);
@@ -1857,6 +2283,8 @@
         renderCommandBar();
         renderWorkspace();
         renderStatus();
+        const nextScroll = document.getElementById('file-table-scroll');
+        if (nextScroll) nextScroll.scrollTop = savedTop;
       });
     });
 
@@ -1872,6 +2300,8 @@
           const xk = x.dataset.key;
           x.classList.toggle('selected', xk === key || state.selected.has(xk));
         });
+        refreshInspector();
+        renderStatus();
       });
 
       rowEl.addEventListener('dblclick', () => {
@@ -1955,8 +2385,8 @@
       r.left,
       r.bottom + 4,
       [
-        { label: '追加文件...', icon: IC.append(14), action: () => doAppend(false) },
-        { label: '追加整个文件夹...', icon: IC.newPack(14), action: () => doAppend(true) },
+        { label: t('ctx.appendFiles'), icon: IC.append(14), action: () => doAppend(false) },
+        { label: t('ctx.appendFolder'), icon: IC.newPack(14), action: () => doAppend(true) },
       ],
       'append'
     );
@@ -1969,10 +2399,10 @@
       r.left,
       r.bottom + 4,
       [
-        { label: `在资源管理器打开 ${root}`, icon: IC.ext(14), action: () => doOpenMountedDrive() },
-        { label: '更换盘符重新挂载...', icon: IC.drive(14), action: () => openMountPickModal() },
+        { label: t('ctx.openInExplorer', { root }), icon: IC.ext(14), action: () => doOpenMountedDrive() },
+        { label: t('ctx.remountDrive'), icon: IC.drive(14), action: () => openMountPickModal() },
         { sep: true },
-        { label: `卸载虚拟盘 ${root}`, icon: IC.trash(14), danger: true, action: () => doUnmountDrive() },
+        { label: t('ctx.unmountDrive', { root }), icon: IC.trash(14), danger: true, action: () => doUnmountDrive() },
       ],
       'mount'
     );
@@ -1988,27 +2418,62 @@
       r.bottom + 4,
       [
         {
-          label: '智能分卷（切分为 .part001..N）...',
+          label: t('ctx.splitArchive'),
           icon: IC.split(14),
           disabled: isRemote || isSplit,
           action: () => openSplitModal(),
         },
         {
-          label: isSplit ? '合并当前分卷为单包' : '合并分卷（选择任意分卷）...',
+          label: isSplit ? t('ctx.mergeCurrent') : t('ctx.mergePick'),
           icon: IC.convert(14),
           action: () => doMergeVolumes(isSplit ? arc.path : null),
         },
         {
-          label: '选择盘符挂载虚拟盘...',
+          label: t('ctx.mountPick'),
           icon: IC.drive(14),
           action: () => openMountPickModal(),
         },
         { sep: true },
-        { label: '逐块校验（BLAKE3 / AEAD）', icon: IC.shield(14), action: () => doVerify() },
-        { label: '归档属性', icon: IC.info(14), action: () => openInfoModal() },
+        { label: t('ctx.verify'), icon: IC.shield(14), action: () => doVerify() },
+        { label: t('ctx.properties'), icon: IC.info(14), action: () => openInfoModal() },
       ],
       'tools'
     );
+  }
+
+  function showLangMenu(anchorBtn) {
+    const r = anchorBtn.getBoundingClientRect();
+    const cur = i18n.currentLocale();
+    const locales = i18n.listLocales();
+    const items = locales.map((loc) => ({
+      label: loc.hasOverride
+        ? `${loc.nativeName} (${loc.code} · ${t('cmd.langCustomTag')})`
+        : `${loc.nativeName} (${loc.code})`,
+      icon: loc.code === cur ? IC.check() : '<span style="display:inline-block;width:12px"></span>',
+      action: () => { i18n.setLocale(loc.code); },
+    }));
+    items.push({ sep: true });
+    items.push({
+      label: t('cmd.langOpenDir'),
+      icon: IC.open(14),
+      action: async () => {
+        try {
+          const dir = await invoke('open_locales_dir');
+          setStatus(t('status.localesDirOpened', { dir }), 'success');
+        } catch (e) {
+          setStatus(parseErr(e).message, 'error');
+        }
+      },
+    });
+    items.push({
+      label: t('cmd.langReload'),
+      icon: IC.convert(14),
+      action: async () => {
+        const list = await i18n.reloadExternal(invoke);
+        setStatus(t('status.langReloaded', { count: list.length }), 'success');
+      },
+    });
+    showMenuAt(r.left, r.bottom + 4, items, 'lang');
   }
 
   function showRowContextMenu(x, y, r) {
@@ -2020,30 +2485,30 @@
 
     const items = [];
     if (r.kind === 'folder') {
-      items.push({ label: '打开文件夹', icon: IC.open(14), action: () => enterDir(r.fullPath) });
+      items.push({ label: t('ctx.openFolder'), icon: IC.open(14), action: () => enterDir(r.fullPath) });
       if (isMizar) {
-        items.push({ label: '提取此文件夹...', icon: IC.extract(14), action: () => { state.selected = new Set([key]); doExtract(true); } });
+        items.push({ label: t('ctx.extractFolder'), icon: IC.extract(14), action: () => { state.selected = new Set([key]); doExtract(true); } });
       }
     } else {
       const e = r.entry;
       const isImg = e.file_kind === 'image';
       const isDoc = ['word', 'excel', 'ppt', 'pdf', 'doc'].includes(e.file_kind);
       if (isDoc || isImg) {
-        items.push({ label: '用本机默认软件打开', icon: IC.ext(14), action: () => doOpenNative(e.path) });
+        items.push({ label: t('ctx.openNative'), icon: IC.ext(14), action: () => doOpenNative(e.path) });
       }
       if (isImg) {
-        items.push({ label: '无痕看图（纯内存）', icon: IC.eye(14), action: () => doPreviewImage(e.path) });
+        items.push({ label: t('ctx.viewImgRam'), icon: IC.eye(14), action: () => doPreviewImage(e.path) });
       }
       if (e.is_text) {
-        items.push({ label: '无痕文本预览', icon: IC.eye(14), action: () => doPreviewText(e.path, null) });
+        items.push({ label: t('ctx.previewTextRam'), icon: IC.eye(14), action: () => doPreviewText(e.path, null) });
       }
-      items.push({ label: '单独提取另存为...', icon: IC.extract(14), action: () => doExtractSingle(e.path) });
+      items.push({ label: t('ctx.extractSingle'), icon: IC.extract(14), action: () => doExtractSingle(e.path) });
     }
 
     if (isMizar) {
       items.push({ sep: true });
       items.push({
-        label: checked ? '取消勾选' : '勾选此项',
+        label: checked ? t('ctx.uncheck') : t('ctx.check'),
         icon: IC.check(),
         action: () => {
           if (checked) state.selected.delete(key);
@@ -2054,7 +2519,7 @@
         },
       });
       items.push({
-        label: '从归档增量移除',
+        label: t('ctx.removeIncremental'),
         icon: IC.trash(14),
         danger: true,
         disabled: !canMutate,
@@ -2069,7 +2534,7 @@
   function renderStatus() {
     const left = document.getElementById('status-left');
     const right = document.getElementById('status-right');
-    left.textContent = state.statusText;
+    left.textContent = state.statusText || t('status.ready');
     left.className = 'status-left' + (state.statusKind === 'success' ? ' success' : state.statusKind === 'error' ? ' error' : '');
 
     if (!state.archive) {
@@ -2077,36 +2542,21 @@
       return;
     }
     const arc = state.archive;
-    const ratio = arc.raw_total > 0 ? ((arc.archive_size / arc.raw_total) * 100).toFixed(1) : '100.0';
-    const selTag = state.selected.size > 0 ? `<span>已选 ${state.selected.size} 项</span><span>·</span>` : '';
-    const idxTag = arc.kind === 'mizar'
-      ? `<span>·</span><span style="color:${arc.has_index ? 'var(--success)' : 'var(--text-muted)'}">索引:${arc.has_index ? '开' : '关'}</span>`
-      : '';
-    const keyTag = arc.is_multi_scope && arc.access_label
-      ? `<span>·</span><span style="color:var(--accent-fg)">钥匙:${esc(arc.access_label)}</span>`
-      : '';
-    const netTag = arc.is_remote && arc.remote_stats
-      ? `<span>·</span><span style="color:var(--accent-fg)">直读省流 ${calcSavedPct(arc.remote_stats)}%</span>`
-      : '';
-    const volTag = (arc.volume_count || 1) > 1
-      ? `<span>·</span><span style="color:var(--accent-fg)">${arc.volume_count} 卷直读</span>`
-      : '';
-    const mntTag = state.mountedDrive
-      ? `<span>·</span><span style="color:var(--success)">虚拟盘 ${esc(state.mountedDrive.drive_root)}</span>`
-      : '';
-    right.innerHTML = `
-      ${selTag}
-      <span>${esc(formatBytes(arc.raw_total))} → ${esc(formatBytes(arc.archive_size))} (${ratio}%)</span>
-      <span>·</span>
-      <span>${esc(arc.tier)}</span>
-      <span>·</span>
-      <span>${esc(arc.encryption)}</span>
-      ${keyTag}
-      ${volTag}
-      ${mntTag}
-      ${netTag}
-      ${idxTag}
-    `;
+    const parts = [];
+    if (state.selected.size > 0) {
+      parts.push(`<span>${esc(t('status.selected', { count: state.selected.size }))}</span>`);
+    }
+    if (arc.is_multi_scope && arc.access_label) {
+      parts.push(`<span style="color:var(--accent-fg)">${esc(t('status.keyTag', { label: arc.access_label }))}</span>`);
+    }
+    if (state.mountedDrive) {
+      parts.push(`<span style="color:var(--success)">${esc(t('status.driveTag', { root: state.mountedDrive.drive_root }))}</span>`);
+    }
+    if (arc.is_remote && arc.remote_stats) {
+      parts.push(`<span style="color:var(--accent-fg)">${esc(t('status.savedTag', { pct: calcSavedPct(arc.remote_stats) }))}</span>`);
+    }
+    parts.push(`<span>Mizar v${esc(state.version)}</span>`);
+    right.innerHTML = parts.join('<span>·</span>');
   }
 
   /* ---------------- Rendering: Modals ---------------- */
@@ -2165,17 +2615,17 @@
 
   function renderPackModal(backdrop, m) {
     const isMulti = m.enableEncrypt && m.encMode === 'multi';
-    const pwPlaceholder = isMulti ? '管理员主密码（解锁全部文件）' : '输入加密密码';
-    const pw2Placeholder = isMulti ? '再次确认管理员主密码' : '再次确认密码';
+    const pwPlaceholder = isMulti ? t('pack.pwMasterPh') : t('pack.pwPh');
+    const pw2Placeholder = isMulti ? t('pack.pwMasterConfirmPh') : t('pack.pwConfirmPh');
 
     const candPathSet = new Set(m.scopeCandidates.map((c) => c.path));
     const scopeKeysHtml = isMulti ? `
       <div class="scope-keys-wrap">
         <div class="summary-row">
-          <span class="field-label" style="margin:0">分域钥匙配置（不同密码解锁不同目录，未授权目录密码学不可见）</span>
-          <button class="btn-std btn-sm" id="pk-add-key">+ 添加分域钥匙</button>
+          <span class="field-label" style="margin:0">${esc(t('pack.scopeHeader'))}</span>
+          <button class="btn-std btn-sm" id="pk-add-key">${esc(t('pack.scopeAddBtn'))}</button>
         </div>
-        ${m.scopeCandidates.length === 0 ? `<div class="scope-hint">提示：先在上方添加文件夹或文件后，即可在此一键勾选目录，或点击按钮弹出资源管理器选择任意深层子文件夹/文件。</div>` : ''}
+        ${m.scopeCandidates.length === 0 ? `<div class="scope-hint">${esc(t('pack.scopeEmptyHint'))}</div>` : ''}
         <div class="scope-keys-list">
           ${m.scopeKeys.map((sk, idx) => {
             const extraScopes = sk.selectedScopes.filter((p) => !candPathSet.has(p));
@@ -2184,34 +2634,34 @@
             <div class="scope-key-card" data-sk-idx="${idx}">
               <div class="field-row">
                 <div class="fluent-input" style="flex:0 0 156px">
-                  <input type="text" data-sk-label="${idx}" value="${esc(sk.label)}" placeholder="角色名（如 财务部）" />
+                  <input type="text" data-sk-label="${idx}" value="${esc(sk.label)}" placeholder="${esc(t('pack.scopeRolePh'))}" />
                 </div>
                 <div class="fluent-input" style="flex:1">
-                  <input type="password" data-sk-pw="${idx}" value="${esc(sk.password)}" placeholder="该角色专属独立密码" />
+                  <input type="password" data-sk-pw="${idx}" value="${esc(sk.password)}" placeholder="${esc(t('pack.scopePwPh'))}" />
                 </div>
-                <button class="btn-ghost btn-sm danger" data-sk-rm="${idx}" ${m.scopeKeys.length <= 1 ? 'disabled' : ''}>删除</button>
+                <button class="btn-ghost btn-sm danger" data-sk-rm="${idx}" ${m.scopeKeys.length <= 1 ? 'disabled' : ''}>${esc(t('common.delete'))}</button>
               </div>
               ${m.scopeCandidates.length > 0 ? `
                 <div>
-                  <div class="scope-chips-label" style="margin-bottom:4px">快捷勾选一级目录 / 文件（支持多选，共享目录零冗余存储）：</div>
+                  <div class="scope-chips-label" style="margin-bottom:4px">${esc(t('pack.scopeQuickLabel'))}</div>
                   <div class="scope-chips">
                     ${m.scopeCandidates.map((cand) => {
                       const sel = sk.selectedScopes.includes(cand.path);
-                      return `<button type="button" class="scope-chip ${sel ? 'selected' : ''}" data-sk-chip="${idx}" data-chip-path="${esc(cand.path)}" title="${esc(cand.path)}">${cand.is_dir ? '📁' : '📄'} ${esc(cand.path)}</button>`;
+                      return `<button type="button" class="scope-chip ${sel ? 'selected' : ''}" data-sk-chip="${idx}" data-chip-path="${esc(cand.path)}" title="${esc(cand.path)}">${fileIcon(cand.is_dir ? 'folder' : 'text', 13)}<span>${esc(cand.path)}</span></button>`;
                     }).join('')}
                   </div>
                 </div>
               ` : ''}
               <div class="field-row" style="flex-wrap:wrap">
-                <button type="button" class="btn-std btn-sm" data-sk-pick-dir="${idx}" ${m.inputs.length === 0 ? 'disabled' : ''} title="打开 Windows 资源管理器选择授权子文件夹（支持 Ctrl 多选）">${IC.open(13)}<span>选择子文件夹...</span></button>
-                <button type="button" class="btn-std btn-sm" data-sk-pick-file="${idx}" ${m.inputs.length === 0 ? 'disabled' : ''} title="打开 Windows 资源管理器选择授权文件（支持 Ctrl 多选）">${IC.append(13)}<span>选择文件...</span></button>
-                ${sk.selectedScopes.length > 0 ? `<button type="button" class="btn-ghost btn-sm" data-sk-clear-scopes="${idx}" style="color:var(--text-muted)">清空已选 (${sk.selectedScopes.length})</button>` : ''}
+                <button type="button" class="btn-std btn-sm" data-sk-pick-dir="${idx}" ${m.inputs.length === 0 ? 'disabled' : ''} title="${esc(t('pack.scopePickDirTip'))}">${IC.open(13)}<span>${esc(t('pack.scopePickDir'))}</span></button>
+                <button type="button" class="btn-std btn-sm" data-sk-pick-file="${idx}" ${m.inputs.length === 0 ? 'disabled' : ''} title="${esc(t('pack.scopePickFileTip'))}">${IC.append(13)}<span>${esc(t('pack.scopePickFile'))}</span></button>
+                ${sk.selectedScopes.length > 0 ? `<button type="button" class="btn-ghost btn-sm" data-sk-clear-scopes="${idx}" style="color:var(--text-muted)">${esc(t('pack.scopeClearSel', { count: sk.selectedScopes.length }))}</button>` : ''}
               </div>
               ${extraScopes.length > 0 ? `
                 <div>
-                  <div class="scope-chips-label" style="margin-bottom:4px">已通过资源管理器选择的深层子目录 / 文件（点击移除）：</div>
+                  <div class="scope-chips-label" style="margin-bottom:4px">${esc(t('pack.scopeExtraLabel'))}</div>
                   <div class="scope-chips">
-                    ${extraScopes.map((p) => `<button type="button" class="scope-chip selected mono" data-sk-rm-scope="${idx}" data-rm-path="${esc(p)}" title="点击移除 ${esc(p)}">${meta[p] === false ? '📄' : '📁'} ${esc(p)} ✕</button>`).join('')}
+                    ${extraScopes.map((p) => `<button type="button" class="scope-chip selected mono" data-sk-rm-scope="${idx}" data-rm-path="${esc(p)}" title="${esc(t('pack.scopeRmTip', { path: p }))}">${fileIcon(meta[p] === false ? 'text' : 'folder', 13)}<span>${esc(p)} ✕</span></button>`).join('')}
                   </div>
                 </div>
               ` : ''}
@@ -2225,26 +2675,26 @@
     backdrop.innerHTML = `
       <div class="modal-dialog ${isMulti ? 'wide' : ''}">
         <div class="modal-header">
-          <div class="modal-title">新建压缩归档</div>
+          <div class="modal-title">${esc(t('pack.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div>
             <div class="summary-row" style="margin-bottom:6px">
-              <span class="field-label" style="margin:0">待压缩文件 / 文件夹</span>
+              <span class="field-label" style="margin:0">${esc(t('pack.inputsLabel'))}</span>
               <div class="field-row">
-                <button class="btn-std btn-sm" id="pk-add-files">+ 添加文件</button>
-                <button class="btn-std btn-sm" id="pk-add-folder">+ 添加文件夹</button>
-                <button class="btn-ghost btn-sm" id="pk-clear" ${m.inputs.length === 0 ? 'disabled' : ''}>清空</button>
+                <button class="btn-std btn-sm" id="pk-add-files">${esc(t('pack.addFiles'))}</button>
+                <button class="btn-std btn-sm" id="pk-add-folder">${esc(t('pack.addFolder'))}</button>
+                <button class="btn-ghost btn-sm" id="pk-clear" ${m.inputs.length === 0 ? 'disabled' : ''}>${esc(t('common.clear'))}</button>
               </div>
             </div>
             <div class="input-list">
               ${m.inputs.length === 0
-                ? `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:12px">尚未添加项目，点击上方按钮添加或直接拖拽到窗口</div>`
+                ? `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:12px">${esc(t('pack.inputsEmpty'))}</div>`
                 : m.inputs.map((p, i) => `
                   <div class="input-list-item">
                     <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p)}">${esc(p)}</span>
-                    <button class="btn-ghost btn-sm" data-pk-rm="${i}" style="height:22px">移除</button>
+                    <button class="btn-ghost btn-sm" data-pk-rm="${i}" style="height:22px">${esc(t('common.remove'))}</button>
                   </div>
                 `).join('')
               }
@@ -2252,58 +2702,58 @@
           </div>
 
           <div>
-            <label class="field-label">输出压缩包路径</label>
+            <label class="field-label">${esc(t('pack.outputLabel'))}</label>
             <div class="field-row">
               <div class="fluent-input" style="flex:1">
-                <input type="text" id="pk-out" value="${esc(m.outputPath)}" placeholder="例如 D:\\Backup\\archive.mzb" />
+                <input type="text" id="pk-out" value="${esc(m.outputPath)}" placeholder="${esc(t('pack.outputPlaceholder'))}" />
               </div>
-              <button class="btn-std" id="pk-browse">浏览...</button>
+              <button class="btn-std" id="pk-browse">${esc(t('common.browse'))}</button>
             </div>
           </div>
 
           <div>
-            <label class="field-label">压缩挡位（专属格式）</label>
+            <label class="field-label">${esc(t('pack.tierLabel'))}</label>
             <div class="tier-grid">
               <button class="tier-card ${m.tier === 'fast' ? 'selected' : ''}" data-pk-tier="fast">
-                <div class="tier-card-title">极速 .mzf</div>
-                <div class="tier-card-sub">LZ4 · 超高速瞬压</div>
+                <div class="tier-card-title">${esc(t('pack.tierFastTitle'))}</div>
+                <div class="tier-card-sub">${esc(t('pack.tierFastSub'))}</div>
               </button>
               <button class="tier-card ${m.tier === 'balanced' ? 'selected' : ''}" data-pk-tier="balanced">
-                <div class="tier-card-title">均衡 .mzb</div>
-                <div class="tier-card-sub">Zstd · 默认推荐</div>
+                <div class="tier-card-title">${esc(t('pack.tierBalTitle'))}</div>
+                <div class="tier-card-sub">${esc(t('pack.tierBalSub'))}</div>
               </button>
               <button class="tier-card ${m.tier === 'extreme' ? 'selected' : ''}" data-pk-tier="extreme">
-                <div class="tier-card-title">极限 .mzx</div>
-                <div class="tier-card-sub">LZMA2 · 超小体积</div>
+                <div class="tier-card-title">${esc(t('pack.tierExtTitle'))}</div>
+                <div class="tier-card-sub">${esc(t('pack.tierExtSub'))}</div>
               </button>
             </div>
           </div>
 
           <div>
-            <label class="field-label">智能分卷（可选，切分为 .part001.mzb 等且每卷保留专属图标、免合并直读）</label>
+            <label class="field-label">${esc(t('pack.splitLabel'))}</label>
             <div class="field-row">
               <select class="select-std" id="pk-split-preset" style="height:32px;flex:1">
-                <option value="" ${m.splitPreset === '' ? 'selected' : ''}>不分卷（生成单个压缩包）</option>
-                <option value="50M" ${m.splitPreset === '50M' ? 'selected' : ''}>50 MiB / 卷 · 邮箱附件</option>
-                <option value="190M" ${m.splitPreset === '190M' ? 'selected' : ''}>190 MiB / 卷 · 微信 / 聊天传输</option>
-                <option value="1900M" ${m.splitPreset === '1900M' ? 'selected' : ''}>1.9 GiB / 卷 · GitHub Release</option>
-                <option value="3900M" ${m.splitPreset === '3900M' ? 'selected' : ''}>3.9 GiB / 卷 · FAT32 U 盘</option>
-                <option value="custom" ${m.splitPreset === 'custom' ? 'selected' : ''}>自定义单卷大小...</option>
+                <option value="" ${m.splitPreset === '' ? 'selected' : ''}>${esc(t('pack.splitNone'))}</option>
+                <option value="50M" ${m.splitPreset === '50M' ? 'selected' : ''}>${esc(t('pack.split50M'))}</option>
+                <option value="190M" ${m.splitPreset === '190M' ? 'selected' : ''}>${esc(t('pack.split190M'))}</option>
+                <option value="1900M" ${m.splitPreset === '1900M' ? 'selected' : ''}>${esc(t('pack.split1900M'))}</option>
+                <option value="3900M" ${m.splitPreset === '3900M' ? 'selected' : ''}>${esc(t('pack.split3900M'))}</option>
+                <option value="custom" ${m.splitPreset === 'custom' ? 'selected' : ''}>${esc(t('pack.splitCustom'))}</option>
               </select>
-              ${m.splitPreset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="pk-split-custom" value="${esc(m.splitCustom)}" placeholder="如 100M / 500M / 1.5G" /></div>` : ''}
+              ${m.splitPreset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="pk-split-custom" value="${esc(m.splitCustom)}" placeholder="${esc(t('pack.splitCustomPh'))}" /></div>` : ''}
             </div>
           </div>
 
           <div class="field-box">
             <label class="check-line">
               <input type="checkbox" id="pk-enc" ${m.enableEncrypt ? 'checked' : ''} />
-              <strong>启用加密保护（Argon2id + XChaCha20-Poly1305）</strong>
+              <strong>${esc(t('pack.enableEncrypt'))}</strong>
             </label>
             ${m.enableEncrypt ? `
               <div class="field-row" style="gap:14px;flex-wrap:wrap">
-                <label class="check-line"><input type="radio" name="encmode" id="pk-stealth" ${m.encMode === 'stealth' ? 'checked' : ''} />隐身加密（加密文件名）</label>
-                <label class="check-line"><input type="radio" name="encmode" id="pk-content" ${m.encMode === 'content' ? 'checked' : ''} />仅加密内容（列表可见）</label>
-                <label class="check-line"><input type="radio" name="encmode" id="pk-multi" ${m.encMode === 'multi' ? 'checked' : ''} />多密码分权限（一包多钥匙）</label>
+                <label class="check-line"><input type="radio" name="encmode" id="pk-stealth" ${m.encMode === 'stealth' ? 'checked' : ''} />${esc(t('pack.modeStealth'))}</label>
+                <label class="check-line"><input type="radio" name="encmode" id="pk-content" ${m.encMode === 'content' ? 'checked' : ''} />${esc(t('pack.modeContent'))}</label>
+                <label class="check-line"><input type="radio" name="encmode" id="pk-multi" ${m.encMode === 'multi' ? 'checked' : ''} />${esc(t('pack.modeMulti'))}</label>
               </div>
               <div class="field-row">
                 <div class="fluent-input" style="flex:1"><input type="password" id="pk-pw" value="${esc(m.password)}" placeholder="${esc(pwPlaceholder)}" /></div>
@@ -2312,26 +2762,26 @@
               ${scopeKeysHtml}
               <label class="check-line">
                 <input type="checkbox" id="pk-kdf-high" ${m.kdfHigh ? 'checked' : ''} />
-                <span>高强度 Argon2id（256 MiB 抗暴力破解，解锁需约 0.5 秒）</span>
+                <span>${esc(t('pack.kdfHigh'))}</span>
               </label>
             ` : ''}
             <label class="check-line">
               <input type="checkbox" id="pk-idx" ${m.buildIndex ? 'checked' : ''} />
-              <span>默认开启免解压全文检索索引（支持纯文本 + Word / Excel / PPT / PDF）</span>
+              <span>${esc(t('pack.buildIndex'))}</span>
             </label>
           </div>
 
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
           ${m.lastCreated ? `
             <div class="alert-ok">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">打包完成：${esc(m.lastCreated)}</span>
-              <button class="btn-primary btn-sm" id="pk-open-created">立即打开</button>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t('pack.doneBanner', { path: m.lastCreated }))}</span>
+              <button class="btn-primary btn-sm" id="pk-open-created">${esc(t('pack.openCreated'))}</button>
             </div>
           ` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">关闭</button>
-          <button class="btn-primary" id="pk-submit">${IC.newPack(14)}<span>开始压缩</span></button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.close'))}</button>
+          <button class="btn-primary" id="pk-submit">${IC.newPack(14)}<span>${esc(t('pack.submit'))}</span></button>
         </div>
       </div>
     `;
@@ -2395,7 +2845,7 @@
     backdrop.querySelector('#pk-multi')?.addEventListener('change', async () => {
       m.encMode = 'multi';
       if (m.scopeKeys.length === 0) {
-        m.scopeKeys.push({ label: '外部成员', password: '', selectedScopes: [], scopeMeta: {} });
+        m.scopeKeys.push({ label: t('pack.defaultRoleExternal'), password: '', selectedScopes: [], scopeMeta: {} });
       }
       if (m.inputs.length > 0 && m.scopeCandidates.length === 0) {
         await refreshPackScopeCandidates(m);
@@ -2404,12 +2854,12 @@
     });
     backdrop.querySelector('#pk-add-key')?.addEventListener('click', () => {
       if (m.scopeKeys.length >= 63) {
-        m.errorMsg = '单份归档最多支持 63 把分域钥匙（含管理员主密码共 64 把）';
+        m.errorMsg = t('pack.errMaxKeys');
         renderModal();
         return;
       }
       m.scopeKeys.push({
-        label: `部门钥匙 ${m.scopeKeys.length + 1}`,
+        label: t('pack.defaultRoleDept', { num: m.scopeKeys.length + 1 }),
         password: '',
         selectedScopes: [],
         scopeMeta: {},
@@ -2435,7 +2885,7 @@
           sk.scopeMeta[item.path] = !!item.is_dir;
         }
         if (res.ignored_outside > 0) {
-          m.errorMsg = `已忽略 ${res.ignored_outside} 项不在上方「待压缩文件 / 文件夹」范围内的路径；请先在上方添加对应根目录后再选择。`;
+          m.errorMsg = t('pack.errIgnoredOutside', { count: res.ignored_outside });
         } else {
           m.errorMsg = null;
         }
@@ -2503,28 +2953,28 @@
       doOpenArchive(p, pw);
     });
     backdrop.querySelector('#pk-submit')?.addEventListener('click', async () => {
-      if (m.inputs.length === 0) { m.errorMsg = '请先添加至少一个文件或文件夹'; renderModal(); return; }
-      if (!m.outputPath.trim()) { m.errorMsg = '请指定输出压缩包路径'; renderModal(); return; }
+      if (m.inputs.length === 0) { m.errorMsg = t('pack.errNoInputs'); renderModal(); return; }
+      if (!m.outputPath.trim()) { m.errorMsg = t('pack.errNoOutput'); renderModal(); return; }
       let builtScopeKeys = [];
       if (m.enableEncrypt) {
         if (!m.password) {
-          m.errorMsg = m.encMode === 'multi' ? '请输入管理员主密码' : '启用加密时密码不能为空';
+          m.errorMsg = m.encMode === 'multi' ? t('pack.errNoMasterPw') : t('pack.errNoPw');
           renderModal();
           return;
         }
-        if (m.password !== m.passwordConfirm) { m.errorMsg = '两次输入的密码不一致'; renderModal(); return; }
+        if (m.password !== m.passwordConfirm) { m.errorMsg = t('pack.errPwMismatch'); renderModal(); return; }
         if (m.encMode === 'multi') {
-          if (m.scopeKeys.length === 0) { m.errorMsg = '多密码分权限模式至少需要添加 1 把分域钥匙'; renderModal(); return; }
+          if (m.scopeKeys.length === 0) { m.errorMsg = t('pack.errNoScopeKeys'); renderModal(); return; }
           const seenPw = new Set([m.password]);
           for (let i = 0; i < m.scopeKeys.length; i++) {
             const sk = m.scopeKeys[i];
-            const name = sk.label.trim() || `分域钥匙 #${i + 1}`;
-            if (!sk.password) { m.errorMsg = `「${name}」的专属密码不能为空`; renderModal(); return; }
-            if (seenPw.has(sk.password)) { m.errorMsg = `「${name}」的密码与主密码或其他钥匙重复，请分别设置独立密码`; renderModal(); return; }
+            const name = sk.label.trim() || t('pack.defaultRoleDept', { num: i + 1 });
+            if (!sk.password) { m.errorMsg = t('pack.errKeyNoPw', { name }); renderModal(); return; }
+            if (seenPw.has(sk.password)) { m.errorMsg = t('pack.errKeyDupPw', { name }); renderModal(); return; }
             seenPw.add(sk.password);
             const scopes = Array.from(new Set(sk.selectedScopes));
             if (scopes.length === 0) {
-              m.errorMsg = `请为「${name}」勾选或通过资源管理器选择至少一个授权文件夹 / 文件`;
+              m.errorMsg = t('pack.errKeyNoScopes', { name });
               renderModal();
               return;
             }
@@ -2534,14 +2984,14 @@
       }
       const splitSize = m.splitPreset === 'custom' ? m.splitCustom.trim() : m.splitPreset;
       if (m.splitPreset === 'custom' && !splitSize) {
-        m.errorMsg = '请输入自定义单卷大小（例如 100M、500M、1.5G）';
+        m.errorMsg = t('pack.errCustomSplit');
         renderModal();
         return;
       }
       m.errorMsg = null;
       m.lastCreated = null;
       state.busy = true;
-      showProgressModal(m.enableEncrypt && m.encMode === 'multi' ? '正在构建多权限加密域并并行压缩' : '正在多核并行压缩打包');
+      showProgressModal(m.enableEncrypt && m.encMode === 'multi' ? t('prog.packMulti') : t('prog.pack'));
       try {
         const stats = await invoke('pack_archive', {
           req: {
@@ -2561,12 +3011,19 @@
         m.lastCreated = stats.output_path;
         const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
         setStatus(
-          `打包完成：${stats.output_path}（${formatBytes(stats.raw_bytes)} → ${formatBytes(stats.archive_bytes)}，${ratio}% · 去重 ${stats.deduplicated_refs} 块 · ${stats.elapsed_ms} ms）`,
+          t('status.packDone', {
+            path: stats.output_path,
+            raw: formatBytes(stats.raw_bytes),
+            arc: formatBytes(stats.archive_bytes),
+            ratio,
+            dedup: stats.deduplicated_refs,
+            ms: stats.elapsed_ms,
+          }),
           'success'
         );
       } catch (e) {
         m.errorMsg = parseErr(e).message;
-        setStatus(`打包失败：${m.errorMsg}`, 'error');
+        setStatus(t('status.packFailed', { msg: m.errorMsg }), 'error');
       } finally {
         state.busy = false;
         hideProgressModal();
@@ -2579,62 +3036,60 @@
     backdrop.innerHTML = `
       <div class="modal-dialog">
         <div class="modal-header">
-          <div class="modal-title">打开网络归档（HTTP / NAS / WebDAV 免全量下载直读）</div>
+          <div class="modal-title">${esc(t('remote.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div>
-            <label class="field-label">归档直链 URL（支持 .mzf / .mzb / .mzx）</label>
+            <label class="field-label">${esc(t('remote.urlLabel'))}</label>
             <div class="fluent-input">
-              <input type="text" id="rm-url" value="${esc(m.url)}" placeholder="例如 https://nas.example.com/archive.mzb 或 http://127.0.0.1:8765/demo.mzb" />
+              <input type="text" id="rm-url" value="${esc(m.url)}" placeholder="${esc(t('remote.urlPh'))}" />
             </div>
           </div>
 
           <div class="field-box">
-            <label class="field-label" style="margin:0">服务器访问鉴权（私有 NAS / WebDAV / 对象存储可选）</label>
+            <label class="field-label" style="margin:0">${esc(t('remote.authLabel'))}</label>
             <div class="field-row" style="gap:14px;flex-wrap:wrap">
-              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-none" ${m.authMode === 'none' ? 'checked' : ''} />公开直链 / 预签名 URL</label>
-              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-basic" ${m.authMode === 'basic' ? 'checked' : ''} />账号密码 (WebDAV / Basic)</label>
-              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-bearer" ${m.authMode === 'bearer' ? 'checked' : ''} />Bearer Token</label>
+              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-none" ${m.authMode === 'none' ? 'checked' : ''} />${esc(t('remote.authNone'))}</label>
+              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-basic" ${m.authMode === 'basic' ? 'checked' : ''} />${esc(t('remote.authBasic'))}</label>
+              <label class="check-line"><input type="radio" name="rmauth" id="rm-auth-bearer" ${m.authMode === 'bearer' ? 'checked' : ''} />${esc(t('remote.authBearer'))}</label>
             </div>
             ${m.authMode === 'basic' ? `
               <div class="field-row">
-                <div class="fluent-input" style="flex:1"><input type="text" id="rm-user" value="${esc(m.httpUser)}" placeholder="用户名" /></div>
-                <div class="fluent-input" style="flex:1"><input type="password" id="rm-pass" value="${esc(m.httpPass)}" placeholder="密码" /></div>
+                <div class="fluent-input" style="flex:1"><input type="text" id="rm-user" value="${esc(m.httpUser)}" placeholder="${esc(t('remote.userPh'))}" /></div>
+                <div class="fluent-input" style="flex:1"><input type="password" id="rm-pass" value="${esc(m.httpPass)}" placeholder="${esc(t('remote.passPh'))}" /></div>
               </div>
             ` : ''}
             ${m.authMode === 'bearer' ? `
-              <div class="fluent-input"><input type="password" id="rm-token" value="${esc(m.httpToken)}" placeholder="粘贴 Bearer Token" /></div>
+              <div class="fluent-input"><input type="password" id="rm-token" value="${esc(m.httpToken)}" placeholder="${esc(t('remote.tokenPh'))}" /></div>
             ` : ''}
           </div>
 
           <div class="field-row">
             <div style="flex:1">
-              <label class="field-label">归档解密密码（可选）</label>
-              <div class="fluent-input"><input type="password" id="rm-arc-pw" value="${esc(m.password)}" placeholder="加密包或多密码分权限钥匙（留空也可连接后输入）" /></div>
+              <label class="field-label">${esc(t('remote.arcPwLabel'))}</label>
+              <div class="fluent-input"><input type="password" id="rm-arc-pw" value="${esc(m.password)}" placeholder="${esc(t('remote.arcPwPh'))}" /></div>
             </div>
             <div style="flex:1">
-              <label class="field-label">代理地址（可选，留空自动跟随系统代理）</label>
-              <div class="fluent-input"><input type="text" id="rm-proxy" value="${esc(m.proxy)}" placeholder="留空自动读取系统代理（局域网/localhost 自动直连）" /></div>
+              <label class="field-label">${esc(t('remote.proxyLabel'))}</label>
+              <div class="fluent-input"><input type="text" id="rm-proxy" value="${esc(m.proxy)}" placeholder="${esc(t('remote.proxyPh'))}" /></div>
             </div>
           </div>
 
-          <div class="scope-hint">
-            提示：本机没有 NAS 也可一键实测——在终端运行 <span class="mono">mizar serve &lt;归档目录或文件&gt;</span>，再将输出的地址（如 <span class="mono">http://127.0.0.1:8765/demo.mzb</span>）粘贴到上方即可实时观察节省了多少流量。
-          </div>
+          <div class="scope-hint">${esc(t('remote.tip'))}</div>
 
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">取消</button>
-          <button class="btn-primary" id="rm-submit">${IC.globe(14)}<span>直读打开</span></button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn-primary" id="rm-submit">${IC.globe(14)}<span>${esc(t('remote.submit'))}</span></button>
         </div>
       </div>
     `;
 
     const close = () => { state.modal = null; renderModal(); };
     const submit = () => {
-      if (!m.url.trim()) { m.errorMsg = '请输入 http:// 或 https:// 归档直链 URL'; renderModal(); return; }
+      if (!m.url.trim()) { m.errorMsg = t('remote.errNoUrl'); renderModal(); return; }
       m.errorMsg = null;
       doOpenRemote({
         url: m.url.trim(),
@@ -2667,29 +3122,29 @@
     backdrop.innerHTML = `
       <div class="modal-dialog compact">
         <div class="modal-header">
-          <div class="modal-title">${esc(m.title || '输入密码解锁归档')}</div>
+          <div class="modal-title">${esc(m.title || t('pw.titleDefault'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div style="font-size:12.5px;color:var(--text-secondary)">
-            目标归档：<span class="mono" style="color:var(--text-primary)">${esc(name)}</span>
+            ${esc(t('pw.targetArchive'))} <span class="mono" style="color:var(--text-primary)">${esc(name)}</span>
           </div>
           ${m.hint ? `<div class="scope-hint">${esc(m.hint)}</div>` : ''}
           <div class="fluent-input">
-            <input type="${m.showPassword ? 'text' : 'password'}" id="pw-input" value="${esc(m.password)}" placeholder="请输入归档密码或分域钥匙密码（回车确认）" />
-            <button class="btn-ghost btn-sm" id="pw-toggle" style="height:24px">${m.showPassword ? '隐藏' : '显示'}</button>
+            <input type="${m.showPassword ? 'text' : 'password'}" id="pw-input" value="${esc(m.password)}" placeholder="${esc(t('pw.placeholder'))}" />
+            <button class="btn-ghost btn-sm" id="pw-toggle" style="height:24px">${esc(m.showPassword ? t('common.hide') : t('common.show'))}</button>
           </div>
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">取消</button>
-          <button class="btn-primary" id="pw-submit">解锁</button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn-primary" id="pw-submit">${esc(t('pw.submit'))}</button>
         </div>
       </div>
     `;
     const close = () => { state.modal = null; renderModal(); };
     const submit = () => {
-      if (!m.password) { m.errorMsg = '密码不能为空'; renderModal(); return; }
+      if (!m.password) { m.errorMsg = t('pw.errEmpty'); renderModal(); return; }
       const pw = m.password;
       if (m.mode === 'quick_extract') {
         doQuickExtract(m.targetPath, m.toSubfolder, pw);
@@ -2719,13 +3174,13 @@
         <div class="modal-header">
           <div class="modal-title mono">${esc(d.path)}</div>
           <div class="field-row">
-            <button class="btn-std btn-sm" id="tp-extract">${IC.extract(13)}<span>单独提取</span></button>
+            <button class="btn-std btn-sm" id="tp-extract">${IC.extract(13)}<span>${esc(t('textPreview.extractSingle'))}</span></button>
             <button class="btn-ghost btn-icon" id="m-close">✕</button>
           </div>
         </div>
         <div class="modal-body" style="gap:8px">
           <div style="font-size:12px;color:var(--text-muted)">
-            纯内存无痕解密预览（不写临时文件）· ${d.lines.length} 行 · 完整大小 ${esc(formatBytes(d.total_size))}${d.truncated ? ' · 仅按需读取前 512 KiB' : ''}
+            ${esc(t('textPreview.meta', { lines: d.lines.length, size: formatBytes(d.total_size), trunc: d.truncated ? t('textPreview.truncated') : '' }))}
           </div>
           <div class="code-viewer mono" id="code-viewer">
             ${d.lines.map((line, idx) => {
@@ -2749,7 +3204,7 @@
     const idx = m.siblings.indexOf(d.path);
     const hasPrev = idx > 0;
     const hasNext = idx >= 0 && idx < m.siblings.length - 1;
-    const zoomLabel = m.zoom <= 0 ? '适应窗口' : `${Math.round(m.zoom * 100)}%`;
+    const zoomLabel = m.zoom <= 0 ? t('imgPreview.fit') : `${Math.round(m.zoom * 100)}%`;
     const imgStyle = m.zoom > 0
       ? `width:${Math.round(d.width * m.zoom)}px;height:${Math.round(d.height * m.zoom)}px;max-width:none;max-height:none;`
       : '';
@@ -2766,17 +3221,17 @@
         <div class="modal-body" style="gap:10px">
           <div class="summary-row" style="flex-wrap:wrap">
             <div class="field-row">
-              <button class="btn-std btn-sm" id="im-prev" ${!hasPrev ? 'disabled' : ''}>← 上一张</button>
-              <button class="btn-std btn-sm" id="im-next" ${!hasNext ? 'disabled' : ''}>下一张 →</button>
+              <button class="btn-std btn-sm" id="im-prev" ${!hasPrev ? 'disabled' : ''}>${esc(t('imgPreview.prev'))}</button>
+              <button class="btn-std btn-sm" id="im-next" ${!hasNext ? 'disabled' : ''}>${esc(t('imgPreview.next'))}</button>
               ${idx >= 0 ? `<span class="mono" style="font-size:12px;color:var(--text-muted)">${idx + 1} / ${m.siblings.length}</span>` : ''}
             </div>
             <div class="field-row">
               <button class="btn-std btn-sm" id="im-zout">-</button>
-              <button class="btn-std btn-sm mono" id="im-zfit">${zoomLabel}</button>
+              <button class="btn-std btn-sm mono" id="im-zfit">${esc(zoomLabel)}</button>
               <button class="btn-std btn-sm" id="im-zin">+</button>
               <span class="cmd-divider" style="height:16px"></span>
-              <button class="btn-std btn-sm" id="im-native">${IC.ext(13)}<span>本机看图</span></button>
-              <button class="btn-std btn-sm" id="im-extract">${IC.extract(13)}<span>提取</span></button>
+              <button class="btn-std btn-sm" id="im-native">${IC.ext(13)}<span>${esc(t('imgPreview.openNative'))}</span></button>
+              <button class="btn-std btn-sm" id="im-extract">${IC.extract(13)}<span>${esc(t('common.extract'))}</span></button>
             </div>
           </div>
           <div class="image-stage" id="im-stage">
@@ -2809,16 +3264,30 @@
     const isRemote = !!(state.archive && state.archive.is_remote);
     const isSplit = !!(state.archive && (state.archive.volume_count || 1) > 1);
     const noCompact = isMulti || isRemote || isSplit;
+    const descText = isRemote
+      ? t('history.descRemote', { count: maxV })
+      : isSplit
+        ? t('history.descSplit', { count: maxV })
+        : isMulti
+          ? t('history.descMulti')
+          : t('history.descNormal', { count: maxV });
+    const compactTip = isRemote
+      ? t('history.compactTipRemote')
+      : isSplit
+        ? t('history.compactTipSplit')
+        : isMulti
+          ? t('history.compactTipMulti')
+          : t('history.compactTipNormal');
     backdrop.innerHTML = `
       <div class="modal-dialog wide">
         <div class="modal-header">
-          <div class="modal-title">历史快照与跨版本 Diff</div>
+          <div class="modal-title">${esc(t('history.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div class="summary-row">
-            <span style="color:var(--text-secondary);font-size:12.5px">${isRemote ? `共 ${maxV} 个快照（网络直读只读视图，支持远程时间旅行与跨版本 Diff）` : isSplit ? `共 ${maxV} 个快照（分卷直读只读视图，合卷后可整理瘦身）` : isMulti ? '多密码分权限归档为单快照安全容器（不支持尾部改写或跨版本重排）' : `共 ${maxV} 个不可变历史快照（尾部增量追加/移除，历史版本随时可回溯）`}</span>
-            <button class="btn-std btn-sm" id="hist-compact" ${noCompact ? 'disabled' : ''} title="${isRemote ? '网络直读归档不支持远程瘦身重排' : isSplit ? '分卷归档请先合并为单包后再整理瘦身' : isMulti ? '多密码分权限归档暂不支持整理重排' : '清理已删除文件的死块与旧快照，物理缩小归档体积'}">整理瘦身（释放空间）</button>
+            <span style="color:var(--text-secondary);font-size:12.5px">${esc(descText)}</span>
+            <button class="btn-std btn-sm" id="hist-compact" ${noCompact ? 'disabled' : ''} title="${esc(compactTip)}">${esc(t('history.compactBtn'))}</button>
           </div>
 
           <div class="snap-list">
@@ -2828,11 +3297,11 @@
                 <div class="snap-row">
                   <div class="field-row">
                     <span class="mono" style="font-weight:600;color:${cur ? 'var(--success)' : 'var(--text-primary)'}">${cur ? '● ' : '  '}v${s.version}</span>
-                    <span class="mono" style="color:var(--text-secondary)">${s.file_count} 文件 · ${esc(formatBytes(s.raw_bytes))} · ${s.chunk_count} 块</span>
+                    <span class="mono" style="color:var(--text-secondary)">${esc(t('history.snapRowMeta', { files: s.file_count, size: formatBytes(s.raw_bytes), chunks: s.chunk_count }))}</span>
                   </div>
                   ${cur
-                    ? `<span style="font-size:12px;color:var(--success);font-weight:500">当前浏览中</span>`
-                    : `<button class="btn-std btn-sm" data-switch-ver="${s.version}">切换到此版本</button>`
+                    ? `<span style="font-size:12px;color:var(--success);font-weight:500">${esc(t('history.active'))}</span>`
+                    : `<button class="btn-std btn-sm" data-switch-ver="${s.version}">${esc(t('history.switchTo'))}</button>`
                   }
                 </div>
               `;
@@ -2841,7 +3310,7 @@
 
           ${maxV >= 2 ? `
             <div class="field-row">
-              <strong>版本差异对比：</strong>
+              <strong>${esc(t('history.diffLabel'))}</strong>
               <select class="select-std mono" id="diff-from">
                 ${m.snapshots.map((s) => `<option value="${s.version}" ${s.version === m.diffFrom ? 'selected' : ''}>v${s.version}</option>`).join('')}
               </select>
@@ -2849,20 +3318,20 @@
               <select class="select-std mono" id="diff-to">
                 ${m.snapshots.map((s) => `<option value="${s.version}" ${s.version === m.diffTo ? 'selected' : ''}>v${s.version}</option>`).join('')}
               </select>
-              <span style="color:var(--text-muted);font-size:12px">共 ${m.diffs.length} 处变更</span>
+              <span style="color:var(--text-muted);font-size:12px">${esc(t('history.diffCount', { count: m.diffs.length }))}</span>
             </div>
             <div class="diff-list">
               ${m.diffs.length === 0
-                ? `<div style="padding:18px;text-align:center;color:var(--text-muted);font-size:12.5px">这两个版本之间文件完全一致</div>`
+                ? `<div style="padding:18px;text-align:center;color:var(--text-muted);font-size:12.5px">${esc(t('history.diffIdentical'))}</div>`
                 : m.diffs.map((d) => {
-                  const tag = d.kind === 'added' ? '+ 新增' : d.kind === 'modified' ? '~ 修改' : '- 删除';
+                  const tag = d.kind === 'added' ? t('history.diffAdded') : d.kind === 'modified' ? t('history.diffModified') : t('history.diffRemoved');
                   const sz = d.kind === 'modified'
                     ? `${formatBytes(d.old_size || 0)} → ${formatBytes(d.new_size || 0)}`
                     : formatBytes((d.kind === 'removed' ? d.old_size : d.new_size) || 0);
                   return `
                     <div class="diff-row">
                       <div class="field-row" style="min-width:0">
-                        <span class="diff-tag ${d.kind}">${tag}</span>
+                        <span class="diff-tag ${d.kind}">${esc(tag)}</span>
                         <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.path)}</span>
                       </div>
                       <span class="mono" style="color:var(--text-muted);flex-shrink:0">${esc(sz)}</span>
@@ -2871,12 +3340,12 @@
                 }).join('')
               }
             </div>
-          ` : `<div style="color:var(--text-muted);font-size:12.5px">当前仅有 1 个快照（v1）。使用工具栏「追加」或「移除」后，即可在此对比版本变化、回溯旧版本或整理瘦身。</div>`}
+          ` : `<div style="color:var(--text-muted);font-size:12.5px">${esc(t('history.singleHint'))}</div>`}
 
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">关闭</button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.close'))}</button>
         </div>
       </div>
     `;
@@ -2897,8 +3366,8 @@
           m.activeVersion = ver;
           setStatus(
             ver === state.archive.total_snapshots
-              ? `已切回最新快照 v${ver}`
-              : `已切换到历史只读快照 v${ver}（支持浏览、搜索与回溯提取）`,
+              ? t('status.switchLatest', { ver })
+              : t('status.switchHistory', { ver }),
             'success'
           );
           renderAll();
@@ -2924,7 +3393,7 @@
     backdrop.querySelector('#hist-compact')?.addEventListener('click', async () => {
       state.modal = null;
       state.busy = true;
-      showProgressModal('正在整理瘦身并回收废弃空间');
+      showProgressModal(t('prog.compact'));
       try {
         const res = await invoke('compact_archive');
         state.archive = res.archive;
@@ -2932,15 +3401,23 @@
         state.selected.clear();
         state.searchReport = null;
         setStatus(
-          `整理瘦身完成：${formatBytes(res.old_archive_bytes)} → ${formatBytes(res.new_archive_bytes)}（释放 ${formatBytes(res.bytes_reclaimed)} · 直拷 ${res.chunks_kept_raw} / 重排 ${res.chunks_repacked} / 回收 ${res.chunks_dropped} 死块 · ${res.elapsed_ms} ms）`,
+          t('status.compactDone', {
+            oldSize: formatBytes(res.old_archive_bytes),
+            newSize: formatBytes(res.new_archive_bytes),
+            reclaimed: formatBytes(res.bytes_reclaimed),
+            kept: res.chunks_kept_raw,
+            repacked: res.chunks_repacked,
+            dropped: res.chunks_dropped,
+            ms: res.elapsed_ms,
+          }),
           'success'
         );
       } catch (e) {
         const err = parseErr(e);
         if (err.code === 'PASSWORD_REQUIRED') {
-          openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: '此归档已加密，请先输入密码解锁后再整理瘦身' });
+          openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errCompact') });
         }
-        setStatus(`整理瘦身失败：${err.message}`, 'error');
+        setStatus(t('status.compactFailed', { msg: err.message }), 'error');
       } finally {
         state.busy = false;
         hideProgressModal();
@@ -2955,32 +3432,32 @@
     backdrop.innerHTML = `
       <div class="modal-dialog compact">
         <div class="modal-header">
-          <div class="modal-title">归档属性</div>
+          <div class="modal-title">${esc(t('info.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div class="info-grid">
-            <div class="info-k">文件名</div><div class="info-v">${esc(info.name)}</div>
-            <div class="info-k">${info.is_remote ? '网络地址' : '完整路径'}</div><div class="info-v mono">${esc(info.path)}</div>
-            ${info.is_remote && info.remote_stats ? `<div class="info-k">网络直读统计</div><div class="info-v mono">仅下载 ${esc(formatBytes(info.remote_stats.bytes_downloaded))} / ${esc(formatBytes(info.remote_stats.total_size))}（节省 ${calcSavedPct(info.remote_stats)}% · ${info.remote_stats.requests} 次请求 · 缓存命中 ${info.remote_stats.cache_hits} 次）</div>` : ''}
-            <div class="info-k">格式与挡位</div><div class="info-v">${esc(info.tier)}</div>
-            ${(info.volume_count || 1) > 1 ? `<div class="info-k">分卷状态</div><div class="info-v mono">共 ${info.volume_count} 卷（免合并直读）</div>` : ''}
-            ${info.mounted_drive ? `<div class="info-k">虚拟盘挂载</div><div class="info-v mono" style="color:var(--success)">${esc(info.mounted_drive)}（只读按需解密）</div>` : ''}
-            <div class="info-k">加密保护</div><div class="info-v">${esc(info.encryption)}</div>
+            <div class="info-k">${esc(t('info.fileName'))}</div><div class="info-v">${esc(info.name)}</div>
+            <div class="info-k">${esc(info.is_remote ? t('info.remoteUrl') : t('info.fullPath'))}</div><div class="info-v mono">${esc(info.path)}</div>
+            ${info.is_remote && info.remote_stats ? `<div class="info-k">${esc(t('info.remoteStats'))}</div><div class="info-v mono">${esc(t('info.remoteStatsVal', { downloaded: formatBytes(info.remote_stats.bytes_downloaded), total: formatBytes(info.remote_stats.total_size), pct: calcSavedPct(info.remote_stats), requests: info.remote_stats.requests, cacheHits: info.remote_stats.cache_hits }))}</div>` : ''}
+            <div class="info-k">${esc(t('info.formatTier'))}</div><div class="info-v">${esc(formatTier(info))}</div>
+            ${(info.volume_count || 1) > 1 ? `<div class="info-k">${esc(t('info.volumes'))}</div><div class="info-v mono">${esc(t('info.volumesVal', { count: info.volume_count }))}</div>` : ''}
+            ${info.mounted_drive ? `<div class="info-k">${esc(t('info.mountedDrive'))}</div><div class="info-v mono" style="color:var(--success)">${esc(t('info.mountedDriveVal', { root: info.mounted_drive }))}</div>` : ''}
+            <div class="info-k">${esc(t('info.encryption'))}</div><div class="info-v">${esc(formatEncryption(info))}</div>
             ${info.is_multi_scope && info.access_label ? `
-              <div class="info-k">当前钥匙</div><div class="info-v">${esc(info.access_label)}（${info.access_is_master ? '管理员主密钥 · 全部权限' : '受限分域钥匙'}）</div>
-              <div class="info-k">授权范围</div><div class="info-v mono">${esc((info.access_scopes || []).join(', ') || '*')}</div>
+              <div class="info-k">${esc(t('info.activeKey'))}</div><div class="info-v">${esc(info.access_label)} (${esc(info.access_is_master ? t('info.keyRoleMaster') : t('info.keyRoleScoped'))})</div>
+              <div class="info-k">${esc(t('info.scopes'))}</div><div class="info-v mono">${esc((info.access_scopes || []).join(', ') || '*')}</div>
             ` : ''}
-            <div class="info-k">全文索引</div><div class="info-v">${info.has_index ? '已启用（免解压倒排索引）' : '未启用'}</div>
-            <div class="info-k">文件总数</div><div class="info-v mono">${info.file_count}</div>
-            ${info.kind === 'mizar' ? `<div class="info-k">数据块数</div><div class="info-v mono">${info.chunk_count}</div>` : ''}
-            <div class="info-k">原始总大小</div><div class="info-v mono">${esc(formatBytes(info.raw_total))}</div>
-            <div class="info-k">压缩包体积</div><div class="info-v mono">${esc(formatBytes(info.archive_size))}（${ratio}%）</div>
-            ${info.kind === 'mizar' ? `<div class="info-k">历史快照</div><div class="info-v mono">当前 v${info.active_version} / 共 ${info.total_snapshots} 个</div>` : ''}
+            <div class="info-k">${esc(t('info.searchIndex'))}</div><div class="info-v">${esc(info.has_index ? t('info.indexOn') : t('info.indexOff'))}</div>
+            <div class="info-k">${esc(t('info.fileCount'))}</div><div class="info-v mono">${info.file_count}</div>
+            ${info.kind === 'mizar' ? `<div class="info-k">${esc(t('info.chunkCount'))}</div><div class="info-v mono">${info.chunk_count}</div>` : ''}
+            <div class="info-k">${esc(t('info.rawTotal'))}</div><div class="info-v mono">${esc(formatBytes(info.raw_total))}</div>
+            <div class="info-k">${esc(t('info.arcSize'))}</div><div class="info-v mono">${esc(formatBytes(info.archive_size))} (${ratio}%)</div>
+            ${info.kind === 'mizar' ? `<div class="info-k">${esc(t('info.snapshots'))}</div><div class="info-v mono">${esc(t('info.snapshotsVal', { active: info.active_version, total: info.total_snapshots }))}</div>` : ''}
           </div>
         </div>
         <div class="modal-footer">
-          <button class="btn-primary" id="m-ok">确定</button>
+          <button class="btn-primary" id="m-ok">${esc(t('common.ok'))}</button>
         </div>
       </div>
     `;
@@ -2994,26 +3471,26 @@
     backdrop.innerHTML = `
       <div class="modal-dialog xl">
         <div class="modal-header">
-          <div class="modal-title">跨多包并行全局秒搜（纯文本 / Word / Excel / PPT / PDF）</div>
+          <div class="modal-title">${esc(t('multiSearch.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body" style="gap:10px">
           <div>
             <div class="summary-row" style="margin-bottom:6px">
-              <span class="field-label" style="margin:0">搜索范围（包含 .mzf / .mzb / .mzx 或 .001 分卷的文件夹 / 归档）</span>
+              <span class="field-label" style="margin:0">${esc(t('multiSearch.scopeLabel'))}</span>
               <div class="field-row">
-                <button class="btn-std btn-sm" id="ms-add-folder">+ 添加文件夹</button>
-                <button class="btn-std btn-sm" id="ms-add-file">+ 添加归档</button>
-                <button class="btn-ghost btn-sm" id="ms-clear-targets" ${m.targets.length === 0 ? 'disabled' : ''}>清空</button>
+                <button class="btn-std btn-sm" id="ms-add-folder">${esc(t('multiSearch.addFolder'))}</button>
+                <button class="btn-std btn-sm" id="ms-add-file">${esc(t('multiSearch.addArchive'))}</button>
+                <button class="btn-ghost btn-sm" id="ms-clear-targets" ${m.targets.length === 0 ? 'disabled' : ''}>${esc(t('common.clear'))}</button>
               </div>
             </div>
             <div class="input-list" style="max-height:84px">
               ${m.targets.length === 0
-                ? `<div style="padding:10px;text-align:center;color:var(--text-muted);font-size:12px">请先添加至少一个包含归档的文件夹或压缩包</div>`
-                : m.targets.map((t, i) => `
+                ? `<div style="padding:10px;text-align:center;color:var(--text-muted);font-size:12px">${esc(t('multiSearch.emptyTargets'))}</div>`
+                : m.targets.map((tg, i) => `
                   <div class="input-list-item">
-                    <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t)}">${esc(t)}</span>
-                    <button class="btn-ghost btn-sm" data-ms-rm="${i}" style="height:22px">移除</button>
+                    <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(tg)}">${esc(tg)}</span>
+                    <button class="btn-ghost btn-sm" data-ms-rm="${i}" style="height:22px">${esc(t('common.remove'))}</button>
                   </div>
                 `).join('')
               }
@@ -3023,29 +3500,38 @@
           <div class="field-row" style="flex-wrap:wrap">
             <div class="fluent-input" style="flex:1;min-width:220px">
               <span style="color:var(--text-muted);display:inline-flex">${IC.search(14)}</span>
-              <input type="text" id="ms-query" value="${esc(m.query)}" placeholder="输入关键词或正则表达式（回车立即跨包秒搜）" />
+              <input type="text" id="ms-query" value="${esc(m.query)}" placeholder="${esc(t('multiSearch.queryPh'))}" />
             </div>
             <div class="fluent-input" style="flex:0 0 210px">
-              <input type="password" id="ms-pws" value="${esc(m.passwordsText)}" placeholder="可选密码（多个用逗号分隔）" />
+              <input type="password" id="ms-pws" value="${esc(m.passwordsText)}" placeholder="${esc(t('multiSearch.pwsPh'))}" />
             </div>
-            <button class="btn-primary" id="ms-run" ${m.searching ? 'disabled' : ''}>${IC.search(14)}<span>${m.searching ? '搜索中...' : '跨包秒搜'}</span></button>
+            <button class="btn-primary" id="ms-run" ${m.searching ? 'disabled' : ''}>${IC.search(14)}<span>${esc(m.searching ? t('multiSearch.searching') : t('multiSearch.runBtn'))}</span></button>
           </div>
 
           <div class="field-row" style="gap:14px;flex-wrap:wrap">
-            <label class="check-line"><input type="checkbox" id="ms-recursive" ${m.recursive ? 'checked' : ''} />递归扫描子目录</label>
-            <label class="check-line"><input type="checkbox" id="ms-regex" ${m.regex ? 'checked' : ''} />正则表达式 (.*)</label>
-            <label class="check-line"><input type="checkbox" id="ms-case" ${!m.icase ? 'checked' : ''} />区分大小写 (Aa)</label>
+            <label class="check-line"><input type="checkbox" id="ms-recursive" ${m.recursive ? 'checked' : ''} />${esc(t('multiSearch.recursive'))}</label>
+            <label class="check-line"><input type="checkbox" id="ms-regex" ${m.regex ? 'checked' : ''} />${esc(t('multiSearch.regex'))}</label>
+            <label class="check-line"><input type="checkbox" id="ms-case" ${!m.icase ? 'checked' : ''} />${esc(t('multiSearch.case'))}</label>
           </div>
 
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
 
           ${rep ? `
             <div class="banner-bar" style="border-radius:6px;border:1px solid var(--border-hairline)">
-              <span>发现 <strong>${rep.archives_discovered}</strong> 个归档 · 已搜 <strong>${rep.archives_searched}</strong> 个 · 命中 <strong>${rep.archives_matched}</strong> 个归档共 <strong>${rep.hits.length}</strong> 处${rep.archives_skipped_locked > 0 ? ` · 跳过 ${rep.archives_skipped_locked} 个未解锁加密包` : ''} · 仅扫 ${rep.candidate_chunks}/${rep.total_chunks} 块 · <span class="mono">${rep.elapsed_ms} ms</span></span>
+              <span>${esc(t('multiSearch.summary', {
+                discovered: rep.archives_discovered,
+                searched: rep.archives_searched,
+                matched: rep.archives_matched,
+                hits: rep.hits.length,
+                skipped: rep.archives_skipped_locked > 0 ? t('multiSearch.skippedLocked', { count: rep.archives_skipped_locked }) : '',
+                scanned: rep.candidate_chunks,
+                total: rep.total_chunks,
+                ms: rep.elapsed_ms,
+              }))}</span>
             </div>
             <div class="multi-search-list">
               ${rep.hits.length === 0
-                ? `<div style="padding:26px;text-align:center;color:var(--text-muted);font-size:12.5px">未在所选范围内命中任何匹配正文</div>`
+                ? `<div style="padding:26px;text-align:center;color:var(--text-muted);font-size:12.5px">${esc(t('multiSearch.noHits'))}</div>`
                 : rep.hits.map((h, i) => `
                   <div class="multi-hit-row" data-ms-hit="${i}">
                     <div class="multi-hit-arc mono" title="${esc(h.archive_path)}">${esc(h.archive_name)}</div>
@@ -3056,16 +3542,16 @@
                     <div class="cell-line mono">:${h.line_number}</div>
                     <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, m.regex, m.icase)}</div>
                     <div class="cell-actions">
-                      <button class="row-act" data-ms-open="${i}">打开</button>
+                      <button class="row-act" data-ms-open="${i}">${esc(t('common.open'))}</button>
                     </div>
                   </div>
                 `).join('')
               }
             </div>
-          ` : `<div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12.5px">选择包含压缩包的文件夹并输入关键词，Mizar 将并行读取倒排索引实现毫秒级跨包全文检索。</div>`}
+          ` : `<div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12.5px">${esc(t('multiSearch.emptyHint'))}</div>`}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">关闭</button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.close'))}</button>
         </div>
       </div>
     `;
@@ -3104,8 +3590,8 @@
     backdrop.querySelector('#ms-case')?.addEventListener('change', (ev) => { m.icase = !ev.target.checked; });
 
     const runSearch = async () => {
-      if (m.targets.length === 0) { m.errorMsg = '请先添加至少一个文件夹或归档'; renderModal(); return; }
-      if (!m.query.trim()) { m.errorMsg = '请输入搜索关键词'; renderModal(); return; }
+      if (m.targets.length === 0) { m.errorMsg = t('multiSearch.errNoTargets'); renderModal(); return; }
+      if (!m.query.trim()) { m.errorMsg = t('multiSearch.errNoQuery'); renderModal(); return; }
       m.errorMsg = null;
       m.searching = true;
       renderModal();
@@ -3123,7 +3609,12 @@
           passwords,
         });
         setStatus(
-          `跨包秒搜「${m.query.trim()}」完成：在 ${m.report.archives_searched} 个归档中命中 ${m.report.hits.length} 处（${m.report.elapsed_ms} ms）`,
+          t('status.multiSearchDone', {
+            query: m.query.trim(),
+            searched: m.report.archives_searched,
+            hits: m.report.hits.length,
+            ms: m.report.elapsed_ms,
+          }),
           'success'
         );
       } catch (e) {
@@ -3198,22 +3689,22 @@
           <div class="key-slot-card">
             <div class="summary-row" style="flex-wrap:wrap">
               <div class="field-row">
-                <span class="key-badge ${s.is_master ? 'master' : ''}">${s.is_master ? '管理员主密钥' : `槽位 #${s.slot_id}`}</span>
+                <span class="key-badge ${s.is_master ? 'master' : ''}">${esc(s.is_master ? t('keys.slotMaster') : t('keys.slotNum', { id: s.slot_id }))}</span>
                 <strong>${esc(s.label)}</strong>
               </div>
               <div class="field-row">
-                ${!s.is_master ? `<button class="btn-std btn-sm" data-kr-reset-open="${s.slot_id}">重置密码</button>` : ''}
-                ${!s.is_master ? `<button class="btn-ghost btn-sm danger" data-kr-revoke="${s.slot_id}">撤销</button>` : ''}
+                ${!s.is_master ? `<button class="btn-std btn-sm" data-kr-reset-open="${s.slot_id}">${esc(t('keys.resetBtn'))}</button>` : ''}
+                ${!s.is_master ? `<button class="btn-ghost btn-sm danger" data-kr-revoke="${s.slot_id}">${esc(t('keys.revokeBtn'))}</button>` : ''}
               </div>
             </div>
-            <div class="scope-hint mono">授权范围：${esc(s.is_master ? '*（全部隔离加密域）' : (s.scopes.join('、') || '—'))}</div>
+            <div class="scope-hint mono">${esc(t('keys.scopesPrefix', { scopes: s.is_master ? t('keys.scopesMasterVal') : (s.scopes.join(', ') || '—') }))}</div>
             ${m.resetSlotId === s.slot_id ? `
               <div class="field-row">
                 <div class="fluent-input" style="flex:1;height:28px">
-                  <input type="password" id="kr-reset-pw" value="${esc(m.resetPw)}" placeholder="输入该钥匙的新密码" />
+                  <input type="password" id="kr-reset-pw" value="${esc(m.resetPw)}" placeholder="${esc(t('keys.resetPwPh'))}" />
                 </div>
-                <button class="btn-primary btn-sm" id="kr-reset-confirm">0.1 秒重置</button>
-                <button class="btn-ghost btn-sm" id="kr-reset-cancel">取消</button>
+                <button class="btn-primary btn-sm" id="kr-reset-confirm">${esc(t('keys.resetConfirmBtn'))}</button>
+                <button class="btn-ghost btn-sm" id="kr-reset-cancel">${esc(t('common.cancel'))}</button>
               </div>
             ` : ''}
           </div>
@@ -3221,26 +3712,26 @@
       </div>
 
       <div class="field-box" style="margin-top:4px">
-        <span class="field-label" style="margin:0">+ 0.1 秒签发新分域钥匙（零数据重压）</span>
+        <span class="field-label" style="margin:0">${esc(t('keys.addHeader'))}</span>
         <div class="field-row">
           <div class="fluent-input" style="flex:0 0 156px">
-            <input type="text" id="kr-add-label" value="${esc(m.addLabel)}" placeholder="角色名（如 审计组）" />
+            <input type="text" id="kr-add-label" value="${esc(m.addLabel)}" placeholder="${esc(t('keys.addRolePh'))}" />
           </div>
           <div class="fluent-input" style="flex:1">
-            <input type="password" id="kr-add-pw" value="${esc(m.addPw)}" placeholder="该角色专属独立密码" />
+            <input type="password" id="kr-add-pw" value="${esc(m.addPw)}" placeholder="${esc(t('keys.addPwPh'))}" />
           </div>
         </div>
         ${ov.compartments && ov.compartments.length > 0 ? `
           <div>
             <div class="summary-row" style="margin-bottom:5px">
-              <span class="scope-chips-label">点选该钥匙可见的目录 / 文件（支持多选）：</span>
-              <button type="button" class="btn-ghost btn-sm" id="kr-toggle-all" style="height:22px;color:var(--text-muted)">${m.addSelectedDomains.length === ov.compartments.length ? '取消全选' : '全选'}</button>
+              <span class="scope-chips-label">${esc(t('keys.addPickLabel'))}</span>
+              <button type="button" class="btn-ghost btn-sm" id="kr-toggle-all" style="height:22px;color:var(--text-muted)">${esc(m.addSelectedDomains.length === ov.compartments.length ? t('common.deselectAll') : t('common.selectAll'))}</button>
             </div>
             <div class="scope-pick-list">
               ${ov.compartments.map((c) => {
                 const sel = m.addSelectedDomains.includes(c.domain_id);
                 const list = (c.display_scopes && c.display_scopes.length > 0) ? c.display_scopes : (c.top_prefixes || []);
-                const labelText = list.join('、') || `目录组 #${c.domain_id}`;
+                const labelText = list.join(', ') || t('keys.domainFallback', { id: c.domain_id });
                 const isSingleFile = list.length === 1 && !list[0].endsWith('/') && c.file_count === 1;
                 return `
                   <button type="button" class="scope-pick-row ${sel ? 'selected' : ''}" data-kr-dom="${c.domain_id}" title="${esc(list.join(', '))}">
@@ -3249,7 +3740,7 @@
                       ${fileIcon(isSingleFile ? 'text' : 'folder', 15)}
                       <span class="scope-pick-path mono">${esc(labelText)}</span>
                     </span>
-                    <span class="mono" style="font-size:11.5px;color:var(--text-muted);flex-shrink:0">${c.file_count} 个文件</span>
+                    <span class="mono" style="font-size:11.5px;color:var(--text-muted);flex-shrink:0">${esc(t('keys.domainFiles', { count: c.file_count }))}</span>
                   </button>
                 `;
               }).join('')}
@@ -3257,7 +3748,7 @@
           </div>
         ` : ''}
         <div style="display:flex;justify-content:flex-end">
-          <button class="btn-primary btn-sm" id="kr-add-submit">0.1 秒新增钥匙${m.addSelectedDomains.length > 0 ? `（已选 ${m.addSelectedDomains.length} 项）` : ''}</button>
+          <button class="btn-primary btn-sm" id="kr-add-submit">${esc(t('keys.addSubmitBtn', { selTag: m.addSelectedDomains.length > 0 ? t('keys.addSelTag', { count: m.addSelectedDomains.length }) : '' }))}</button>
         </div>
       </div>
     ` : '';
@@ -3265,45 +3756,45 @@
     backdrop.innerHTML = `
       <div class="modal-dialog ${isMulti ? 'wide' : 'compact'}">
         <div class="modal-header">
-          <div class="modal-title">${isMulti ? '多密码分权限 · 钥匙环热管理与 0.1 秒换密' : '极速修改归档密码'}</div>
+          <div class="modal-title">${esc(isMulti ? t('keys.titleMulti') : t('keys.titleSingle'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           ${isMulti ? `
             <div class="summary-row">
-              <span style="font-size:12.5px;color:var(--text-secondary)">当前视角：<strong style="color:var(--text-primary)">${esc(arc.access_label || '已解锁')}</strong>${arc.access_is_master ? '（管理员主密钥）' : '（受限分域钥匙）'}</span>
-              <button class="btn-std btn-sm" id="kr-switch-key">${IC.key(13)}<span>切换其他钥匙</span></button>
+              <span style="font-size:12.5px;color:var(--text-secondary)">${esc(t('keys.activeView'))} <strong style="color:var(--text-primary)">${esc(arc.access_label || t('common.unlocked'))}</strong>${esc(arc.access_is_master ? t('keys.badgeMasterSuffix') : t('keys.badgeScopedSuffix'))}</span>
+              <button class="btn-std btn-sm" id="kr-switch-key">${IC.key(13)}<span>${esc(t('banner.switchOtherKey'))}</span></button>
             </div>
           ` : ''}
 
-          ${!canModify ? `<div class="alert-err">${isRemote ? '网络直读归档为只读视图，不支持远程修改密码或钥匙环。' : '分卷归档暂不支持原地改密，请先点击「合并分卷」后再操作。'}</div>` : `
+          ${!canModify ? `<div class="alert-err">${esc(isRemote ? t('keys.errRemote') : t('keys.errSplit'))}</div>` : `
             <div class="field-box">
-              <span class="field-label" style="margin:0">${isMulti ? '修改当前钥匙密码（仅重写 4 KB 尾部钥匙环，约 0.1 秒）' : '修改归档密码（免解压重压，流式更换 AEAD 密钥与盐值）'}</span>
+              <span class="field-label" style="margin:0">${esc(isMulti ? t('keys.changeMultiLabel') : t('keys.changeSingleLabel'))}</span>
               <div class="fluent-input">
-                <input type="password" id="kr-old-pw" value="${esc(m.oldPw)}" placeholder="原密码（留空则自动复用当前已解锁密码）" />
+                <input type="password" id="kr-old-pw" value="${esc(m.oldPw)}" placeholder="${esc(t('keys.oldPwPh'))}" />
               </div>
               <div class="field-row">
-                <div class="fluent-input" style="flex:1"><input type="password" id="kr-new-pw" value="${esc(m.newPw)}" placeholder="输入新密码" /></div>
-                <div class="fluent-input" style="flex:1"><input type="password" id="kr-new-pw2" value="${esc(m.newPw2)}" placeholder="再次确认新密码" /></div>
+                <div class="fluent-input" style="flex:1"><input type="password" id="kr-new-pw" value="${esc(m.newPw)}" placeholder="${esc(t('keys.newPwPh'))}" /></div>
+                <div class="fluent-input" style="flex:1"><input type="password" id="kr-new-pw2" value="${esc(m.newPw2)}" placeholder="${esc(t('keys.newPw2Ph'))}" /></div>
               </div>
               <div style="display:flex;justify-content:flex-end">
-                <button class="btn-primary btn-sm" id="kr-passwd-submit">${isMulti ? '0.1 秒更换密码' : '立即更换密码'}</button>
+                <button class="btn-primary btn-sm" id="kr-passwd-submit">${esc(isMulti ? t('keys.changeMultiBtn') : t('keys.changeSingleBtn'))}</button>
               </div>
             </div>
 
             ${isMulti ? `
               <div style="display:flex;flex-direction:column;gap:8px">
-                <span class="field-label" style="margin:0">管理员钥匙环管理（增 / 删 / 重置分域钥匙）</span>
+                <span class="field-label" style="margin:0">${esc(t('keys.adminSection'))}</span>
                 ${m.loadingOverview
-                  ? `<div class="scope-hint">正在校验主密钥并加载钥匙环清单...</div>`
+                  ? `<div class="scope-hint">${esc(t('keys.loadingOverview'))}</div>`
                   : ov
                     ? slotsHtml
                     : `
                       <div class="field-row">
                         <div class="fluent-input" style="flex:1">
-                          <input type="password" id="kr-master-pw" value="${esc(m.masterPwInput)}" placeholder="输入管理员主密码以加载全部钥匙槽位" />
+                          <input type="password" id="kr-master-pw" value="${esc(m.masterPwInput)}" placeholder="${esc(t('keys.masterPwPh'))}" />
                         </div>
-                        <button class="btn-std" id="kr-load-master">验证加载</button>
+                        <button class="btn-std" id="kr-load-master">${esc(t('keys.loadMasterBtn'))}</button>
                       </div>
                     `
                 }
@@ -3315,7 +3806,7 @@
           ${m.okMsg ? `<div class="alert-ok"><span>${esc(m.okMsg)}</span></div>` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">关闭</button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.close'))}</button>
         </div>
       </div>
     `;
@@ -3326,8 +3817,8 @@
     backdrop.querySelector('#kr-switch-key')?.addEventListener('click', () => {
       openPasswordModal({
         mode: arc.is_remote ? 'open_remote' : 'open',
-        title: '切换分权限钥匙',
-        hint: '输入管理员主密码或其他部门的专属密码，即可立即切换查看对应的加密权限域。',
+        title: t('pw.titleSwitch'),
+        hint: t('pw.hintSwitch'),
         targetPath: arc.path,
         errorMsg: null,
       });
@@ -3356,12 +3847,12 @@
     backdrop.querySelector('#kr-master-pw')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') refreshOverview(); });
 
     backdrop.querySelector('#kr-passwd-submit')?.addEventListener('click', async () => {
-      if (!m.newPw) { m.errorMsg = '新密码不能为空'; renderModal(); return; }
-      if (m.newPw !== m.newPw2) { m.errorMsg = '两次输入的新密码不一致'; renderModal(); return; }
+      if (!m.newPw) { m.errorMsg = t('keys.errEmptyNew'); renderModal(); return; }
+      if (m.newPw !== m.newPw2) { m.errorMsg = t('keys.errNewMismatch'); renderModal(); return; }
       m.errorMsg = null;
       m.okMsg = null;
       state.busy = true;
-      showProgressModal(isMulti ? '正在 0.1 秒重写尾部钥匙环' : '正在流式更换 AEAD 加密密钥');
+      showProgressModal(isMulti ? t('prog.rekeyMulti') : t('prog.rekeySingle'));
       try {
         const res = await invoke('change_archive_password', {
           oldPassword: m.oldPw || null,
@@ -3374,12 +3865,12 @@
         m.oldPw = '';
         m.newPw = '';
         m.newPw2 = '';
-        const modeTxt = res.zero_data_rewrite ? '零数据重写' : '免重压流式换密';
-        m.okMsg = `密码更换成功（${modeTxt} · 耗时 ${res.elapsed_ms} ms）`;
+        const modeTxt = res.zero_data_rewrite ? t('keys.modeZeroRewrite') : t('keys.modeStreamRekey');
+        m.okMsg = t('keys.okPasswd', { mode: modeTxt, ms: res.elapsed_ms });
         setStatus(m.okMsg, 'success');
       } catch (e) {
         m.errorMsg = parseErr(e).message;
-        setStatus(`更换密码失败：${m.errorMsg}`, 'error');
+        setStatus(t('status.passwdFailed', { msg: m.errorMsg }), 'error');
       } finally {
         state.busy = false;
         hideProgressModal();
@@ -3399,7 +3890,7 @@
     backdrop.querySelector('#kr-reset-pw')?.addEventListener('input', (ev) => { m.resetPw = ev.target.value; });
     backdrop.querySelector('#kr-reset-cancel')?.addEventListener('click', () => { m.resetSlotId = null; m.resetPw = ''; renderModal(); });
     backdrop.querySelector('#kr-reset-confirm')?.addEventListener('click', async () => {
-      if (!m.resetPw) { m.errorMsg = '重置的新密码不能为空'; renderModal(); return; }
+      if (!m.resetPw) { m.errorMsg = t('keys.errEmptyReset'); renderModal(); return; }
       try {
         const res = await invoke('reset_archive_key_password', {
           masterPassword: m.masterPwInput || null,
@@ -3409,7 +3900,7 @@
         m.resetSlotId = null;
         m.resetPw = '';
         m.errorMsg = null;
-        m.okMsg = `已 0.1 秒重置分域钥匙密码（耗时 ${res.elapsed_ms} ms，零数据重压）`;
+        m.okMsg = t('keys.okReset', { ms: res.elapsed_ms });
         setStatus(m.okMsg, 'success');
         await refreshOverview();
       } catch (e) {
@@ -3427,7 +3918,7 @@
             slotId,
           });
           m.errorMsg = null;
-          m.okMsg = `已撤销槽位 #${slotId} 并物理擦除尾部旧钥匙字节（剩余 ${res.slot_count} 把钥匙 · ${res.elapsed_ms} ms）`;
+          m.okMsg = t('keys.okRevoke', { id: slotId, count: res.slot_count, ms: res.elapsed_ms });
           setStatus(m.okMsg, 'success');
           await refreshOverview();
         } catch (e) {
@@ -3458,10 +3949,10 @@
       });
     });
     backdrop.querySelector('#kr-add-submit')?.addEventListener('click', async () => {
-      const label = m.addLabel.trim() || '新分域钥匙';
-      if (!m.addPw) { m.errorMsg = '请输入新分域钥匙的独立密码'; renderModal(); return; }
+      const label = m.addLabel.trim() || t('keys.defaultNewLabel');
+      if (!m.addPw) { m.errorMsg = t('keys.errAddNoPw'); renderModal(); return; }
       const domainIds = Array.from(new Set(m.addSelectedDomains));
-      if (domainIds.length === 0) { m.errorMsg = '请先点选至少一个授权目录 / 文件'; renderModal(); return; }
+      if (domainIds.length === 0) { m.errorMsg = t('keys.errAddNoDom'); renderModal(); return; }
       try {
         const res = await invoke('add_archive_key', {
           masterPassword: m.masterPwInput || null,
@@ -3474,7 +3965,7 @@
         m.addPw = '';
         m.addSelectedDomains = [];
         m.errorMsg = null;
-        m.okMsg = `已 0.1 秒签发新钥匙「${label}」（共 ${res.slot_count} 把钥匙 · 耗时 ${res.elapsed_ms} ms，零数据重压）`;
+        m.okMsg = t('keys.okAdd', { label, count: res.slot_count, ms: res.elapsed_ms });
         setStatus(m.okMsg, 'success');
         await refreshOverview();
       } catch (e) {
@@ -3490,40 +3981,40 @@
     backdrop.innerHTML = `
       <div class="modal-dialog compact">
         <div class="modal-header">
-          <div class="modal-title">智能分卷（切分为 .part001..N）</div>
+          <div class="modal-title">${esc(t('split.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
           <div class="scope-hint">
-            目标归档：<span class="mono" style="color:var(--text-primary)">${esc(arc.name)}</span>（${esc(formatBytes(arc.archive_size))}）<br/>
-            切分后的 <span class="mono">.part001 .. .part00N</span> 每一卷均保留 Mizar 专属后缀与图标，支持<strong>双击任意分卷免合并直接浏览、全文秒搜、提取与挂载虚拟盘</strong>。
+            ${esc(t('split.targetPrefix'))} <span class="mono" style="color:var(--text-primary)">${esc(arc.name)}</span> (${esc(formatBytes(arc.archive_size))})<br/>
+            ${esc(t('split.desc'))}
           </div>
 
           <div>
-            <label class="field-label">单卷体积上限</label>
+            <label class="field-label">${esc(t('split.sizeLabel'))}</label>
             <div class="field-row">
               <select class="select-std" id="sp-preset" style="height:32px;flex:1">
-                <option value="50M" ${m.preset === '50M' ? 'selected' : ''}>50 MiB / 卷 · 邮箱附件</option>
-                <option value="190M" ${m.preset === '190M' ? 'selected' : ''}>190 MiB / 卷 · 微信 / 聊天传输</option>
-                <option value="1900M" ${m.preset === '1900M' ? 'selected' : ''}>1.9 GiB / 卷 · GitHub Release</option>
-                <option value="3900M" ${m.preset === '3900M' ? 'selected' : ''}>3.9 GiB / 卷 · FAT32 U 盘</option>
-                <option value="custom" ${m.preset === 'custom' ? 'selected' : ''}>自定义大小...</option>
+                <option value="50M" ${m.preset === '50M' ? 'selected' : ''}>${esc(t('pack.split50M'))}</option>
+                <option value="190M" ${m.preset === '190M' ? 'selected' : ''}>${esc(t('pack.split190M'))}</option>
+                <option value="1900M" ${m.preset === '1900M' ? 'selected' : ''}>${esc(t('pack.split1900M'))}</option>
+                <option value="3900M" ${m.preset === '3900M' ? 'selected' : ''}>${esc(t('pack.split3900M'))}</option>
+                <option value="custom" ${m.preset === 'custom' ? 'selected' : ''}>${esc(t('pack.splitCustom'))}</option>
               </select>
-              ${m.preset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="sp-custom" value="${esc(m.custom)}" placeholder="如 10M / 200M / 1G" /></div>` : ''}
+              ${m.preset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="sp-custom" value="${esc(m.custom)}" placeholder="${esc(t('split.customPh'))}" /></div>` : ''}
             </div>
           </div>
 
           <label class="check-line">
             <input type="checkbox" id="sp-keep" ${m.keepOriginal ? 'checked' : ''} />
-            <span>分卷完成后保留原单个归档文件</span>
+            <span>${esc(t('split.keepOriginal'))}</span>
           </label>
 
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
           ${m.result ? `
             <div class="alert-ok" style="flex-direction:column;align-items:stretch;gap:8px">
               <div class="summary-row">
-                <span>切分完成：共 <strong>${m.result.part_paths.length}</strong> 卷（耗时 ${m.result.elapsed_ms} ms）</span>
-                <button class="btn-primary btn-sm" id="sp-open-first">免合并直读分卷 1</button>
+                <span>${esc(t('split.doneBanner', { parts: m.result.part_paths.length, ms: m.result.elapsed_ms }))}</span>
+                <button class="btn-primary btn-sm" id="sp-open-first">${esc(t('split.openFirst'))}</button>
               </div>
               <div class="mono" style="font-size:11.5px;color:var(--text-secondary);max-height:90px;overflow-y:auto">
                 ${m.result.part_paths.map((p) => `<div>${esc(p.split(/[\\/]/).pop() || p)}</div>`).join('')}
@@ -3532,8 +4023,8 @@
           ` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">关闭</button>
-          <button class="btn-primary" id="sp-submit">${IC.split(14)}<span>开始分卷</span></button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.close'))}</button>
+          <button class="btn-primary" id="sp-submit">${IC.split(14)}<span>${esc(t('split.submit'))}</span></button>
         </div>
       </div>
     `;
@@ -3552,22 +4043,23 @@
     });
     backdrop.querySelector('#sp-submit')?.addEventListener('click', async () => {
       const spec = m.preset === 'custom' ? m.custom.trim() : m.preset;
-      if (!spec) { m.errorMsg = '请输入自定义单卷大小（如 50M、500M、1G）'; renderModal(); return; }
+      if (!spec) { m.errorMsg = t('split.errCustom'); renderModal(); return; }
       m.errorMsg = null;
       m.result = null;
       state.busy = true;
-      showProgressModal('正在智能切分分卷');
+      showProgressModal(t('prog.split'));
       try {
         const res = await invoke('split_current_archive', { sizeSpec: spec, keepOriginal: m.keepOriginal });
         if (!m.keepOriginal) {
           state.mountedDrive = null;
           state.archive = null;
+          syncWindowTitle();
         }
         m.result = res;
-        setStatus(`智能分卷完成：已切分为 ${res.part_paths.length} 卷（共 ${formatBytes(res.total_bytes)} · ${res.elapsed_ms} ms）`, 'success');
+        setStatus(t('status.splitDone', { parts: res.part_paths.length, size: formatBytes(res.total_bytes), ms: res.elapsed_ms }), 'success');
       } catch (e) {
         m.errorMsg = parseErr(e).message;
-        setStatus(`智能分卷失败：${m.errorMsg}`, 'error');
+        setStatus(t('status.splitFailed', { msg: m.errorMsg }), 'error');
       } finally {
         state.busy = false;
         hideProgressModal();
@@ -3580,15 +4072,13 @@
     backdrop.innerHTML = `
       <div class="modal-dialog compact">
         <div class="modal-header">
-          <div class="modal-title">挂载为 Windows 只读虚拟盘（免驱零解压）</div>
+          <div class="modal-title">${esc(t('mount.title'))}</div>
           <button class="btn-ghost btn-icon" id="m-close">✕</button>
         </div>
         <div class="modal-body">
-          <div class="scope-hint">
-            使用 Windows 内置云文件过滤引擎（无需管理员权限、无需安装第三方驱动），仅在外部程序实际读取文件时才按块内存解密，不占硬盘解压空间。
-          </div>
+          <div class="scope-hint">${esc(t('mount.desc'))}</div>
           <div>
-            <label class="field-label">选择空闲盘符</label>
+            <label class="field-label">${esc(t('mount.driveLabel'))}</label>
             <div class="drive-grid">
               ${m.drives.map((d) => `
                 <button type="button" class="drive-pill mono ${m.selected === d ? 'selected' : ''}" data-drv="${esc(d)}">${esc(d)}:</button>
@@ -3598,8 +4088,8 @@
           ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
         </div>
         <div class="modal-footer">
-          <button class="btn-std" id="m-cancel">取消</button>
-          <button class="btn-primary" id="mp-submit" ${!m.selected ? 'disabled' : ''}>${IC.drive(14)}<span>挂载到 ${esc(m.selected || 'M')}:\\</span></button>
+          <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn-primary" id="mp-submit" ${!m.selected ? 'disabled' : ''}>${IC.drive(14)}<span>${esc(t('mount.submit', { drive: m.selected || 'M' }))}</span></button>
         </div>
       </div>
     `;
@@ -3616,7 +4106,6 @@
 
   function renderAll() {
     renderCommandBar();
-    renderNavBar();
     renderWorkspace();
     renderStatus();
     renderModal();
@@ -3667,11 +4156,24 @@
 
   async function boot() {
     document.getElementById('drop-icon').innerHTML = IC.open(36);
+    await i18n.init(invoke);
+    setStatus(t('status.ready'), 'normal', true);
+    syncWindowTitle();
+    i18n.onChange(() => {
+      if (state.statusIsReady) {
+        state.statusText = t('status.ready');
+      }
+      syncWindowTitle();
+      renderAll();
+    });
     await applyTheme(state.theme);
 
     await listen('mizar-progress', (ev) => {
       if (state.progress && ev.payload) {
-        state.progress = ev.payload;
+        state.progress = {
+          ...ev.payload,
+          title: state.progress.title || ev.payload.title,
+        };
         renderModal();
       }
     });
@@ -3716,7 +4218,7 @@
     try {
       const init = await invoke('get_init_state');
       state.previewPaneEnabled = !!init.preview_pane_enabled;
-      state.version = init.version || '0.2.0';
+      state.version = init.version || '0.2.1';
       renderAll();
 
       const st = init.startup;
@@ -3739,7 +4241,7 @@
         await doConvertLegacy(st.tier, st.input);
       }
     } catch (e) {
-      setStatus(`初始化异常：${parseErr(e).message}`, 'error');
+      setStatus(t('status.initFailed', { msg: parseErr(e).message }), 'error');
       renderAll();
     }
   }

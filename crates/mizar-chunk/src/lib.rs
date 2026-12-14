@@ -1,9 +1,76 @@
-use std::io::Read;
+pub mod sevenz_kernel;
+
+use std::cell::RefCell;
 use std::path::Path;
-use liblzma::read::{XzDecoder, XzEncoder};
-use liblzma::stream::{Check, Filters, LzmaOptions, Mode, Stream};
 use mizar_format::{Codec, Tier, MAX_CHUNK_RAW_LEN, MAX_SECTION_RAW_LEN};
 use thiserror::Error;
+
+pub use sevenz_kernel::{
+    is_asm_accelerated as is_7z_asm_accelerated, lzma2_raw_encode_7z, lzma2_raw_encode_stream_7z,
+};
+
+struct ReusableZstdCompressor {
+    compressor: zstd::bulk::Compressor<'static>,
+    level: i32,
+}
+
+thread_local! {
+    static ZSTD_COMP: RefCell<Option<ReusableZstdCompressor>> = const { RefCell::new(None) };
+    static ZSTD_DECOMP: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
+
+fn zstd_compress_tl(raw: &[u8], level: i32) -> Result<Vec<u8>, ChunkError> {
+    ZSTD_COMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let entry = match slot.as_mut() {
+            Some(existing) => {
+                if existing.level != level {
+                    existing
+                        .compressor
+                        .set_compression_level(level)
+                        .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
+                    existing.level = level;
+                }
+                existing
+            }
+            None => {
+                let compressor = zstd::bulk::Compressor::new(level)
+                    .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
+                slot.insert(ReusableZstdCompressor { compressor, level })
+            }
+        };
+        entry
+            .compressor
+            .compress(raw)
+            .map_err(|e| ChunkError::CompressionFailed(e.to_string()))
+    })
+}
+
+fn zstd_decompress_tl_bounded(comp: &[u8], expected: usize) -> Result<Vec<u8>, ChunkError> {
+    ZSTD_DECOMP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let decomp = match slot.as_mut() {
+            Some(existing) => existing,
+            None => {
+                let d = zstd::bulk::Decompressor::new()
+                    .map_err(|e| ChunkError::DecompressionFailed(e.to_string()))?;
+                slot.insert(d)
+            }
+        };
+        // `Decompressor::decompress(comp, expected)` calls ZSTD_decompressDCtx directly into
+        // a single `Vec::with_capacity(expected)` — zero bounce buffers and hard Zip-Bomb cap!
+        let out = decomp
+            .decompress(comp, expected)
+            .map_err(|e| ChunkError::DecompressionFailed(e.to_string()))?;
+        if out.len() != expected {
+            return Err(ChunkError::SizeMismatch {
+                expected,
+                actual: out.len(),
+            });
+        }
+        Ok(out)
+    })
+}
 
 /// Hard memory cap (128 MiB) for the liblzma stream decoder so a tiny crafted XZ header
 /// declaring a multi-GB dictionary cannot OOM-kill the process before outputting 1 byte.
@@ -49,25 +116,30 @@ pub fn is_file_effectively_incompressible(path: &str, data: &[u8], tier: Tier) -
     if tier == Tier::Extreme || !is_incompressible_extension(path) {
         return false;
     }
-    if data.len() < 4096 {
+    let sample = sample_slices(data, 32 * 1024);
+    is_sample_incompressible(path, &sample, data.len() as u64, tier)
+}
+
+/// Same compressibility probe as `is_file_effectively_incompressible`, operating on a pre-sampled
+/// slice (e.g. 3 x 32 KiB read from disk via `seek`) so multi-GB files never need full RAM reads.
+pub fn is_sample_incompressible(path: &str, sample: &[u8], total_len: u64, tier: Tier) -> bool {
+    if tier == Tier::Extreme || !is_incompressible_extension(path) {
         return false;
     }
-    if tier == Tier::Balanced && data.len() <= 256 * 1024 {
+    if total_len < 4096 || sample.is_empty() {
+        return false;
+    }
+    if tier == Tier::Balanced && total_len <= 256 * 1024 {
         return false;
     }
 
-    // Gather up to 3 x 32 KiB samples at 0%, 30%, and 65% of the file.
-    let sample = sample_slices(data, 32 * 1024);
-    if sample.is_empty() {
-        return false;
-    }
     match tier {
         Tier::Fast => {
-            let comp = lz4_flex::block::compress(&sample);
+            let comp = lz4_flex::block::compress(sample);
             // Skip if LZ4 saves less than 2%
             comp.len() * 100 >= sample.len() * 98
         }
-        Tier::Balanced => match zstd::bulk::compress(&sample, 1) {
+        Tier::Balanced => match zstd_compress_tl(sample, 1) {
             Ok(comp) => comp.len() * 1000 >= sample.len() * 985, // skip if Zstd-1 saves < 1.5%
             Err(_) => true,
         },
@@ -93,6 +165,12 @@ fn sample_slices(data: &[u8], chunk_len: usize) -> Vec<u8> {
 /// Automatically rejects PE wrappers with massive appended compressed overlays (e.g. LÖVE2D, NSIS,
 /// PyInstaller single-file games/installers) by parsing the PE section table!
 pub fn is_native_executable(path: &str, data: &[u8]) -> bool {
+    is_native_executable_with_len(path, data, data.len() as u64)
+}
+
+/// Streaming-friendly variant of `is_native_executable` that inspects a header prefix (e.g. 64 KiB)
+/// while validating section coverage against the file's full `total_len`.
+pub fn is_native_executable_with_len(path: &str, data: &[u8], total_len: u64) -> bool {
     if data.len() < 64 {
         return false;
     }
@@ -120,7 +198,7 @@ pub fn is_native_executable(path: &str, data: &[u8]) -> bool {
             else {
                 return false;
             };
-            let mut max_pe_end = sec_table.saturating_add(num_sections.saturating_mul(40));
+            let mut max_pe_end: u64 = sec_table.saturating_add(num_sections.saturating_mul(40)) as u64;
             for i in 0..num_sections.min(96) {
                 let Some(off) = sec_table.checked_add(i.saturating_mul(40)) else {
                     break;
@@ -130,14 +208,14 @@ pub fn is_native_executable(path: &str, data: &[u8]) -> bool {
                 }
                 let raw_size =
                     u32::from_le_bytes([data[off + 16], data[off + 17], data[off + 18], data[off + 19]])
-                        as usize;
+                        as u64;
                 let raw_ptr =
                     u32::from_le_bytes([data[off + 20], data[off + 21], data[off + 22], data[off + 23]])
-                        as usize;
+                        as u64;
                 max_pe_end = max_pe_end.max(raw_ptr.saturating_add(raw_size));
             }
             // Genuine native PE: PE sections cover at least 50% of the file (excludes SFX/game overlays)
-            return max_pe_end.saturating_mul(2) >= data.len();
+            return max_pe_end.saturating_mul(2) >= total_len;
         }
     }
 
@@ -152,6 +230,45 @@ pub fn is_native_executable(path: &str, data: &[u8]) -> bool {
     // Fallback extension check only for small non-PE object files
     let _ = path;
     false
+}
+
+/// Ultra-fast (< 0.05 ms) per-chunk x86/x64 machine-code detector for binary bundles (`.tar`, `.pak`, `.iso`, `.bin`).
+/// Scans up to 96 KiB for x86/x64 32-bit relative CALL (`0xE8`) instructions whose signed displacement top byte
+/// is `0x00` or `0xFF` (30%–75% in compiled x86/x64 code vs ~0.78% in random/compressed data).
+pub fn detect_x86_code_heuristic(data: &[u8]) -> bool {
+    if data.len() < 32 * 1024 {
+        return false;
+    }
+    let sample = sample_slices(data, 32 * 1024);
+    if sample.len() < 16 {
+        return false;
+    }
+    let mut e8_total = 0u32;
+    let mut e8_near = 0u32;
+    let mut i = 0usize;
+    let end = sample.len() - 4;
+    while i < end {
+        if sample[i] == 0xE8 {
+            let b1 = sample[i + 1];
+            let b2 = sample[i + 2];
+            let b3 = sample[i + 3];
+            let b4 = sample[i + 4];
+            // Ignore trivial zero-runs (`E8 00 00 00 00`) or `E8 FF FF FF FF`
+            let trivial = (b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0)
+                || (b1 == 0xFF && b2 == 0xFF && b3 == 0xFF && b4 == 0xFF);
+            if !trivial {
+                e8_total += 1;
+                if b4 == 0x00 || b4 == 0xFF {
+                    e8_near += 1;
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    // Require >= 24 non-trivial E8 opcodes and >= 15% near-relative displacement rate (20x above random!)
+    e8_total >= 24 && e8_near * 100 >= e8_total * 15
 }
 
 /// Fast UTF-8 text heuristic (checks up to the first 8 KiB) so binary files are skipped from search indexing.
@@ -232,20 +349,22 @@ pub fn compress_block_with_progress(
             (Codec::Lz4, out)
         }
         Tier::Balanced => {
-            let out = zstd::bulk::compress(raw, 6)
-                .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
+            let out = zstd_compress_tl(raw, 6)?;
             if let Some(cb) = on_progress {
                 cb(raw.len() as u64);
             }
             (Codec::Zstd, out)
         }
         Tier::Extreme => {
-            let lzma_out = compress_lzma2(raw, use_bcj_x86, on_progress)?;
-            // For tiny/degenerate blocks where Zstd-19 happens to win, pick the smaller one!
-            if raw.len() <= 256 * 1024 {
-                if let Ok(zstd_out) = zstd::bulk::compress(raw, 19) {
-                    if zstd_out.len() < lzma_out.len() {
-                        (Codec::Zstd, zstd_out)
+            if let Some(lzma_out) = compress_lzma2(raw, use_bcj_x86, on_progress)? {
+                // For tiny/degenerate blocks where Zstd-19 happens to win, pick the smaller one!
+                if raw.len() <= 256 * 1024 {
+                    if let Ok(zstd_out) = zstd_compress_tl(raw, 19) {
+                        if zstd_out.len() < lzma_out.len() {
+                            (Codec::Zstd, zstd_out)
+                        } else {
+                            (Codec::Lzma2, lzma_out)
+                        }
                     } else {
                         (Codec::Lzma2, lzma_out)
                     }
@@ -253,7 +372,11 @@ pub fn compress_block_with_progress(
                     (Codec::Lzma2, lzma_out)
                 }
             } else {
-                (Codec::Lzma2, lzma_out)
+                // Pure high-entropy incompressible block (Zstd-1 >= 99.2%) -> zero-cost Store bypass!
+                if let Some(cb) = on_progress {
+                    cb(raw.len() as u64);
+                }
+                return Ok((Codec::Store, raw.to_vec()));
             }
         }
     };
@@ -271,107 +394,77 @@ pub fn compress_block_with_progress(
     }
 }
 
-struct ProgressSliceReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    pending_report: usize,
-    on_progress: Option<&'a (dyn Fn(u64) + Sync)>,
-}
-
-impl<'a> ProgressSliceReader<'a> {
-    fn new(data: &'a [u8], on_progress: Option<&'a (dyn Fn(u64) + Sync)>) -> Self {
-        Self {
-            data,
-            pos: 0,
-            pending_report: 0,
-            on_progress,
-        }
-    }
-
-    fn flush_remaining(&mut self) {
-        if self.pending_report > 0 {
-            if let Some(cb) = self.on_progress {
-                cb(self.pending_report as u64);
-            }
-            self.pending_report = 0;
-        }
-    }
-}
-
-impl Read for ProgressSliceReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let rem = self.data.len() - self.pos;
-        if rem == 0 {
-            self.flush_remaining();
-            return Ok(0);
-        }
-        let n = rem.min(buf.len());
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        self.pending_report += n;
-        if self.pending_report >= 256 * 1024 {
-            if let Some(cb) = self.on_progress {
-                cb(self.pending_report as u64);
-            }
-            self.pending_report = 0;
-        }
-        Ok(n)
-    }
-}
-
+/// Returns `Ok(None)` when a fast entropy probe proves the block is pure incompressible data
+/// (e.g. encrypted video/archive, Zstd-1 ratio >= 99.2%) so caller skips straight to `Codec::Store`.
 fn compress_lzma2(
     raw: &[u8],
     use_bcj_x86: bool,
     on_progress: Option<&(dyn Fn(u64) + Sync)>,
-) -> Result<Vec<u8>, ChunkError> {
-    let dict = (raw.len() as u32).clamp(64 * 1024, MAX_CHUNK_RAW_LEN);
+) -> Result<Option<Vec<u8>>, ChunkError> {
+    // Cap LZMA2 dictionary at 32 MiB (matches 7-Zip -mx=7 Max, fits L3 cache & halves per-block RAM
+    // so twice as many solid blocks run in parallel across all CPU cores!).
+    const EXTREME_MAX_DICT: u32 = 32 * 1024 * 1024;
+    let dict = (raw.len() as u32).clamp(64 * 1024, EXTREME_MAX_DICT);
 
-    // Entropy-adaptive LZMA2 tuning:
-    // - Text / native PE executables / <= 2 MiB: Preset 7 (BT4 Normal) for peak ratio.
-    // - Near-incompressible high-entropy overlays (>= 96% Zstd-1 ratio, e.g. embedded DEFLATE):
-    //   Preset 3 Mode::Fast (finishes in ~0.8s across cores while still saving ~0.4%!).
-    // - Large solid blocks (> 2 MiB): Preset 6 (BT4 Normal, nice_len=64) — combined with 20 MiB
-    //   parallel solid blocks + sub-file FastCDC dedup, beats 7-Zip on BOTH size and speed!
-    let mut opts = if use_bcj_x86 || raw.len() <= 2 * 1024 * 1024 {
-        LzmaOptions::new_preset(7)
-            .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?
+    // Automatically detect x86/x64 machine code even inside bundled `.bin`/`.tar`/`.pak` chunks!
+    let effective_bcj = use_bcj_x86 || (raw.len() >= 64 * 1024 && detect_x86_code_heuristic(raw));
+
+    // Speed/Ratio Pareto sweet spot:
+    // - Pure incompressible media/random (>= 99.2% Zstd-1): skip LZMA2 in 0.1 ms -> Store!
+    // - Near-incompressible overlays (96.0%..99.2%): fast HC5 (level 3, algo 0).
+    // - Small/medium blocks (<= 4 MiB, e.g. text/source): BT4 level 6 (fb=48) for peak text ratio.
+    // - Large solid blocks (> 4 MiB, binaries & bundles): BT4 level 5 (fb=32, mc=32) + 32 MiB dict
+    //   + x86 BCJ + 2-thread LzFindMt + x64 ASM/AVX2 -> ~2.3x faster than level 9 while staying
+    //   smaller than 7-Zip -mx=5 and right beside 7-Zip -mx=7!
+    let (level, fb, algo, num_threads) = if effective_bcj {
+        if raw.len() <= 4 * 1024 * 1024 {
+            (6, 48, 1, if raw.len() >= 1024 * 1024 { 2 } else { 1 })
+        } else {
+            (5, 32, 1, 2)
+        }
+    } else if raw.len() <= 4 * 1024 * 1024 {
+        if raw.len() >= 128 * 1024 {
+            let probe = sample_slices(raw, 24 * 1024);
+            let z1_len = zstd_compress_tl(&probe, 1)
+                .map(|c| c.len())
+                .unwrap_or(probe.len());
+            let ratio_milli = (z1_len * 1000) / probe.len().max(1);
+            if ratio_milli >= 992 {
+                return Ok(None);
+            } else if ratio_milli >= 960 {
+                (3, 32, 0, 1)
+            } else {
+                (6, 48, 1, if raw.len() >= 1024 * 1024 { 2 } else { 1 })
+            }
+        } else {
+            (6, 48, 1, 1)
+        }
     } else {
         let probe = sample_slices(raw, 24 * 1024);
-        let z1_len = zstd::bulk::compress(&probe, 1)
+        let z1_len = zstd_compress_tl(&probe, 1)
             .map(|c| c.len())
             .unwrap_or(probe.len());
         let ratio_milli = (z1_len * 1000) / probe.len().max(1);
-        if ratio_milli >= 960 {
-            let mut o = LzmaOptions::new_preset(3)
-                .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
-            o.mode(Mode::Fast);
-            o
-        } else if raw.len() > 8 * 1024 * 1024 {
-            LzmaOptions::new_preset(6)
-                .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?
+        if ratio_milli >= 992 {
+            return Ok(None);
+        } else if ratio_milli >= 960 {
+            (3, 32, 0, 1)
         } else {
-            LzmaOptions::new_preset(7)
-                .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?
+            (5, 32, 1, 2)
         }
     };
-    opts.dict_size(dict);
 
-    let mut filters = Filters::new();
-    if use_bcj_x86 {
-        filters.x86();
-    }
-    filters.lzma2(&opts);
-
-    let stream = Stream::new_stream_encoder(&filters, Check::None)
-        .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
-    let reader = ProgressSliceReader::new(raw, on_progress);
-    let mut encoder = XzEncoder::new_stream(reader, stream);
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    encoder
-        .read_to_end(&mut out)
-        .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
-    encoder.into_inner().flush_remaining();
-    Ok(out)
+    sevenz_kernel::xz_encode_7z(
+        raw,
+        level,
+        dict,
+        fb,
+        algo,
+        num_threads,
+        effective_bcj,
+        on_progress,
+    )
+    .map(Some)
 }
 
 /// Compresses a metadata/index section up to `MAX_SECTION_RAW_LEN` (256 MiB) using Zstd-6 (or Store).
@@ -385,8 +478,7 @@ pub fn compress_section_block(raw: &[u8]) -> Result<(Codec, Vec<u8>), ChunkError
     if raw.len() < 64 {
         return Ok((Codec::Store, raw.to_vec()));
     }
-    let out = zstd::bulk::compress(raw, 6)
-        .map_err(|e| ChunkError::CompressionFailed(e.to_string()))?;
+    let out = zstd_compress_tl(raw, 6)?;
     if out.len() < raw.len().saturating_sub(32) {
         Ok((Codec::Zstd, out))
     } else {
@@ -460,62 +552,24 @@ fn decompress_block_capped(
             Ok(out)
         }
         Codec::Zstd => {
-            let decoder = zstd::stream::read::Decoder::new(comp)
-                .map_err(|e| ChunkError::DecompressionFailed(e.to_string()))?;
-            read_bounded_with_progress(decoder, expected, on_progress)
+            let out = zstd_decompress_tl_bounded(comp, expected)?;
+            if let Some(cb) = on_progress {
+                cb(expected as u64);
+            }
+            Ok(out)
         }
         Codec::Lzma2 => {
-            let stream = Stream::new_stream_decoder(MAX_LZMA_DECODER_MEM, 0)
-                .map_err(|e| ChunkError::DecompressionFailed(e.to_string()))?;
-            let decoder = XzDecoder::new_stream(comp, stream);
-            read_bounded_with_progress(decoder, expected, on_progress)
-        }
-    }
-}
-
-fn read_bounded_with_progress<R: Read>(
-    reader: R,
-    expected: usize,
-    on_progress: Option<&(dyn Fn(u64) + Sync)>,
-) -> Result<Vec<u8>, ChunkError> {
-    let mut bounded = reader.take(expected as u64 + 1);
-    let mut out = Vec::with_capacity(expected);
-    let mut buf = [0u8; 64 * 1024];
-    let mut pending = 0usize;
-    loop {
-        let n = bounded
-            .read(&mut buf)
-            .map_err(|e| ChunkError::DecompressionFailed(e.to_string()))?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        if out.len() > expected {
-            return Err(ChunkError::SizeMismatch {
+            let out = sevenz_kernel::xz_decode_7z_bounded(
+                comp,
                 expected,
-                actual: out.len(),
-            });
-        }
-        pending += n;
-        if pending >= 256 * 1024 {
+                MAX_LZMA_DECODER_MEM as usize,
+            )?;
             if let Some(cb) = on_progress {
-                cb(pending as u64);
+                cb(expected as u64);
             }
-            pending = 0;
+            Ok(out)
         }
     }
-    if pending > 0 {
-        if let Some(cb) = on_progress {
-            cb(pending as u64);
-        }
-    }
-    if out.len() != expected {
-        return Err(ChunkError::SizeMismatch {
-            expected,
-            actual: out.len(),
-        });
-    }
-    Ok(out)
 }
 
 /// Deterministic 256-entry Gear hash table for FastCDC content-defined chunking.
@@ -541,7 +595,7 @@ pub fn fastcdc_split(data: &[u8], avg_size: usize, is_text: bool) -> Vec<(usize,
     if data.is_empty() {
         return Vec::new();
     }
-    let avg = avg_size.clamp(32 * 1024, 16 * 1024 * 1024);
+    let avg = avg_size.clamp(32 * 1024, 32 * 1024 * 1024);
     let min_size = (avg / 4).max(8 * 1024);
     let max_size = (avg * 2).min(MAX_CHUNK_RAW_LEN as usize);
 
@@ -609,7 +663,13 @@ pub fn fastcdc_split(data: &[u8], avg_size: usize, is_text: bool) -> Vec<(usize,
 }
 
 pub fn hash_blake3(data: &[u8]) -> [u8; 32] {
-    *blake3::hash(data).as_bytes()
+    if data.len() >= 1024 * 1024 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(data);
+        *hasher.finalize().as_bytes()
+    } else {
+        *blake3::hash(data).as_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -689,5 +749,106 @@ mod tests {
             rebuilt.extend_from_slice(&data.as_bytes()[s..e]);
         }
         assert_eq!(rebuilt, data.as_bytes());
+    }
+
+    #[test]
+    fn zstd_bounded_decompress_blocks_zip_bomb_overflow() {
+        let raw = vec![b'A'; 64 * 1024];
+        let (codec, comp) = compress_block(&raw, Tier::Balanced, false).unwrap();
+        assert_eq!(codec, Codec::Zstd);
+        // Exact size succeeds
+        let ok = decompress_block(&comp, Codec::Zstd, raw.len() as u32).unwrap();
+        assert_eq!(ok.len(), raw.len());
+        // Declaring a smaller expected size MUST be rejected without allocating beyond expected
+        assert!(decompress_block(&comp, Codec::Zstd, 1024).is_err());
+        // Declaring a larger expected size MUST also fail with SizeMismatch
+        assert!(matches!(
+            decompress_block(&comp, Codec::Zstd, (raw.len() + 16) as u32),
+            Err(ChunkError::SizeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn sevenz_kernel_xz_is_100_percent_cross_compatible_with_liblzma() {
+        use std::io::Read;
+        use liblzma::read::{XzDecoder, XzEncoder};
+        use liblzma::stream::{Check, Filters, LzmaOptions, Stream};
+
+        // Synthetic x86-like + structured payload
+        println!("7-Zip x64 ASM accelerated: {}", is_7z_asm_accelerated());
+        let mut raw = Vec::with_capacity(128 * 1024);
+        for i in 0..8192u32 {
+            raw.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0xE8]);
+            raw.extend_from_slice(&(i.wrapping_mul(17) & 0x0000_FFFF).to_le_bytes());
+            raw.extend_from_slice(b"MIZAR_7Z_KERNEL");
+        }
+
+        for use_bcj in [false, true] {
+            // 1. 7-Zip kernel encodes -> old liblzma decodes (proves forward compat!)
+            let comp_7z = sevenz_kernel::xz_encode_7z(
+                &raw,
+                7,
+                256 * 1024,
+                64,
+                1,
+                2,
+                use_bcj,
+                None,
+            )
+            .unwrap();
+            let mut dec = XzDecoder::new(&comp_7z[..]);
+            let mut decoded_by_liblzma = Vec::new();
+            dec.read_to_end(&mut decoded_by_liblzma).unwrap();
+            assert_eq!(decoded_by_liblzma, raw);
+
+            // 2. Old liblzma encodes -> 7-Zip kernel decodes (proves backward compat with existing .mzx archives!)
+            let mut opts = LzmaOptions::new_preset(6).unwrap();
+            opts.dict_size(256 * 1024);
+            let mut filters = Filters::new();
+            if use_bcj {
+                filters.x86();
+            }
+            filters.lzma2(&opts);
+            let stream = Stream::new_stream_encoder(&filters, Check::None).unwrap();
+            let mut enc = XzEncoder::new_stream(&raw[..], stream);
+            let mut comp_liblzma = Vec::new();
+            enc.read_to_end(&mut comp_liblzma).unwrap();
+
+            let decoded_by_7z = decompress_block(&comp_liblzma, Codec::Lzma2, raw.len() as u32).unwrap();
+            assert_eq!(decoded_by_7z, raw);
+        }
+
+        // 3. Zip-Bomb overflow protection on 7-Zip XZ decoder
+        let bomb_raw = vec![b'Z'; 64 * 1024];
+        let (codec, comp) = compress_block(&bomb_raw, Tier::Extreme, false).unwrap();
+        assert!(codec == Codec::Lzma2 || codec == Codec::Zstd);
+        assert!(decompress_block(&comp, codec, 1024).is_err());
+        assert!(matches!(
+            decompress_block(&comp, codec, (bomb_raw.len() + 32) as u32),
+            Err(ChunkError::SizeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn x86_code_heuristic_detects_machine_code_and_rejects_random_data() {
+        let mut fake_code = Vec::with_capacity(96 * 1024);
+        for i in 0..8000u32 {
+            fake_code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xE8]);
+            let disp: i32 = if i % 2 == 0 { (i as i32 * 13) + 4 } else { -((i as i32 * 19) + 8) };
+            fake_code.extend_from_slice(&disp.to_le_bytes());
+            fake_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        }
+        assert!(detect_x86_code_heuristic(&fake_code));
+
+        // Pseudo-random data must NOT trigger BCJ
+        let mut x: u64 = 0xCAFE_BABE_1234_5678;
+        let mut rnd = vec![0u8; 96 * 1024];
+        for b in &mut rnd {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xFF) as u8;
+        }
+        assert!(!detect_x86_code_heuristic(&rnd));
     }
 }

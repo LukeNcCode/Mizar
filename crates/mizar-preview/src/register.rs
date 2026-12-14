@@ -228,7 +228,7 @@ pub mod win {
         // 1. Register CLSID under HKCU\Software\Classes\CLSID\{...}
         let clsid_key = format!("Software\\Classes\\CLSID\\{CLSID_MIZAR_PREVIEW_STR}");
         set_hkcu_sz(&clsid_key, None, "Mizar Archive Preview Handler")?;
-        set_hkcu_sz(&clsid_key, Some("DisplayName"), "Mizar 开阳星归档预览窗格")?;
+        set_hkcu_sz(&clsid_key, Some("DisplayName"), "Mizar Archive Preview Handler")?;
         set_hkcu_sz(&clsid_key, Some("AppID"), APPID_PREVHOST_64_STR)?;
 
         let inproc_key = format!("{clsid_key}\\InprocServer32");

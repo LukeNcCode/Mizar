@@ -123,7 +123,7 @@ impl Tier {
         match self {
             Self::Fast => 256 * 1024,
             Self::Balanced => 1024 * 1024,
-            Self::Extreme => 32 * 1024 * 1024,
+            Self::Extreme => 36 * 1024 * 1024, // 36 MiB balanced solid blocks (keeps sibling EXEs+DLLs together while maximizing multi-core parallelism!)
         }
     }
 
@@ -132,7 +132,7 @@ impl Tier {
         match self {
             Self::Fast => 512 * 1024,
             Self::Balanced => 1024 * 1024,
-            Self::Extreme => 8 * 1024 * 1024,
+            Self::Extreme => 24 * 1024 * 1024, // 24-32 MiB parallel chunks with 2-thread LzFindMt per chunk!
         }
     }
 

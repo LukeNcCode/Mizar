@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon.workspace = true
 roaring.workspace = true
 regex = { workspace = true }
 regex-syntax.workspace = true

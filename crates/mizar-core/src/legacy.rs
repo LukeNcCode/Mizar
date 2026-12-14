@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -180,7 +180,7 @@ pub fn pack_legacy_with_progress(
         let mut done_bytes = 0u64;
         match fmt {
             LegacyFormat::Zip => {
-                let f = File::create(&tmp_path)?;
+                let f = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&tmp_path)?);
                 let mut zw = zip::ZipWriter::new(f);
                 for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
                     let method = if is_incompressible_extension(arc_path) {
@@ -215,7 +215,7 @@ pub fn pack_legacy_with_progress(
                     .map_err(|e| MizarError::InvalidInput(format!("zip finish error: {e}")))?;
             }
             LegacyFormat::Tar => {
-                let f = File::create(&tmp_path)?;
+                let f = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&tmp_path)?);
                 let mut tb = tar::Builder::new(f);
                 for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
                     let mut src_f = File::open(disk_path)?;
@@ -239,7 +239,7 @@ pub fn pack_legacy_with_progress(
                 tb.finish()?;
             }
             LegacyFormat::TarGz => {
-                let f = File::create(&tmp_path)?;
+                let f = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&tmp_path)?);
                 let gz = GzEncoder::new(f, GzCompression::default());
                 let mut tb = tar::Builder::new(gz);
                 for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
@@ -265,33 +265,13 @@ pub fn pack_legacy_with_progress(
                 gz.finish()?;
             }
             LegacyFormat::SevenZ => {
-                let f = File::create(&tmp_path)?;
-                let mut szw = sevenz_rust::SevenZWriter::new(f).map_err(map_7z_err)?;
-                for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
-                    let entry = sevenz_rust::SevenZArchiveEntry::from_path(
-                        disk_path,
-                        arc_path.clone(),
-                    );
-                    let src_f = File::open(disk_path)?;
-                    szw.push_archive_entry(entry, Some(src_f))
-                        .map_err(map_7z_err)?;
-                    done_bytes = done_bytes.saturating_add(*sz);
-                    if let Some(cb) = progress {
-                        let frac = if total_raw > 0 {
-                            (done_bytes as f32 / total_raw as f32).min(0.99)
-                        } else {
-                            (idx + 1) as f32 / file_count.max(1) as f32
-                        };
-                        cb(ProgressEvent {
-                            phase: phase_name.clone(),
-                            fraction: frac,
-                            done_bytes,
-                            total_bytes: total_raw,
-                            detail: arc_path.clone(),
-                        });
-                    }
-                }
-                szw.finish()?;
+                crate::sevenz_writer::write_fast_7z(
+                    &items,
+                    &tmp_path,
+                    total_raw,
+                    &phase_name,
+                    progress,
+                )?;
             }
         }
         Ok(())
@@ -303,9 +283,10 @@ pub fn pack_legacy_with_progress(
     }
 
     if output.exists() {
-        let _ = fs::remove_file(output);
+        crate::atomic_replace_file(&tmp_path, output)?;
+    } else {
+        crate::atomic_rename_new_file(&tmp_path, output)?;
     }
-    fs::rename(&tmp_path, output)?;
     let archive_bytes = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
 
     if let Some(cb) = progress {
@@ -698,7 +679,126 @@ pub fn convert_legacy_to_mizar_with_progress(
 ) -> Result<PackStats, MizarError> {
     let fmt = detect_legacy_format(input)
         .ok_or_else(|| MizarError::InvalidInput(format!("unsupported legacy format: {}", input.display())))?;
-    let max_convert_bytes: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB Zip-Bomb guard
+    let archive_file_size = fs::metadata(input)?.len();
+    let guard_opts = ExtractOptions {
+        overwrite: true,
+        ..Default::default()
+    };
+    const IN_RAM_CONVERT_LIMIT: u64 = 512 * 1024 * 1024; // 512 MiB zero-temp RAM threshold
+    let max_convert_bytes: u64 = guard_opts.max_total_bytes;
+
+    // Pre-check declared size for ZIP / 7z to catch Zip-Bombs early and route > 512 MiB archives
+    // through low-memory disk-staged streaming conversion instead of holding gigabytes in RAM!
+    let mut use_disk_staging = archive_file_size > IN_RAM_CONVERT_LIMIT;
+    if !use_disk_staging {
+        match fmt {
+            LegacyFormat::Zip => {
+                let file = File::open(input)?;
+                let mut zip = zip::ZipArchive::new(file)
+                    .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
+                let mut total_raw = 0u64;
+                for i in 0..zip.len() {
+                    if let Ok(e) = zip.by_index_raw(i) {
+                        total_raw = total_raw.checked_add(e.size()).ok_or_else(|| {
+                            MizarError::ZipBombDetected("zip declared size overflow".into())
+                        })?;
+                    }
+                }
+                if total_raw > max_convert_bytes {
+                    return Err(MizarError::ZipBombDetected(
+                        "zip exceeds conversion safety cap".into(),
+                    ));
+                }
+                check_legacy_ratio(total_raw, archive_file_size, &guard_opts)?;
+                if total_raw > IN_RAM_CONVERT_LIMIT {
+                    use_disk_staging = true;
+                }
+            }
+            LegacyFormat::SevenZ => {
+                let pw = input_password.unwrap_or("");
+                let mut f = File::open(input)?;
+                let len = f.metadata()?.len();
+                let sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into())
+                    .map_err(map_7z_err)?;
+                let mut total_raw = 0u64;
+                for e in &sz.archive().files {
+                    total_raw = total_raw.checked_add(e.size).ok_or_else(|| {
+                        MizarError::ZipBombDetected("7z declared size overflow".into())
+                    })?;
+                }
+                if total_raw > max_convert_bytes {
+                    return Err(MizarError::ZipBombDetected(
+                        "7z exceeds conversion safety cap".into(),
+                    ));
+                }
+                check_legacy_ratio(total_raw, archive_file_size, &guard_opts)?;
+                if total_raw > IN_RAM_CONVERT_LIMIT {
+                    use_disk_staging = true;
+                }
+            }
+            LegacyFormat::Tar | LegacyFormat::TarGz => {}
+        }
+    }
+
+    let run_disk_staged_convert = |progress: Option<ProgressCallback<'_>>| -> Result<PackStats, MizarError> {
+        let stage_dir = make_conversion_stage_dir(output)?;
+        struct StageGuard(PathBuf);
+        impl Drop for StageGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = StageGuard(stage_dir.clone());
+
+        let ext_cb = |ev: ProgressEvent| {
+            if let Some(cb) = progress {
+                cb(ProgressEvent {
+                    phase: format!("低内存解包 · {}", ev.phase),
+                    fraction: 0.02 + 0.28 * ev.fraction,
+                    done_bytes: ev.done_bytes,
+                    total_bytes: ev.total_bytes,
+                    detail: ev.detail,
+                });
+            }
+        };
+        extract_legacy_with_progress(
+            input,
+            &stage_dir,
+            &guard_opts,
+            input_password,
+            progress.map(|_| &ext_cb as ProgressCallback<'_>),
+        )?;
+
+        let mut top_inputs = Vec::new();
+        for ent in fs::read_dir(&stage_dir)? {
+            top_inputs.push(ent?.path());
+        }
+        top_inputs.sort();
+        if top_inputs.is_empty() {
+            return pack_virtual_entries_with_progress(Vec::new(), output, pack_opts, progress);
+        }
+        let pack_cb = |ev: ProgressEvent| {
+            if let Some(cb) = progress {
+                cb(ProgressEvent {
+                    phase: format!("流式转换打包 · {}", ev.phase),
+                    fraction: 0.30 + 0.70 * ev.fraction,
+                    done_bytes: ev.done_bytes,
+                    total_bytes: ev.total_bytes,
+                    detail: ev.detail,
+                });
+            }
+        };
+        crate::pack_paths_with_progress(
+            &top_inputs,
+            output,
+            pack_opts,
+            progress.map(|_| &pack_cb as ProgressCallback<'_>),
+        )
+    };
+
+    if use_disk_staging {
+        return run_disk_staged_convert(progress);
+    }
 
     if let Some(cb) = progress {
         cb(ProgressEvent {
@@ -712,6 +812,8 @@ pub fn convert_legacy_to_mizar_with_progress(
 
     let mut virtual_files: Vec<VirtualInputFile> = Vec::new();
     let mut read_total: u64 = 0;
+
+    let mut exceeded_ram_threshold = false;
 
     match fmt {
         LegacyFormat::Zip => {
@@ -727,9 +829,6 @@ pub fn convert_legacy_to_mizar_with_progress(
                     })?;
                 }
             }
-            if total_raw > max_convert_bytes {
-                return Err(MizarError::ZipBombDetected("zip exceeds conversion safety cap".into()));
-            }
             for i in 0..total_entries {
                 let mut entry = zip
                     .by_index(i)
@@ -738,10 +837,23 @@ pub fn convert_legacy_to_mizar_with_progress(
                     continue;
                 }
                 let norm = normalize_archive_path(entry.name()).map_err(FormatError::from)?;
-                let rem = max_convert_bytes.saturating_sub(read_total);
+                let rem = IN_RAM_CONVERT_LIMIT.saturating_sub(read_total);
                 let hint = entry.size().min(64 * 1024 * 1024) as usize;
-                let data = read_bounded_vec(&mut entry, rem, hint, "zip conversion entry")?;
+                let data = match read_bounded_vec(&mut entry, rem, hint, "zip conversion entry") {
+                    Ok(d) => d,
+                    Err(MizarError::ZipBombDetected(_)) => {
+                        check_legacy_ratio(
+                            read_total.saturating_add(rem).saturating_add(1),
+                            archive_file_size,
+                            &guard_opts,
+                        )?;
+                        exceeded_ram_threshold = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 read_total = read_total.saturating_add(data.len() as u64);
+                check_legacy_ratio(read_total, archive_file_size, &guard_opts)?;
                 virtual_files.push(VirtualInputFile {
                     archive_path: norm.clone(),
                     data,
@@ -764,14 +876,24 @@ pub fn convert_legacy_to_mizar_with_progress(
             }
         }
         LegacyFormat::Tar => {
-            collect_tar_virtual(File::open(input)?, &mut virtual_files, &mut read_total, max_convert_bytes, progress)?;
+            exceeded_ram_threshold = collect_tar_virtual(
+                File::open(input)?,
+                &mut virtual_files,
+                &mut read_total,
+                IN_RAM_CONVERT_LIMIT,
+                archive_file_size,
+                &guard_opts,
+                progress,
+            )?;
         }
         LegacyFormat::TarGz => {
-            collect_tar_virtual(
+            exceeded_ram_threshold = collect_tar_virtual(
                 GzDecoder::new(File::open(input)?),
                 &mut virtual_files,
                 &mut read_total,
-                max_convert_bytes,
+                IN_RAM_CONVERT_LIMIT,
+                archive_file_size,
+                &guard_opts,
                 progress,
             )?;
         }
@@ -787,9 +909,6 @@ pub fn convert_legacy_to_mizar_with_progress(
                     MizarError::ZipBombDetected("7z declared size overflow".into())
                 })?;
             }
-            if total_raw > max_convert_bytes {
-                return Err(MizarError::ZipBombDetected("7z exceeds conversion safety cap".into()));
-            }
             let mut fatal: Option<MizarError> = None;
             let res = sz.for_each_entries(|entry, reader| {
                 if entry.is_directory() {
@@ -802,16 +921,32 @@ pub fn convert_legacy_to_mizar_with_progress(
                         return Ok(false);
                     }
                 };
-                let rem = max_convert_bytes.saturating_sub(read_total);
+                let rem = IN_RAM_CONVERT_LIMIT.saturating_sub(read_total);
                 let hint = entry.size.min(64 * 1024 * 1024) as usize;
                 let data = match read_bounded_vec(reader, rem, hint, "7z conversion entry") {
                     Ok(d) => d,
+                    Err(MizarError::ZipBombDetected(_)) => {
+                        if let Err(ratio_err) = check_legacy_ratio(
+                            read_total.saturating_add(rem).saturating_add(1),
+                            archive_file_size,
+                            &guard_opts,
+                        ) {
+                            fatal = Some(ratio_err);
+                        } else {
+                            exceeded_ram_threshold = true;
+                        }
+                        return Ok(false);
+                    }
                     Err(e) => {
                         fatal = Some(e);
                         return Ok(false);
                     }
                 };
                 read_total = read_total.saturating_add(data.len() as u64);
+                if let Err(e) = check_legacy_ratio(read_total, archive_file_size, &guard_opts) {
+                    fatal = Some(e);
+                    return Ok(false);
+                }
                 virtual_files.push(VirtualInputFile {
                     archive_path: norm.clone(),
                     data,
@@ -836,8 +971,15 @@ pub fn convert_legacy_to_mizar_with_progress(
             if let Some(e) = fatal {
                 return Err(e);
             }
-            res.map_err(map_7z_err)?;
+            if !exceeded_ram_threshold {
+                res.map_err(map_7z_err)?;
+            }
         }
+    }
+
+    if exceeded_ram_threshold {
+        drop(virtual_files);
+        return run_disk_staged_convert(progress);
     }
 
     // Remap pack progress from 0.0..1.0 into 0.30..1.00 for seamless end-to-end progress bar!
@@ -1003,13 +1145,28 @@ fn extract_tar<R: Read>(
     Ok(())
 }
 
+fn make_conversion_stage_dir(output: &Path) -> io::Result<PathBuf> {
+    let base = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let salt = mizar_crypto::generate_salt();
+    let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+    let dir = base.join(format!(".mizar-conv-{}-{:016x}", std::process::id(), nonce));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 fn collect_tar_virtual<R: Read>(
     reader: R,
     out: &mut Vec<VirtualInputFile>,
     read_total: &mut u64,
-    max_bytes: u64,
+    ram_limit: u64,
+    archive_file_size: u64,
+    guard_opts: &ExtractOptions,
     progress: Option<ProgressCallback<'_>>,
-) -> Result<(), MizarError> {
+) -> Result<bool, MizarError> {
     let mut ar = tar::Archive::new(reader);
     for entry_res in ar.entries()? {
         let mut entry = entry_res?;
@@ -1019,10 +1176,22 @@ fn collect_tar_virtual<R: Read>(
         let path_str = entry.path()?.to_string_lossy().into_owned();
         let norm = normalize_archive_path(&path_str).map_err(FormatError::from)?;
         let mtime = entry.header().mtime().unwrap_or(0) as i64;
-        let rem = max_bytes.saturating_sub(*read_total);
+        let rem = ram_limit.saturating_sub(*read_total);
         let hint = entry.header().size().unwrap_or(0).min(64 * 1024 * 1024) as usize;
-        let data = read_bounded_vec(&mut entry, rem, hint, "tar conversion entry")?;
+        let data = match read_bounded_vec(&mut entry, rem, hint, "tar conversion entry") {
+            Ok(d) => d,
+            Err(MizarError::ZipBombDetected(_)) => {
+                check_legacy_ratio(
+                    read_total.saturating_add(rem).saturating_add(1),
+                    archive_file_size,
+                    guard_opts,
+                )?;
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
         *read_total = read_total.saturating_add(data.len() as u64);
+        check_legacy_ratio(*read_total, archive_file_size, guard_opts)?;
         out.push(VirtualInputFile {
             archive_path: norm.clone(),
             data,
@@ -1038,7 +1207,7 @@ fn collect_tar_virtual<R: Read>(
             });
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn list_7z(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFileEntry>, MizarError> {
