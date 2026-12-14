@@ -8,9 +8,9 @@
 
 | 扩展名 | 挡位枚举 | 名称 | 默认主压缩算法 | 默认分块目标 | 定位 |
 | :--- | :---: | :--- | :--- | :---: | :--- |
-| **`.mzf`** | `1` | `Fast`（极速档） | LZ4（动态熵探测跳过不可压媒体） | 256 KiB | 极致吞吐，对齐/超越 Bandizip 速度 |
-| **`.mzb`** | `2` | `Balanced`（均衡档，默认） | Zstd Level 6 + 动态熵探测 + 固实去重 | 512 KiB~1 MiB | 速度与体积的黄金平衡，稳压传统 ZIP |
-| **`.mzx`** | `3` | `Extreme`（极限档） | LZMA2 (最高 64 MiB 固实字典) + 智能 PE/ELF BCJ | 4~64 MiB | 对齐并超越 7-Zip Ultra 体积，多核并行兼顾秒搜 |
+| **`.mzf`** | `1` | `Fast`（极速档） | LZ4（动态熵探测跳过不可压媒体） | 256 KiB | 高吞吐优先，适合大文件与临时打包 |
+| **`.mzb`** | `2` | `Balanced`（均衡档，默认） | Zstd Level 6 + 动态熵探测 + 固实去重 | 512 KiB~1 MiB | 速度与体积均衡，适合日常打包 |
+| **`.mzx`** | `3` | `Extreme`（极限档） | LZMA2 (最高 64 MiB 固实字典) + 智能 PE/ELF BCJ | 4~64 MiB | 固实块高压缩率，多核并行并支持免解压检索 |
 
 > 所有解析器必须通过偏移 `0` 的魔数 `MZAR` 与文件头字段识别归档，**严禁依赖文件后缀名决定解码逻辑**（即便用户重命名后缀也必须正常读取）。
 
@@ -96,7 +96,7 @@
 
 1. **独立随机分舱密钥**：每个分舱生成独立 256-bit 真随机密钥 `compartment_key`，并派生独立的 `verify_key / chunk_key / meta_key`。不同权限分舱绝不共享固实压缩块、绝不共享 FastCDC 去重表、也绝不共享全文倒排索引，同时被多把钥匙共享的目录（如 `公共/`）归入对应交集分舱，仅存储一次零冗余。
 2. **`KeyRing` 密钥环（`SectionType = 5`）**：包含若干固定结构的 `KeySlot { slot_id, nonce[24], wrapped_grant }`。解锁时仅对用户输入口令执行**一次** Argon2id 派生 `SlotWrapKey`，遍历尝试 XChaCha20-Poly1305 解包（AAD 严格绑定 `(header_prefix[0..48], "mizar-v1.1-slot", slot_id)`）。
-3. **零元数据泄漏与 0.1 秒钥匙环热管理**：角色标签（`label`）、授权范围（`scopes`）以及该钥匙被授予的分舱列表（`CompartmentGrant { compartment_id, compartment_key, chunk_table_offset/len, manifest_offset/len, index_dir_offset/len, root_mac }`）全部密封在 `wrapped_grant` 密文中。持有分域钥匙的用户无法知晓归档内其他未授权目录的存在、文件名、数量乃至其他角色名称。管理员主槽位（`is_master = true`）的 `KeyGrant` 密文尾部可选附带 `slot_directory`（各非主槽位的元数据摘要，前向兼容旧版解析器），支持在不重写任何数据块的前提下 **0.1 秒热更新钥匙环**（改密、新增分舱对齐钥匙、重置遗忘密码，以及撤销槽位并对尾部旧字节执行物理清零擦除）。
+3. **零元数据泄漏与钥匙环管理**：角色标签（`label`）、授权范围（`scopes`）以及该钥匙被授予的分舱列表（`CompartmentGrant { compartment_id, compartment_key, chunk_table_offset/len, manifest_offset/len, index_dir_offset/len, root_mac }`）全部密封在 `wrapped_grant` 密文中。持有分域钥匙的用户无法知晓归档内其他未授权目录的存在、文件名、数量乃至其他角色名称。管理员主槽位（`is_master = true`）的 `KeyGrant` 密文尾部可选附带 `slot_directory`（各非主槽位的元数据摘要，前向兼容旧版解析器），支持在不重写任何数据块的前提下**更新钥匙环**（改密、新增分舱对齐钥匙、重置遗忘密码，以及撤销槽位并对尾部旧字节执行物理清零擦除）。
 
 ### 3.5 智能分卷约定（`.part001.<ext>`，兼容 `.001`）
 

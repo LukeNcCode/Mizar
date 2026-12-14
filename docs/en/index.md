@@ -9,7 +9,7 @@ Mizar is a desktop and CLI archive manager supporting native `.mzf / .mzb / .mzx
 | [Getting Started](/en/guide/getting-started) | Installer vs portable builds, `.mzf / .mzb / .mzx` tiers, Windows context menus & Preview Pane |
 | [Remote Archives & Auth](/en/guide/remote) | HTTP Range direct read, [Basic / WebDAV & Bearer Token](/en/guide/remote#auth), proxy, `mizar serve` |
 | [Search, Mount & Volumes](/en/guide/search-and-mount) | Zero-extract text/regex & PDF/Office search, read-only drive mount, split volumes, snapshots |
-| [Encryption & Security](/en/guide/security) | Stealth encryption, MultiScope keys & 0.1s KeyRing, zip-bomb / malformed archive guards |
+| [Encryption & Security](/en/guide/security) | Stealth encryption, MultiScope keys & KeyRing management, zip-bomb / malformed archive guards |
 | [CLI Reference](/en/reference/cli) | Complete `mizar` subcommands, remote auth flags, and environment variables |
 
 ## Quick Answers

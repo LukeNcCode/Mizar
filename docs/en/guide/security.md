@@ -10,12 +10,12 @@ Mizar derives keys with `Argon2id` and authenticates every data chunk with `XCha
 | **Content Only** | Visible without password | File payloads and search index encrypted | Share recognizable directory listings while protecting contents |
 | **MultiScope (Multi-Key)** | Each key only decrypts its authorized paths | Isolated per-scope data keys | Distribute one archive where different recipients unlock different folders |
 
-### MultiScope & 0.1s KeyRing Management
+### MultiScope & KeyRing Management
 
 In **MultiScope** mode, packing creates one **Master Password** (full access) plus up to 63 **Scoped Keys** restricted to chosen files or folders:
 
 - Each compartment is encrypted with an independent Data Encryption Key (DEK); a scoped key cannot cryptographically decrypt filenames, payloads, or index entries outside its scope.
-- Opening the archive with the Master password allows **adding, resetting, or revoking scoped keys in ~0.1s** without recompressing any payload data.
+- Opening the archive with the Master password allows **adding, resetting, or revoking scoped keys in place** by updating only the trailer metadata, without recompressing payload data.
 - Single-key encrypted archives also support zero-recompression password rotation.
 
 ::: tip High-Strength KDF

@@ -69,7 +69,7 @@
   "cmd.inspectorTip": "顯示/隱藏詳情檢查器",
   "cmd.mutDisabledRemote": "遠端壓縮包為唯讀檢視",
   "cmd.mutDisabledSplit": "分卷壓縮包請先合併再修改",
-  "cmd.mutDisabledMulti": "多金鑰壓縮包不支援原地修改",
+  "cmd.mutDisabledMulti": "多金鑰壓縮包不支援修改",
   "cmd.shell": "系統整合: {state}",
   "cmd.shellTip": "開關檔案總管預覽窗格與右鍵選單",
   "cmd.sidebarTip": "顯示/隱藏目錄樹",

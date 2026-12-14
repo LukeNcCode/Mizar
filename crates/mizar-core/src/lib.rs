@@ -5545,7 +5545,7 @@ pub fn remove_paths_with_progress(
         0.65,
         0,
         0,
-        format!("正在提交快照 v{new_version}（移除 {files_removed} 个文件，零重压）..."),
+        format!("正在提交快照 v{new_version}（移除 {files_removed} 个文件，无需重新压缩）..."),
     );
 
     let mut file = OpenOptions::new().read(true).write(true).open(archive_path)?;
@@ -5855,7 +5855,7 @@ pub fn compact_archive_with_progress(
     // 5. Write compacted archive atomically via temp sibling + fsync + MoveFileExW!
     emitter.emit(
         true,
-        "零重压写出活跃块",
+        "写出活跃数据块",
         0.60,
         0,
         total_live_chunks as u64,
@@ -5932,7 +5932,7 @@ pub fn compact_archive_with_progress(
             });
             emitter.emit(
                 false,
-                "零重压写出活跃块",
+                "写出活跃数据块",
                 0.60 + 0.30 * ((idx + 1) as f32 / total_live_chunks.max(1) as f32),
                 (idx + 1) as u64,
                 total_live_chunks as u64,

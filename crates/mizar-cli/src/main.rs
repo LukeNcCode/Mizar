@@ -64,7 +64,7 @@ impl RemoteAuthArgs {
 #[command(
     name = "mizar",
     version,
-    about = "Mizar — Fast, encrypted, instant-searchable archive engine (.mzf / .mzb / .mzx)"
+    about = "Mizar — Archive engine with encryption and full-text search (.mzf / .mzb / .mzx)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -158,7 +158,7 @@ enum Commands {
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Zero-extract millisecond full-text & regex search inside a Mizar archive, URL, or folder of archives
+    /// Zero-extract full-text & regex search inside a Mizar archive, URL, or folder of archives
     Search {
         /// Local archive path, split volume (.001), http(s):// URL, OR directory of archives for cross-archive search
         archive: String,
@@ -289,7 +289,7 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Rotate password without recompressing data (0.1s O(1) for MultiScope; zero-recompress AEAD stream for single-key)
+    /// Rotate password without recompressing data (tail KeyRing update for MultiScope; AEAD stream rekey for single-key)
     Passwd {
         archive: PathBuf,
         /// Current password (omit to prompt securely)
@@ -299,7 +299,7 @@ enum Commands {
         #[arg(long)]
         new_password: Option<String>,
     },
-    /// 0.1s KeyRing management for MultiScope archives (list, add, reset, revoke scoped keys)
+    /// KeyRing management for MultiScope archives (list, add, reset, revoke scoped keys)
     Keys {
         #[command(subcommand)]
         action: KeysAction,
@@ -348,7 +348,7 @@ enum KeysAction {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Add a new scoped key in ~0.1s (zero data recompression)
+    /// Add a new scoped key in place without recompressing data
     Add {
         archive: PathBuf,
         /// Role label (e.g. "审计组")
@@ -364,7 +364,7 @@ enum KeysAction {
         #[arg(long)]
         key_password: Option<String>,
     },
-    /// Revoke (delete) a scoped key slot in ~0.1s and wipe it from the archive
+    /// Revoke (delete) a scoped key slot and wipe its bytes from the archive
     Revoke {
         archive: PathBuf,
         /// Slot ID to revoke (see `mizar keys list`; cannot revoke Master slot #0)
@@ -373,7 +373,7 @@ enum KeysAction {
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Reset a scoped key's password as Master admin in ~0.1s
+    /// Reset a scoped key's password as Master admin without recompressing data
     Reset {
         archive: PathBuf,
         /// Slot ID to reset
@@ -1013,7 +1013,7 @@ fn main() -> Result<()> {
                 archive.display(),
                 st.encryption,
                 if st.zero_data_rewrite {
-                    "O(1) KeyRing hot-swap, 0 data rewritten"
+                    "tail KeyRing updated without rewriting data chunks"
                 } else {
                     "zero-recompression AEAD stream"
                 },

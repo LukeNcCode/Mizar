@@ -423,7 +423,7 @@ pub unsafe fn create_preview_window(
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         IDC_SEARCH_EDIT,
     )?;
-    let cue = to_wide("搜索正文内容（回车秒搜）...");
+    let cue = to_wide("搜索正文内容（回车搜索）...");
     SendMessageW(
         hwnd_search_edit,
         EM_SETCUEBANNER,

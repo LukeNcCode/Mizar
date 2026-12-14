@@ -69,7 +69,7 @@
   "cmd.inspectorTip": "显示/隐藏详情检查器",
   "cmd.mutDisabledRemote": "远程压缩包为只读视图",
   "cmd.mutDisabledSplit": "分卷压缩包请先合并再修改",
-  "cmd.mutDisabledMulti": "多钥匙压缩包不支持原地修改",
+  "cmd.mutDisabledMulti": "多钥匙压缩包不支持修改",
   "cmd.shell": "系统集成: {state}",
   "cmd.shellTip": "开关资源管理器预览窗格与右键菜单",
   "cmd.sidebarTip": "显示/隐藏目录树",

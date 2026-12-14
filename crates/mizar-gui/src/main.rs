@@ -2251,10 +2251,10 @@ async fn append_files(
             return Err(CmdError::plain("请先打开 Mizar 压缩包"));
         };
         if guard.archive.is_none() {
-            return Err(CmdError::plain("仅 Mizar 格式支持零重压增量追加"));
+            return Err(CmdError::plain("仅 Mizar 格式支持增量追加"));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷压缩包暂不支持原地增量追加，请先合并为单包"));
+            return Err(CmdError::plain("分卷压缩包暂不支持增量追加，请先合并为单包"));
         }
         (p.clone(), guard.archive_password.clone())
     };
@@ -2306,7 +2306,7 @@ async fn remove_selected(
             return Err(CmdError::plain("仅 Mizar 格式支持增量移除"));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷压缩包暂不支持原地增量移除，请先合并为单包"));
+            return Err(CmdError::plain("分卷压缩包暂不支持增量移除，请先合并为单包"));
         }
         (p.clone(), guard.archive_password.clone())
     };

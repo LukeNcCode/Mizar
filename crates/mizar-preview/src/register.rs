@@ -321,7 +321,7 @@ pub mod win {
         let pack_items = [
             ("01_fast", "压缩为极速档 (.mzf)", pack_fast.as_str()),
             ("02_balanced", "压缩为均衡档 (.mzb · 推荐)", pack_bal.as_str()),
-            ("03_extreme", "压缩为极限档 (.mzx · 极致体积)", pack_ext.as_str()),
+            ("03_extreme", "压缩为极限档 (.mzx · 最小体积)", pack_ext.as_str()),
             ("04_zip", "压缩为传统 ZIP (.zip)", pack_zip.as_str()),
             ("05_7z", "压缩为传统 7z (.7z)", pack_7z.as_str()),
             ("06_targz", "压缩为传统 TAR.GZ (.tar.gz)", pack_tgz.as_str()),
@@ -359,8 +359,8 @@ pub mod win {
             ("01_here", "解压到当前文件夹", ext_here.as_str()),
             ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
             ("03_open", "用 Mizar 打开浏览", open_gui.as_str()),
-            ("04_to_mzb", "一键转为 Mizar 均衡档 (.mzb · 带搜索)", conv_mzb.as_str()),
-            ("05_to_mzx", "一键转为 Mizar 极限档 (.mzx · 极致体积)", conv_mzx.as_str()),
+            ("04_to_mzb", "转为 Mizar 均衡档 (.mzb · 带搜索)", conv_mzb.as_str()),
+            ("05_to_mzx", "转为 Mizar 极限档 (.mzx · 最小体积)", conv_mzx.as_str()),
         ];
         for ext in LEGACY_EXTENSIONS {
             register_submenu(

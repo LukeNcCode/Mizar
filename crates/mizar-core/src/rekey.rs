@@ -72,7 +72,7 @@ fn load_multi_scope_tail(
 
     if footer.manifest_offset + footer.manifest_len != footer_offset {
         return Err(MizarError::IntegrityFailed(
-            "KeyRing 不位于压缩包尾部，无法执行 O(1) 尾部热更新".into(),
+            "KeyRing 不位于压缩包尾部，无法执行尾部更新".into(),
         ));
     }
 
@@ -308,7 +308,7 @@ pub fn list_multi_scope_keys(
 }
 
 /// Adds a new scoped key by directly selecting one or more `domain_id`s from `list_multi_scope_keys`
-/// in ~0.1s with zero data recompression and guaranteed exact alignment.
+/// in place with zero data recompression and guaranteed exact alignment.
 pub fn add_multi_scope_key_by_domains(
     archive_path: &Path,
     master_password: &str,
@@ -436,7 +436,7 @@ pub fn add_multi_scope_key_by_domains(
     })
 }
 
-/// Adds a new scoped key to a `MultiScope` archive in ~0.1s with zero data recompression!
+/// Adds a new scoped key to a `MultiScope` archive in place without recompressing data.
 /// Strictly verifies compartment alignment so unauthorized files can NEVER leak into the new key.
 pub fn add_multi_scope_key(
     archive_path: &Path,
@@ -510,7 +510,7 @@ pub fn add_multi_scope_key(
             }
             let list: Vec<String> = mixed_tops.into_iter().take(6).collect();
             return Err(MizarError::InvalidInput(format!(
-                "所选路径切分了既有加密分舱（含：{}）。为保证绝对零泄漏隔离，0.1 秒秒加钥匙需按完整分舱目录勾选（或重新打包以拆出新分舱）",
+                "所选路径切分了既有加密分舱（含：{}）。为保证加密隔离，新增钥匙需按完整分舱目录勾选（或重新打包以拆出新分舱）",
                 list.join("、")
             )));
         }
@@ -584,7 +584,7 @@ pub fn add_multi_scope_key(
     })
 }
 
-/// Revokes (deletes) a scoped key slot from a `MultiScope` archive in ~0.1s and physically wipes its tail bytes.
+/// Revokes (deletes) a scoped key slot from a `MultiScope` archive in place and physically wipes its tail bytes.
 pub fn revoke_multi_scope_key(
     archive_path: &Path,
     master_password: &str,
@@ -644,7 +644,7 @@ pub fn revoke_multi_scope_key(
     })
 }
 
-/// Master admin resets a scoped key's password in ~0.1s (works even if the colleague forgot their old password!).
+/// Master admin resets a scoped key's password in place without recompressing data.
 pub fn reset_multi_scope_key_password(
     archive_path: &Path,
     master_password: &str,
@@ -753,7 +753,7 @@ pub fn reset_multi_scope_key_password(
 }
 
 /// Rotates an archive's password without decompressing/recompressing a single data block!
-/// - `MultiScope` archives: ~0.1s O(1) tail KeyRing re-wrap (works for Master OR any department key!).
+/// - `MultiScope` archives: O(1) tail KeyRing re-wrap without recompressing data.
 /// - Single-key (`ContentOnly` / `FullStealth`) archives: zero-recompression AEAD stream re-encryption!
 pub fn change_archive_password_with_progress(
     archive_path: &Path,
@@ -783,7 +783,7 @@ pub fn change_archive_password_with_progress(
         ));
     }
 
-    // Fast path: MultiScope 0.1s O(1) slot re-wrap!
+    // Fast path: MultiScope O(1) tail slot re-wrap without recompression
     if header.encryption_mode.is_multi_scope() {
         drop(reader);
         let (old_size, header_buf, header, footer, mut keyring) =
@@ -824,11 +824,11 @@ pub fn change_archive_password_with_progress(
         )?;
         if let Some(cb) = progress {
             cb(ProgressEvent {
-                phase: "0.1 秒极速换密".to_string(),
+                phase: "更新密码".to_string(),
                 fraction: 1.0,
                 done_bytes: 1,
                 total_bytes: 1,
-                detail: "已完成钥匙环热更新（零数据块重写）".to_string(),
+                detail: "已完成钥匙环更新（未重写数据块）".to_string(),
             });
         }
         return Ok(RekeyStats {
@@ -950,7 +950,7 @@ pub fn change_archive_password_with_progress(
             done_bytes += entry.comp_len as u64;
             if let Some(cb) = progress {
                 cb(ProgressEvent {
-                    phase: "零重压极速换密".to_string(),
+                    phase: "更新加密密码".to_string(),
                     fraction: if total_chunk_bytes > 0 {
                         (done_bytes as f32 / total_chunk_bytes as f32).min(0.95)
                     } else {
@@ -1061,7 +1061,7 @@ pub fn change_archive_password_with_progress(
     atomic_replace_file(&tmp_path, archive_path)?;
     if let Some(cb) = progress {
         cb(ProgressEvent {
-            phase: "零重压极速换密".to_string(),
+            phase: "更新加密密码".to_string(),
             fraction: 1.0,
             done_bytes: total_chunk_bytes,
             total_bytes: total_chunk_bytes,

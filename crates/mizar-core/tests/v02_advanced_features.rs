@@ -132,7 +132,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
     );
     assert!(reopened.verify().is_ok());
 
-    // 2. MultiScope 0.1s KeyRing hot-management (list, change master, add, reset, revoke)
+    // 2. MultiScope in-place KeyRing management (list, change master, add, reset, revoke)
     let src2 = tmp.path().join("corp");
     fs::create_dir_all(src2.join("finance")).unwrap();
     fs::create_dir_all(src2.join("dev")).unwrap();
@@ -175,7 +175,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
     assert_eq!(overview.slots[1].label, "财务部");
     assert_eq!(overview.slots[2].label, "研发部");
 
-    // 0.1s rotate Master password
+    // Rotate Master password in place
     let rm = change_archive_password_with_progress(&multi_arc, "MasterOld#1", "MasterNew#2", None)
         .unwrap();
     assert!(rm.zero_data_rewrite);
@@ -188,7 +188,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
         4
     );
 
-    // 0.1s add a new Auditor key aligned with finance + public compartments
+    // Add a new Auditor key aligned with finance + public compartments
     let ra = add_multi_scope_key(
         &multi_arc,
         "MasterNew#2",
@@ -206,7 +206,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
     assert_eq!(audit_arc.files().len(), 2);
     drop(audit_arc);
 
-    // 0.1s admin reset Dev's forgotten password
+    // Admin reset Dev's forgotten password
     let rr = reset_multi_scope_key_password(&multi_arc, "MasterNew#2", 2, "DevReset#9").unwrap();
     assert!(rr.zero_data_rewrite);
     assert!(MizarArchive::open(&multi_arc, Some("DevOld#1")).is_err());
@@ -215,7 +215,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
     assert_eq!(dev_arc.files().len(), 2);
     drop(dev_arc);
 
-    // 0.1s revoke Finance slot (#1)
+    // Revoke Finance slot (#1)
     let rv = revoke_multi_scope_key(&multi_arc, "MasterNew#2", 1).unwrap();
     assert!(rv.zero_data_rewrite);
     assert_eq!(rv.slot_count, 3);
@@ -243,7 +243,7 @@ fn instant_rekey_single_key_and_multi_scope_keyring_management() {
         4
     );
 
-    // 0.1s add a new key by selecting compartment domain_ids directly from list_multi_scope_keys
+    // Add a new key by selecting compartment domain_ids directly from list_multi_scope_keys
     let ov2 = list_multi_scope_keys(&multi_arc, "MasterNew#2").unwrap();
     let board_dom = ov2
         .compartments
