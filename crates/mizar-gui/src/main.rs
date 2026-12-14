@@ -24,7 +24,7 @@ use mizar_core::{
     RichDocKind, ScopeKeySpec, SearchOptions,
 };
 use mizar_crypto::KdfPreset;
-use mizar_format::{EncryptionMode, Tier};
+use mizar_format::{EncryptionMode, FormatError, Tier};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Theme, Window, WindowEvent};
 use zeroize::Zeroizing;
@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 enum StartupPayload {
     None,
     Open { path: String },
-    PackDialog { paths: Vec<String> },
+    PackDialog { paths: Vec<String>, from_context_menu: bool },
     QuickPack { tier: String, target: String },
     QuickPackLegacy { format: String, target: String },
     QuickExtract { archive: String, to_subfolder: bool },
@@ -57,6 +57,7 @@ fn parse_startup_payload() -> StartupPayload {
         },
         "--pack-dialog" if args.len() >= 2 => StartupPayload::PackDialog {
             paths: args[1..].to_vec(),
+            from_context_menu: true,
         },
         "--quick-extract-here" if args.len() >= 2 => StartupPayload::QuickExtract {
             archive: args[1].clone(),
@@ -83,7 +84,10 @@ fn parse_startup_payload() -> StartupPayload {
             }
             // Dragging a folder, non-archive file, or multiple items onto the Mizar app/desktop icon
             // opens the Pack dialog pre-filled with all dragged paths!
-            StartupPayload::PackDialog { paths: args }
+            StartupPayload::PackDialog {
+                paths: args,
+                from_context_menu: false,
+            }
         }
     }
 }
@@ -191,12 +195,59 @@ impl CmdError {
         match e {
             MizarError::PasswordRequired => Self {
                 code: "PASSWORD_REQUIRED",
-                message: "此归档已加密，请输入密码解锁".to_string(),
+                message: "此压缩包已加密，请输入密码解锁".to_string(),
             },
             MizarError::Crypto(_) => Self {
                 code: "WRONG_PASSWORD",
-                message: "密码错误或归档数据校验未通过，请重新输入".to_string(),
+                message: "密码错误或压缩包数据校验未通过，请重新输入".to_string(),
             },
+            MizarError::ZipBombDetected(detail) => Self {
+                code: "ZIP_BOMB",
+                message: detail,
+            },
+            MizarError::InvalidArchive(detail) => Self {
+                code: "INVALID_ARCHIVE",
+                message: detail,
+            },
+            MizarError::IntegrityFailed(detail) => Self {
+                code: "INTEGRITY_FAILED",
+                message: detail,
+            },
+            MizarError::Format(fe) => match fe {
+                FormatError::UnsafePath(pe) => Self {
+                    code: "SECURITY_BLOCK",
+                    message: pe.to_string(),
+                },
+                FormatError::SectionTooLarge(_, _) | FormatError::ChunkTooLarge(_, _) => Self {
+                    code: "ZIP_BOMB",
+                    message: fe.to_string(),
+                },
+                FormatError::HeaderCrcMismatch | FormatError::FooterCrcMismatch => Self {
+                    code: "INTEGRITY_FAILED",
+                    message: fe.to_string(),
+                },
+                FormatError::Io(io_e) => Self {
+                    code: "ERROR",
+                    message: io_e.to_string(),
+                },
+                other => Self {
+                    code: "INVALID_ARCHIVE",
+                    message: other.to_string(),
+                },
+            },
+            MizarError::Chunk(ce) => {
+                let msg = ce.to_string();
+                let low = msg.to_ascii_lowercase();
+                let code = if low.contains("zip-bomb")
+                    || low.contains("size mismatch")
+                    || low.contains("exceed")
+                {
+                    "ZIP_BOMB"
+                } else {
+                    "INVALID_ARCHIVE"
+                };
+                Self { code, message: msg }
+            }
             other => Self {
                 code: "ERROR",
                 message: other.to_string(),
@@ -890,6 +941,38 @@ fn get_init_state(state: State<'_, AppState>) -> InitResponse {
     }
 }
 
+const DOCS_BASE_URL: &str = "https://lukenccode.github.io/Mizar";
+
+fn build_docs_url(subpath: Option<&str>) -> Result<String, String> {
+    let raw = subpath.unwrap_or("").trim();
+    if raw.is_empty() {
+        return Ok(format!("{DOCS_BASE_URL}/"));
+    }
+    if raw.contains("://")
+        || raw.contains("..")
+        || raw.contains('\\')
+        || raw.starts_with("//")
+        || !raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '#' | '%')
+        })
+    {
+        return Err("无效的文档路径".to_string());
+    }
+    let clean = raw.trim_start_matches('/');
+    if clean.is_empty() {
+        Ok(format!("{DOCS_BASE_URL}/"))
+    } else {
+        Ok(format!("{DOCS_BASE_URL}/{clean}"))
+    }
+}
+
+#[tauri::command]
+fn open_docs_url(subpath: Option<String>) -> Result<String, CmdError> {
+    let url = build_docs_url(subpath.as_deref()).map_err(CmdError::plain)?;
+    open_with_os_default(Path::new(&url)).map_err(CmdError::plain)?;
+    Ok(url)
+}
+
 #[tauri::command]
 fn set_window_theme(window: Window, dark: bool) -> Result<(), CmdError> {
     let theme = if dark { Theme::Dark } else { Theme::Light };
@@ -1071,16 +1154,16 @@ fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
 async fn pick_open_archive() -> Option<String> {
     tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
-            .set_title("打开压缩归档")
+            .set_title("打开压缩包")
             .add_filter(
-                "所有支持的归档 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.tar.gz)",
+                "所有支持的压缩包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.tar.gz)",
                 &["mzf", "mzb", "mzx", "001", "zip", "7z", "tar", "gz", "tgz"],
             )
             .add_filter(
-                "Mizar 归档与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
+                "Mizar 压缩包与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
                 &["mzf", "mzb", "mzx", "001"],
             )
-            .add_filter("传统归档 (*.zip, *.7z, *.tar.gz)", &["zip", "7z", "tar", "gz", "tgz"])
+            .add_filter("传统压缩包 (*.zip, *.7z, *.tar.gz)", &["zip", "7z", "tar", "gz", "tgz"])
             .add_filter("所有文件", &["*"])
             .pick_file()
             .map(|p| p.to_string_lossy().into_owned())
@@ -1124,8 +1207,8 @@ async fn pick_save_archive(tier: String, suggested: Option<String>) -> Option<St
     let ext = parsed_tier.extension().to_string();
     tauri::async_runtime::spawn_blocking(move || {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("选择输出归档路径")
-            .add_filter("Mizar 归档", &[ext.as_str()]);
+            .set_title("选择输出压缩包路径")
+            .add_filter("Mizar 压缩包", &[ext.as_str()]);
         if let Some(ref s) = suggested {
             let p = Path::new(s);
             if let Some(dir) = p.parent() {
@@ -1509,7 +1592,7 @@ async fn open_remote_archive(
     let url_trimmed = req.url.trim().to_string();
     if !is_http_url(&url_trimmed) {
         return Err(CmdError::plain(
-            "请输入有效的 http:// 或 https:// 归档直链 URL",
+            "请输入有效的 http:// 或 https:// 压缩包直链 URL",
         ));
     }
     let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
@@ -1605,7 +1688,7 @@ async fn reload_archive(state: State<'_, AppState>) -> Result<ArchivePayload, Cm
     let (path_buf, pw_zero) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("当前尚未打开归档"));
+            return Err(CmdError::plain("当前尚未打开压缩包"));
         };
         (p, guard.archive_password.clone())
     };
@@ -1715,7 +1798,7 @@ fn get_archive_info(state: State<'_, AppState>) -> Result<ArchiveInfoDto, CmdErr
             active_version: 1,
         })
     } else {
-        Err(CmdError::plain("当前尚未打开任何归档"))
+        Err(CmdError::plain("当前尚未打开任何压缩包"))
     }
 }
 
@@ -1875,7 +1958,7 @@ async fn quick_pack_legacy(
     target: String,
 ) -> Result<PackResultDto, CmdError> {
     let fmt = LegacyFormat::parse(&format)
-        .ok_or_else(|| CmdError::plain(format!("不支持的传统归档格式：{format}")))?;
+        .ok_or_else(|| CmdError::plain(format!("不支持的传统压缩包格式：{format}")))?;
     let target_pb = PathBuf::from(target.trim());
     let parent = target_pb.parent().unwrap_or_else(|| Path::new("."));
     let stem = if target_pb.is_dir() {
@@ -1921,7 +2004,7 @@ async fn convert_legacy(
     } else {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref leg) = guard.legacy else {
-            return Err(CmdError::plain("当前未打开传统格式归档"));
+            return Err(CmdError::plain("当前未打开传统格式压缩包"));
         };
         (leg.path.clone(), leg.password.clone())
     };
@@ -2138,7 +2221,7 @@ async fn extract_single_file(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&archive_path)?
         } else {
-            return Err(MizarError::InvalidInput("当前未打开归档".to_string()));
+            return Err(MizarError::InvalidInput("当前未打开压缩包".to_string()));
         };
         std::fs::write(&out_path, data)?;
         Ok::<_, MizarError>(())
@@ -2162,16 +2245,16 @@ async fn append_files(
     let (arc_path, pw) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读归档为只读视图，不支持尾部增量追加"));
+            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持尾部增量追加"));
         }
         let Some(ref p) = guard.archive_path else {
-            return Err(CmdError::plain("请先打开 Mizar 归档"));
+            return Err(CmdError::plain("请先打开 Mizar 压缩包"));
         };
         if guard.archive.is_none() {
             return Err(CmdError::plain("仅 Mizar 格式支持零重压增量追加"));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷归档暂不支持原地增量追加，请先合并为单包"));
+            return Err(CmdError::plain("分卷压缩包暂不支持原地增量追加，请先合并为单包"));
         }
         (p.clone(), guard.archive_password.clone())
     };
@@ -2214,16 +2297,16 @@ async fn remove_selected(
     let (arc_path, pw) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读归档为只读视图，不支持增量移除"));
+            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持增量移除"));
         }
         let Some(ref p) = guard.archive_path else {
-            return Err(CmdError::plain("请先打开 Mizar 归档"));
+            return Err(CmdError::plain("请先打开 Mizar 压缩包"));
         };
         if guard.archive.is_none() {
             return Err(CmdError::plain("仅 Mizar 格式支持增量移除"));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷归档暂不支持原地增量移除，请先合并为单包"));
+            return Err(CmdError::plain("分卷压缩包暂不支持原地增量移除，请先合并为单包"));
         }
         (p.clone(), guard.archive_password.clone())
     };
@@ -2255,7 +2338,7 @@ async fn remove_selected(
 fn list_snapshots(state: State<'_, AppState>) -> Result<SnapshotListDto, CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
     };
     let snaps = arc
         .list_snapshots()
@@ -2282,7 +2365,7 @@ fn diff_snapshots(
 ) -> Result<Vec<DiffEntryDto>, CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
     };
     let diffs = arc
         .diff_snapshots(from_ver, to_ver)
@@ -2309,7 +2392,7 @@ fn switch_snapshot(
 ) -> Result<ArchivePayload, CmdError> {
     let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(latest) = guard.latest_archive.clone() else {
-        return Err(CmdError::plain("当前未打开 Mizar 归档"));
+        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
     };
     let (display_path, display_name) = if let Some(ref url) = guard.remote_url {
         (url.clone(), remote_display_name(url))
@@ -2363,13 +2446,13 @@ async fn compact_archive(
     let (arc_path, pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读归档为只读视图，不支持整理瘦身"));
+            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持整理瘦身"));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("当前未打开 Mizar 归档"));
+            return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("分卷归档请先合并为单包后再整理瘦身"));
+            return Err(CmdError::plain("分卷压缩包请先合并为单包后再整理瘦身"));
         }
         guard.unmount_if_active();
         guard.archive = None;
@@ -2379,7 +2462,7 @@ async fn compact_archive(
 
     let p_clone = arc_path.clone();
     let pw_clone = pw.clone();
-    let on_prog = emit_progress_factory(app, "整理归档".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "整理压缩包".to_string(), Instant::now());
 
     let compact_res = tauri::async_runtime::spawn_blocking(move || {
         compact_archive_with_progress(&p_clone, pw_clone.as_deref().map(|s| s.as_str()), Some(&on_prog))
@@ -2429,7 +2512,7 @@ async fn verify_archive(state: State<'_, AppState>) -> Result<VerifyResultDto, C
         guard.archive.clone()
     };
     let Some(arc) = arc else {
-        return Err(CmdError::plain("请先打开 Mizar 归档"));
+        return Err(CmdError::plain("请先打开 Mizar 压缩包"));
     };
     let report = tauri::async_runtime::spawn_blocking(move || arc.verify())
         .await
@@ -2459,7 +2542,7 @@ async fn search_archive(
         guard.archive.clone()
     };
     let Some(arc) = arc else {
-        return Err(CmdError::plain("仅 Mizar 归档支持免解压全文检索"));
+        return Err(CmdError::plain("仅 Mizar 压缩包支持免解压全文检索"));
     };
     let q_clone = query.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
@@ -2519,7 +2602,7 @@ async fn preview_text(
         } else if let Some(arc) = arc_opt {
             arc.read_file_prefix(&ap, PREVIEW_MAX_BYTES)
         } else {
-            Err(MizarError::InvalidInput("当前未打开归档".to_string()))
+            Err(MizarError::InvalidInput("当前未打开压缩包".to_string()))
         }
     })
     .await
@@ -2576,7 +2659,7 @@ async fn preview_image(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&ap).map_err(CmdError::from_mizar)?
         } else {
-            return Err(CmdError::plain("当前未打开归档"));
+            return Err(CmdError::plain("当前未打开压缩包"));
         };
         if bytes.len() > MAX_IMG_BYTES {
             return Err(CmdError::plain(
@@ -2594,7 +2677,10 @@ async fn preview_image(
             .into_dimensions()
             .map_err(|e| CmdError::plain(format!("图片头解析失败：{e}")))?;
         if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
-            return Err(CmdError::plain("图片分辨率异常，已安全拦截"));
+            return Err(CmdError {
+                code: "ZIP_BOMB",
+                message: format!("abnormal image dimensions ({w}x{h}) blocked as potential pixel bomb"),
+            });
         }
 
         let mime = match guessed_fmt {
@@ -2673,9 +2759,10 @@ async fn open_native(
 ) -> Result<String, CmdError> {
     const MAX_NATIVE_OPEN_BYTES: u64 = 256 * 1024 * 1024;
     if !is_safe_native_open_ext(&archive_path) {
-        return Err(CmdError::plain(
-            "出于安全考虑，禁止从归档直接启动可执行、脚本、宏文档或未知类型文件，请先手动解压后再打开",
-        ));
+        return Err(CmdError {
+            code: "SECURITY_BLOCK",
+            message: format!("direct launch of '{archive_path}' is blocked (executable, script, macro document, or unverified type); extract manually first"),
+        });
     }
     let (arc_opt, leg_opt, sandbox_root, seq) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
@@ -2715,7 +2802,7 @@ async fn open_native(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&ap).map_err(CmdError::from_mizar)?
         } else {
-            return Err(CmdError::plain("当前未打开归档"));
+            return Err(CmdError::plain("当前未打开压缩包"));
         };
         if (bytes.len() as u64) > MAX_NATIVE_OPEN_BYTES {
             return Err(CmdError::plain(
@@ -2993,13 +3080,13 @@ async fn split_current_archive(
     let (arc_path, cached_pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读归档不支持本地切分分卷"));
+            return Err(CmdError::plain("网络直读压缩包不支持本地切分分卷"));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("请先打开一个本地 Mizar 归档"));
+            return Err(CmdError::plain("请先打开一个本地 Mizar 压缩包"));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("当前归档已经是分卷格式"));
+            return Err(CmdError::plain("当前压缩包已经是分卷格式"));
         }
         if !keep_original {
             guard.unmount_if_active();
@@ -3094,7 +3181,7 @@ async fn merge_volume_archive(
         }
     };
 
-    let on_prog = emit_progress_factory(app, "合并分卷归档".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(app, "合并分卷压缩包".to_string(), Instant::now());
     let st = tauri::async_runtime::spawn_blocking(move || {
         merge_archive_volumes_with_progress(&target_part, None, Some(&on_prog))
     })
@@ -3120,13 +3207,13 @@ async fn change_archive_password(
     let (arc_path, old_pw, cached_pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读归档不支持远程改密"));
+            return Err(CmdError::plain("网络直读压缩包不支持远程改密"));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("请先打开一个本地加密归档"));
+            return Err(CmdError::plain("请先打开一个本地加密压缩包"));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("分卷归档请先合卷后再修改密码"));
+            return Err(CmdError::plain("分卷压缩包请先合卷后再修改密码"));
         }
         let pw = old_password
             .filter(|s| !s.is_empty())
@@ -3204,13 +3291,13 @@ fn resolve_local_master_pw(
 ) -> Result<(PathBuf, Zeroizing<String>), CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     if guard.remote_url.is_some() {
-        return Err(CmdError::plain("网络直读归档不支持远程修改钥匙环"));
+        return Err(CmdError::plain("网络直读压缩包不支持远程修改钥匙环"));
     }
     let Some(p) = guard.archive_path.clone() else {
-        return Err(CmdError::plain("请先打开一个本地多密码分权限归档"));
+        return Err(CmdError::plain("请先打开一个本地多密码分权限压缩包"));
     };
     if is_split_volume_path(&p) {
-        return Err(CmdError::plain("分卷归档请先合卷后再管理钥匙环"));
+        return Err(CmdError::plain("分卷压缩包请先合卷后再管理钥匙环"));
     }
     let pw = explicit
         .filter(|s| !s.is_empty())
@@ -3345,7 +3432,7 @@ async fn multi_search_archives(
         .filter(|p| p.exists())
         .collect();
     if paths.is_empty() {
-        return Err(CmdError::plain("请先选择至少一个包含 Mizar 归档的文件夹或压缩包"));
+        return Err(CmdError::plain("请先选择至少一个包含 Mizar 压缩包的文件夹或文件"));
     }
     let q_clone = query.clone();
     let opts = MultiSearchOptions {
@@ -3410,7 +3497,7 @@ async fn mount_current_archive(
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.unmount_if_active();
         let Some(arc) = guard.archive.clone() else {
-            return Err(CmdError::plain("请先打开一个 Mizar 归档"));
+            return Err(CmdError::plain("请先打开一个 Mizar 压缩包"));
         };
         let lbl = if let Some(ref url) = guard.remote_url {
             remote_display_name(url)
@@ -3466,6 +3553,16 @@ async fn unmount_current_archive(state: State<'_, AppState>) -> Result<(), CmdEr
             .map_err(CmdError::from_mizar)?;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn close_app_window(app: AppHandle, window: Window) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.cleanup();
+    }
+    if window.close().is_err() {
+        app.exit(0);
+    }
 }
 
 #[tauri::command]
@@ -3528,6 +3625,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_init_state,
+            close_app_window,
+            open_docs_url,
             set_window_theme,
             set_window_title,
             list_external_locales,
@@ -3734,5 +3833,34 @@ mod locale_tests {
         }
         assert!(!super::is_windows_reserved_stem("config"));
         assert!(!super::is_windows_reserved_stem("report"));
+    }
+
+    #[test]
+    fn docs_url_builder_allows_safe_subpaths_and_rejects_unsafe_input() {
+        assert_eq!(
+            super::build_docs_url(None).unwrap(),
+            "https://lukenccode.github.io/Mizar/"
+        );
+        assert_eq!(
+            super::build_docs_url(Some("guide/remote#auth")).unwrap(),
+            "https://lukenccode.github.io/Mizar/guide/remote#auth"
+        );
+        assert_eq!(
+            super::build_docs_url(Some("/en/guide/remote#auth")).unwrap(),
+            "https://lukenccode.github.io/Mizar/en/guide/remote#auth"
+        );
+        for bad in [
+            "https://evil.example.com",
+            "javascript:alert(1)",
+            "//evil.example.com",
+            "../secret",
+            "guide/remote?x=1&cmd=calc",
+            "guide/remote\" & calc",
+        ] {
+            assert!(
+                super::build_docs_url(Some(bad)).is_err(),
+                "expected docs url builder to reject: {bad}"
+            );
+        }
     }
 }

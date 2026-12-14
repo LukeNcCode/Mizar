@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.1-dev" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.2-dev" }
           $ver = $tag.TrimStart('v')
           $stage = "dist/Mizar-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -110,8 +110,8 @@ jobs:
       - name: Package CLI tarball
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME:-v0.2.1-dev}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.2.1-dev"; fi
+          TAG="${GITHUB_REF_NAME:-v0.2.2-dev}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.2.2-dev"; fi
           PKG="mizar-${TAG}-${{ matrix.target_name }}"
           mkdir -p "dist/${PKG}"
           cp target/release/mizar "dist/${PKG}/"

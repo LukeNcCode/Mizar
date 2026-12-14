@@ -26,8 +26,8 @@ fn main() {
         r#"1 ICON "{ico_path}"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,2,2,0
+PRODUCTVERSION 0,2,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -40,11 +40,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Mizar Open Source"
             VALUE "FileDescription", "Mizar Archive CLI"
-            VALUE "FileVersion", "0.2.0.0"
+            VALUE "FileVersion", "0.2.2.0"
             VALUE "InternalName", "mizar"
             VALUE "OriginalFilename", "mizar.exe"
             VALUE "ProductName", "Mizar"
-            VALUE "ProductVersion", "0.2.0.0"
+            VALUE "ProductVersion", "0.2.2.0"
         END
     END
     BLOCK "VarFileInfo"

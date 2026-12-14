@@ -85,6 +85,8 @@ pub enum MizarError {
     IntegrityFailed(String),
     #[error("zip-bomb security guard triggered: {0}")]
     ZipBombDetected(String),
+    #[error("invalid or corrupted archive: {0}")]
+    InvalidArchive(String),
     #[error("file not found in archive: {0}")]
     FileNotFound(String),
     #[error("destination file already exists (use --overwrite to replace): {0}")]
@@ -2216,7 +2218,7 @@ fn pack_multi_scope_items_with_progress(
     }
     if opts.scope_keys.len() > 63 {
         return Err(MizarError::InvalidInput(
-            "单份归档最多支持 63 把分域钥匙（含管理员主密码共 64 把）".into(),
+            "单份压缩包最多支持 63 把分域钥匙（含管理员主密码共 64 把）".into(),
         ));
     }
 
@@ -4779,7 +4781,7 @@ pub fn append_paths_with_progress(
 ) -> Result<AppendStats, MizarError> {
     let start_time = Instant::now();
     let emitter = ProgressThrottle::new(progress);
-    emitter.emit(true, "校验现有归档", 0.02, 0, 0, "正在打开并校验现有归档与历史链...");
+    emitter.emit(true, "校验现有压缩包", 0.02, 0, 0, "正在打开并校验现有压缩包与历史链...");
 
     if inputs.is_empty() {
         return Err(MizarError::InvalidInput(
@@ -4798,7 +4800,7 @@ pub fn append_paths_with_progress(
     let existing = MizarArchive::open(archive_path, password)?;
     if existing.header.encryption_mode.is_multi_scope() {
         return Err(MizarError::InvalidInput(
-            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+            "多密码分权限压缩包暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
         ));
     }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {
@@ -5453,7 +5455,7 @@ pub fn remove_paths_with_progress(
 ) -> Result<RemoveStats, MizarError> {
     let start_time = Instant::now();
     let emitter = ProgressThrottle::new(progress);
-    emitter.emit(true, "校验现有归档", 0.10, 0, 0, "正在打开归档并匹配待移除条目...");
+    emitter.emit(true, "校验现有压缩包", 0.10, 0, 0, "正在打开压缩包并匹配待移除条目...");
 
     if targets.is_empty() {
         return Err(MizarError::InvalidInput(
@@ -5475,7 +5477,7 @@ pub fn remove_paths_with_progress(
     let existing = MizarArchive::open(archive_path, password)?;
     if existing.header.encryption_mode.is_multi_scope() {
         return Err(MizarError::InvalidInput(
-            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+            "多密码分权限压缩包暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
         ));
     }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {
@@ -5639,7 +5641,7 @@ pub fn compact_archive_with_progress(
     let existing = MizarArchive::open(archive_path, password)?;
     if existing.header.encryption_mode.is_multi_scope() {
         return Err(MizarError::InvalidInput(
-            "多密码分权限归档暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
+            "多密码分权限压缩包暂不支持尾部增量修改或瘦身，请修改源目录后重新打包".into(),
         ));
     }
     if existing.header.encryption_mode.is_encrypted() && existing.keys.is_none() {

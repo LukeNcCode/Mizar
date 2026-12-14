@@ -6,11 +6,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let assets_dir = manifest_dir.join("..").join("..").join("assets");
     let ico_app = assets_dir.join("mizar.ico");
+    let png_app_128 = assets_dir.join("mizar-icon-128.png");
     let ico_mzf = assets_dir.join("mizar-mzf.ico");
     let ico_mzb = assets_dir.join("mizar-mzb.ico");
     let ico_mzx = assets_dir.join("mizar-mzx.ico");
 
-    for p in [&ico_app, &ico_mzf, &ico_mzb, &ico_mzx] {
+    for p in [&ico_app, &png_app_128, &ico_mzf, &ico_mzb, &ico_mzx] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     println!("cargo:rerun-if-changed=ui");

@@ -934,7 +934,7 @@ impl PreviewUiState {
                 self.needs_password = true;
                 self.show_preview_box = false;
                 self.clear_listview();
-                self.set_status("隐身加密归档，输入密码后查看", false);
+                self.set_status("隐身加密压缩包，输入密码后查看", false);
             }
             Err(MizarError::Crypto(_)) => {
                 self.needs_password = true;
@@ -945,7 +945,7 @@ impl PreviewUiState {
                 self.needs_password = false;
                 self.show_preview_box = false;
                 self.clear_listview();
-                self.set_status(&format!("无法读取归档：{e}"), true);
+                self.set_status(&format!("无法读取压缩包：{e}"), true);
             }
         }
         self.update_control_visibility();

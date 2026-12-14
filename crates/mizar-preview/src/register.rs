@@ -10,9 +10,9 @@ pub const IID_IPREVIEWHANDLER_STR: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f
 pub const PROGID_MIZAR_ARCHIVE: &str = "Mizar.Archive";
 /// Per-tier ProgIDs: (extension, ProgID, Explorer display description, icon index inside mizar-gui.exe).
 pub const MIZAR_TIER_TYPES: [(&str, &str, &str, u32); 3] = [
-    (".mzf", "Mizar.Archive.mzf", "Mizar 极速压缩归档 (.mzf)", 1),
-    (".mzb", "Mizar.Archive.mzb", "Mizar 均衡压缩归档 (.mzb)", 2),
-    (".mzx", "Mizar.Archive.mzx", "Mizar 极限压缩归档 (.mzx)", 3),
+    (".mzf", "Mizar.Archive.mzf", "Mizar 极速压缩包 (.mzf)", 1),
+    (".mzb", "Mizar.Archive.mzb", "Mizar 均衡压缩包 (.mzb)", 2),
+    (".mzx", "Mizar.Archive.mzx", "Mizar 极限压缩包 (.mzx)", 3),
 ];
 pub const MIZAR_EXTENSIONS: [&str; 3] = [".mzf", ".mzb", ".mzx"];
 pub const LEGACY_EXTENSIONS: [&str; 5] = [".zip", ".7z", ".tar", ".gz", ".tgz"];

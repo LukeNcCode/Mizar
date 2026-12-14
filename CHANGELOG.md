@@ -2,6 +2,28 @@
 
 All notable changes to **Mizar** will be documented in this file.
 
+## [0.2.2] - 2026-12-14
+
+### Added
+- **Security & Invalid-Archive Alert Modal (`mizar-gui`)**:
+  - Added a dedicated high-visibility alert dialog for zip bombs (`ZIP_BOMB`), malformed or mislabeled archives (`INVALID_ARCHIVE`), path/executable blocks (`SECURITY_BLOCK`), and integrity verification failures (`INTEGRITY_FAILED`) across all 4 built-in locales in both Light and Dark themes.
+- **Bilingual Documentation Site & In-App Docs Links (`docs/`, `.github/workflows/docs.yml`, `mizar-gui`)**:
+  - Built a bilingual (Simplified Chinese & English) VitePress wiki deployed via GitHub Pages covering Getting Started, Remote Archives & Auth (`Basic / WebDAV` and `Bearer Token`), Search/Mount/Volumes, Encryption/Security, and CLI Reference.
+  - Added a toolbar documentation icon button (auto-selecting Chinese or English docs based on active UI language) and a direct help icon in the Open Remote Archive modal opening the authentication section in the default browser via `open_docs_url`.
+
+### Changed
+- **Refreshed App & File Association Icons (`assets/`)**:
+  - Replaced the application icon (`mizar.ico`, `mizar-icon.png`, `mizar-icon-128.png`) and `.mzf / .mzb / .mzx` file-type icons (`mizar-mzf.ico`, `mizar-mzb.ico`, `mizar-mzx.ico`) with the light flat geometric Mizar mark, optically tuned across `16`–`256` px frames.
+- **Context-Menu Auto-Close**:
+  - Explorer right-click quick actions (extract, pack, convert, and context-menu pack dialog) now close the window automatically upon completion; tasks started from inside the main window remain open. Security alerts keep the window open with **Close Window** and **Enter App** actions.
+- **Clearer Chinese Terminology**:
+  - Updated Chinese UI, dialog, error, and Explorer integration labels from 「归档 / 封存」 to 「压缩包 / 壓縮包」.
+
+### Fixed & Hardened
+- **Zip-Bomb & Format Diagnostics (`mizar-core::legacy`)**:
+  - Added `MizarError::InvalidArchive` and file header magic-byte sniffing (empty, ZIP, GZIP, 7z, RAR, BZip2, XZ, Zstd, MZAR, HTML/XML) so truncated or mislabeled files (such as missing ZIP EOCD) report the actual format mismatch instead of a misleading `invalid input path` error.
+  - Tightened per-stream extraction ceilings (`effective_legacy_max_bytes`) across ZIP, 7z, TAR, and TAR.GZ with automatic partial-file cleanup on abort, and added detection for non-recursive overlapping-entry ZIP bombs.
+
 ## [0.2.1] - 2026-12-14
 
 ### Added

@@ -13,7 +13,7 @@
 
   const state = {
     theme: localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
-    version: '0.2.1',
+    version: '0.2.2',
     previewPaneEnabled: false,
     sidebarOpen: true,
     inspectorOpen: true,
@@ -42,6 +42,7 @@
     modal: null,
     progress: null,
     recent: loadRecent(),
+    contextMenuSession: false,
   };
 
   /* ---------------- Utilities ---------------- */
@@ -168,6 +169,8 @@
     trash: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12M8 6V4.5A1 1 0 019 3.5h2a1 1 0 011 1V6m2.5 0l-.7 9.8a1.5 1.5 0 01-1.5 1.4H7.7a1.5 1.5 0 01-1.5-1.4L5.5 6"/></svg>`,
     history: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10a6.5 6.5 0 101.6-4.3"/><path d="M3.5 3.8v2.8h2.8"/><path d="M10 6.5V10l2.4 1.6"/></svg>`,
     shield: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3l5.5 2.2v4.6c0 3.4-2.3 5.8-5.5 7.2-3.2-1.4-5.5-3.8-5.5-7.2V5.2L10 3z"/><path d="M7.6 10.2l1.6 1.6 3.3-3.4"/></svg>`,
+    shieldAlert: (s = 22) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 2.8v5.5c0 4.2-2.9 7.2-7 8.9-4.1-1.7-7-4.7-7-8.9V5.8L12 3z"/><path d="M12 8.2v4.6"/><circle cx="12" cy="15.8" r="0.7" fill="currentColor" stroke="none"/></svg>`,
+    alertTriangle: (s = 22) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L2.4 17.6A1.9 1.9 0 004.1 20.5h15.8a1.9 1.9 0 001.7-2.9L13.7 3.9a1.9 1.9 0 00-3.4 0z"/><path d="M12 9v4.5"/><circle cx="12" cy="16.8" r="0.75" fill="currentColor" stroke="none"/></svg>`,
     info: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="M10 9.2v4.2M10 6.6h.01"/></svg>`,
     convert: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h11.5m0 0L12.5 4.5m3 3l-3 3"/><path d="M16 12.5H4.5m0 0l3 3m-3-3l3-3"/></svg>`,
     search: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L16.8 16.8"/></svg>`,
@@ -188,6 +191,8 @@
     drive: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="14" height="11" rx="2"/><path d="M3 11.5h14"/><circle cx="14" cy="13.5" r="0.8" fill="currentColor" stroke="none"/></svg>`,
     multiSearch: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a1.5 1.5 0 011.5-1.5h3.6l1.5 1.6h5.9A1.5 1.5 0 0117 7.6v2.2"/><path d="M3 6v8.5A1.5 1.5 0 004.5 16h4.2"/><circle cx="13.5" cy="13" r="2.7"/><path d="M15.6 15.1L17.5 17"/></svg>`,
     split: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="13" height="3.6" rx="1"/><rect x="3.5" y="8.2" width="13" height="3.6" rx="1"/><rect x="3.5" y="12.9" width="13" height="3.6" rx="1"/></svg>`,
+    book: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 4.5h4.8A2.2 2.2 0 0110 6.5v9.8a1.7 1.7 0 00-1.7-1.4H3.5V4.5z"/><path d="M16.5 4.5h-4.8A2.2 2.2 0 0010 6.5v9.8a1.7 1.7 0 011.7-1.4h4.8V4.5z"/></svg>`,
+    help: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="M8.1 7.9a2 2 0 013.8.7c0 1.3-1.9 1.6-1.9 2.8"/><circle cx="10" cy="13.9" r="0.65" fill="currentColor" stroke="none"/></svg>`,
     more: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="currentColor"><circle cx="5" cy="10" r="1.4"/><circle cx="10" cy="10" r="1.4"/><circle cx="15" cy="10" r="1.4"/></svg>`,
   };
 
@@ -347,6 +352,80 @@
       .map((r) => r.entry.path);
   }
 
+  function isSecurityAlertError(err) {
+    if (!err || !err.code) return false;
+    return (
+      err.code === 'ZIP_BOMB' ||
+      err.code === 'INVALID_ARCHIVE' ||
+      err.code === 'SECURITY_BLOCK' ||
+      err.code === 'INTEGRITY_FAILED'
+    );
+  }
+
+  function openSecurityAlertModal(err, opts = {}) {
+    const code = (err && err.code) || 'ERROR';
+    const detail = (err && err.message) || t('common.unknownError');
+    let severity = 'warning';
+    let badge = t('alert.badgeInvalid');
+    let title = t('alert.opFailTitle');
+    let sub = t('alert.opFailSub');
+    let hint = null;
+
+    if (code === 'ZIP_BOMB') {
+      severity = 'danger';
+      badge = t('alert.badgeBlocked');
+      title = t('alert.bombTitle');
+      sub = t('alert.bombSub');
+      hint = t('alert.bombHint');
+    } else if (code === 'SECURITY_BLOCK') {
+      severity = 'danger';
+      badge = t('alert.badgeBlocked');
+      title = t('alert.securityTitle');
+      sub = t('alert.securitySub');
+      hint = t('alert.securityHint');
+    } else if (code === 'INTEGRITY_FAILED') {
+      severity = 'danger';
+      badge = t('alert.badgeBlocked');
+      title = t('alert.integrityTitle');
+      sub = t('alert.integritySub');
+      hint = t('alert.integrityHint');
+    } else if (code === 'INVALID_ARCHIVE') {
+      severity = 'warning';
+      badge = t('alert.badgeInvalid');
+      title = t('alert.invalidTitle');
+      sub = t('alert.invalidSub');
+      hint = t('alert.invalidHint');
+    }
+
+    state.modal = {
+      type: 'security_alert',
+      code,
+      severity,
+      badge,
+      title,
+      sub,
+      hint,
+      detail,
+      targetPath: opts.targetPath || '',
+      autoCloseOnDismiss: !!opts.autoCloseOnDismiss,
+    };
+    renderModal();
+    setTimeout(() => {
+      document.getElementById('sa-ok')?.focus();
+    }, 20);
+  }
+
+  async function closeAppAfterQuickAction() {
+    if (state.progress) {
+      state.progress.fraction = 1;
+      renderModal();
+    }
+    await new Promise((r) => setTimeout(r, 220));
+    try {
+      await invoke('close_app_window');
+    } catch {}
+  }
+
   /* ---------------- Core Backend Actions ---------------- */
 
   async function doOpenArchive(path, password = null) {
@@ -391,6 +470,8 @@
           targetPath: path,
           errorMsg: err.message,
         });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: path });
       }
       setStatus(err.message, 'error');
     } finally {
@@ -461,6 +542,8 @@
           targetPath: url,
           errorMsg: err.message,
         });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: url });
       } else if (state.modal && state.modal.type === 'remote') {
         state.modal.errorMsg = err.message;
       } else {
@@ -522,6 +605,9 @@
         setStatus(err.message, 'error');
       } else {
         setStatus(t('status.extractFailed', { msg: err.message }), 'error');
+        if (isSecurityAlertError(err)) {
+          openSecurityAlertModal(err, { targetPath: state.archive ? state.archive.path : '' });
+        }
       }
     } finally {
       state.busy = false;
@@ -530,9 +616,10 @@
     }
   }
 
-  async function doQuickExtract(archivePath, toSubfolder, password = null) {
+  async function doQuickExtract(archivePath, toSubfolder, password = null, autoClose = false) {
     state.busy = true;
     showProgressModal(toSubfolder ? t('prog.quickExtractSub') : t('prog.quickExtractHere'));
+    let shouldAutoClose = false;
     try {
       const res = await invoke('extract_archive', {
         req: {
@@ -553,6 +640,10 @@
         }),
         'success'
       );
+      if (autoClose) {
+        shouldAutoClose = true;
+        await closeAppAfterQuickAction();
+      }
     } catch (e) {
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
@@ -560,20 +651,29 @@
           mode: 'quick_extract',
           targetPath: archivePath,
           toSubfolder,
+          autoClose,
           errorMsg: err.message,
+        });
+      } else {
+        openSecurityAlertModal(err, {
+          targetPath: archivePath,
+          autoCloseOnDismiss: autoClose && !state.archive,
         });
       }
       setStatus(err.message, 'error');
     } finally {
       state.busy = false;
-      hideProgressModal();
-      renderAll();
+      if (!shouldAutoClose) {
+        hideProgressModal();
+        renderAll();
+      }
     }
   }
 
-  async function doQuickPack(tier, targetPath) {
+  async function doQuickPack(tier, targetPath, autoClose = false) {
     state.busy = true;
     showProgressModal(t('prog.quickPack', { tier }));
+    let shouldAutoClose = false;
     try {
       const stats = await invoke('quick_pack', { tier, target: targetPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
@@ -587,19 +687,34 @@
         }),
         'success'
       );
-      await doOpenArchive(stats.output_path, null);
+      if (autoClose) {
+        shouldAutoClose = true;
+        await closeAppAfterQuickAction();
+      } else {
+        await doOpenArchive(stats.output_path, null);
+      }
     } catch (e) {
-      setStatus(t('status.quickPackFailed', { msg: parseErr(e).message }), 'error');
+      const err = parseErr(e);
+      setStatus(t('status.quickPackFailed', { msg: err.message }), 'error');
+      if (autoClose || isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, {
+          targetPath,
+          autoCloseOnDismiss: autoClose && !state.archive,
+        });
+      }
     } finally {
       state.busy = false;
-      hideProgressModal();
-      renderAll();
+      if (!shouldAutoClose) {
+        hideProgressModal();
+        renderAll();
+      }
     }
   }
 
-  async function doQuickPackLegacy(format, targetPath) {
+  async function doQuickPackLegacy(format, targetPath, autoClose = false) {
     state.busy = true;
     showProgressModal(t('prog.quickPackLegacy', { format: format.toUpperCase() }));
+    let shouldAutoClose = false;
     try {
       const stats = await invoke('quick_pack_legacy', { format, target: targetPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
@@ -610,21 +725,37 @@
         ratio,
         ms: stats.elapsed_ms,
       });
-      await doOpenArchive(stats.output_path, null);
-      setStatus(msg, 'success');
+      if (autoClose) {
+        shouldAutoClose = true;
+        setStatus(msg, 'success');
+        await closeAppAfterQuickAction();
+      } else {
+        await doOpenArchive(stats.output_path, null);
+        setStatus(msg, 'success');
+      }
     } catch (e) {
-      setStatus(t('status.legacyPackFailed', { msg: parseErr(e).message }), 'error');
+      const err = parseErr(e);
+      setStatus(t('status.legacyPackFailed', { msg: err.message }), 'error');
+      if (autoClose || isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, {
+          targetPath,
+          autoCloseOnDismiss: autoClose && !state.archive,
+        });
+      }
     } finally {
       state.busy = false;
-      hideProgressModal();
-      renderAll();
+      if (!shouldAutoClose) {
+        hideProgressModal();
+        renderAll();
+      }
     }
   }
 
-  async function doConvertLegacy(tier, inputPath = null) {
+  async function doConvertLegacy(tier, inputPath = null, autoClose = false) {
     if (state.busy) return;
     state.busy = true;
     showProgressModal(t('prog.convert', { tier }));
+    let shouldAutoClose = false;
     try {
       const stats = await invoke('convert_legacy', { tier, inputPath });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
@@ -635,14 +766,29 @@
         ratio,
         ms: stats.elapsed_ms,
       });
-      await doOpenArchive(stats.output_path, null);
-      setStatus(msg, 'success');
+      if (autoClose) {
+        shouldAutoClose = true;
+        setStatus(msg, 'success');
+        await closeAppAfterQuickAction();
+      } else {
+        await doOpenArchive(stats.output_path, null);
+        setStatus(msg, 'success');
+      }
     } catch (e) {
-      setStatus(t('status.convertFailed', { msg: parseErr(e).message }), 'error');
+      const err = parseErr(e);
+      setStatus(t('status.convertFailed', { msg: err.message }), 'error');
+      if (autoClose || isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, {
+          targetPath: inputPath || (state.archive ? state.archive.path : ''),
+          autoCloseOnDismiss: autoClose && !state.archive,
+        });
+      }
     } finally {
       state.busy = false;
-      hideProgressModal();
-      renderAll();
+      if (!shouldAutoClose) {
+        hideProgressModal();
+        renderAll();
+      }
     }
   }
 
@@ -662,6 +808,9 @@
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: err.message });
       } else {
         setStatus(t('status.extractSingleFailed', { msg: err.message }), 'error');
+        if (isSecurityAlertError(err)) {
+          openSecurityAlertModal(err, { targetPath: archivePath });
+        }
       }
     } finally {
       state.busy = false;
@@ -767,6 +916,8 @@
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errVerify') });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: state.archive ? state.archive.path : '' });
       }
       setStatus(t('status.verifyFail', { msg: err.message }), 'error');
     } finally {
@@ -835,6 +986,8 @@
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errOpen') });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: archivePath });
       }
       setStatus(t('status.openNativeFailed', { msg: err.message }), 'error');
     } finally {
@@ -856,6 +1009,8 @@
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errPreview') });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: archivePath });
       }
       setStatus(t('status.previewTextFailed', { msg: err.message }), 'error');
     } finally {
@@ -886,6 +1041,8 @@
       const err = parseErr(e);
       if (err.code === 'PASSWORD_REQUIRED') {
         openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errImg') });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: archivePath });
       }
       setStatus(t('status.previewImgFailed', { msg: err.message }), 'error');
     } finally {
@@ -966,7 +1123,7 @@
     }
   }
 
-  async function openPackModal(initialInputs = []) {
+  async function openPackModal(initialInputs = [], opts = {}) {
     const m = {
       type: 'pack',
       inputs: [...initialInputs],
@@ -984,6 +1141,7 @@
       buildIndex: true,
       errorMsg: null,
       lastCreated: null,
+      autoCloseOnSuccess: !!opts.autoCloseOnSuccess,
     };
     if (m.inputs.length > 0) {
       m.outputPath = await invoke('default_pack_output', {
@@ -1068,6 +1226,9 @@
         setStatus(t('status.mergeCancelled'), 'normal');
       } else {
         setStatus(t('status.mergeFailed', { msg: err.message }), 'error');
+        if (isSecurityAlertError(err)) {
+          openSecurityAlertModal(err, { targetPath: explicitPartPath || (state.archive ? state.archive.path : '') });
+        }
       }
     } finally {
       state.busy = false;
@@ -1189,6 +1350,7 @@
       hint: opts.hint || null,
       targetPath: opts.targetPath || '',
       toSubfolder: !!opts.toSubfolder,
+      autoClose: !!opts.autoClose,
       password: '',
       showPassword: false,
       errorMsg: opts.errorMsg || null,
@@ -1247,6 +1409,9 @@
           <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
             <span>${esc(i18n.shortLabel())}</span>
             ${IC.chevDown(11)}
+          </button>
+          <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
+            <span class="ic">${IC.book(15)}</span>
           </button>
           <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
             <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
@@ -1324,6 +1489,9 @@
             <span>${esc(i18n.shortLabel())}</span>
             <span class="lang-chev">${IC.chevDown(10)}</span>
           </button>
+          <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
+            <span class="ic">${IC.book(15)}</span>
+          </button>
           <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
             <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
           </button>
@@ -1365,6 +1533,7 @@
         showLangMenu(ev.currentTarget);
       }
     });
+    bind('cmd-docs', () => openDocs(''));
     bind('cmd-theme', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
 
     if (!hasArc) return;
@@ -2611,6 +2780,63 @@
     else if (m.type === 'keys') renderKeysModal(backdrop, m);
     else if (m.type === 'split') renderSplitModal(backdrop, m);
     else if (m.type === 'mount_pick') renderMountPickModal(backdrop, m);
+    else if (m.type === 'security_alert') renderSecurityAlertModal(backdrop, m);
+  }
+
+  function renderSecurityAlertModal(backdrop, m) {
+    const sevClass = m.severity === 'danger' ? 'sev-danger' : 'sev-warning';
+    const iconHtml = m.severity === 'danger' ? IC.shieldAlert(22) : IC.alertTriangle(22);
+    const btnClass = m.severity === 'danger' ? 'btn-danger-solid' : 'btn-primary';
+    const okLabel = m.autoCloseOnDismiss ? t('alert.closeWindowBtn') : t('alert.ackBtn');
+    const shortName = m.targetPath ? (m.targetPath.split(/[\\/]/).pop() || m.targetPath) : '';
+
+    backdrop.innerHTML = `
+      <div class="modal-dialog security-alert-dialog ${sevClass}" role="alertdialog" aria-modal="true">
+        <div class="sa-hero">
+          <div class="sa-icon-badge">${iconHtml}</div>
+          <div class="sa-hero-text">
+            <div class="sa-title-row">
+              <div class="sa-title">${esc(m.title)}</div>
+              <span class="sa-badge">${esc(m.badge)}</span>
+            </div>
+            <div class="sa-sub">${esc(m.sub)}</div>
+          </div>
+          <button class="btn-ghost btn-icon" id="sa-close" title="${esc(t('common.close'))}">✕</button>
+        </div>
+        <div class="sa-body">
+          ${m.targetPath ? `
+            <div>
+              <div class="sa-field-label">${esc(t('alert.targetLabel'))}</div>
+              <div class="sa-target-box mono" title="${esc(m.targetPath)}">${esc(shortName)}</div>
+            </div>
+          ` : ''}
+          <div>
+            <div class="sa-field-label">${esc(t('alert.detailLabel'))}</div>
+            <div class="sa-detail-box mono">${esc(m.detail)}</div>
+          </div>
+          ${m.hint ? `<div class="sa-hint">${esc(m.hint)}</div>` : ''}
+        </div>
+        <div class="modal-footer">
+          ${m.autoCloseOnDismiss ? `<button class="btn-std" id="sa-enter-app">${esc(t('alert.enterAppBtn'))}</button>` : ''}
+          <button class="${btnClass}" id="sa-ok">${esc(okLabel)}</button>
+        </div>
+      </div>
+    `;
+
+    const dismissOnly = () => {
+      state.modal = null;
+      renderModal();
+    };
+    const dismissPrimary = () => {
+      if (m.autoCloseOnDismiss) {
+        invoke('close_app_window').catch(() => {});
+      } else {
+        dismissOnly();
+      }
+    };
+    backdrop.querySelector('#sa-ok')?.addEventListener('click', dismissPrimary);
+    backdrop.querySelector('#sa-close')?.addEventListener('click', dismissPrimary);
+    backdrop.querySelector('#sa-enter-app')?.addEventListener('click', dismissOnly);
   }
 
   function renderPackModal(backdrop, m) {
@@ -2787,6 +3013,7 @@
     `;
 
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#pk-add-files')?.addEventListener('click', async () => {
@@ -2992,6 +3219,7 @@
       m.lastCreated = null;
       state.busy = true;
       showProgressModal(m.enableEncrypt && m.encMode === 'multi' ? t('prog.packMulti') : t('prog.pack'));
+      let shouldAutoClose = false;
       try {
         const stats = await invoke('pack_archive', {
           req: {
@@ -3021,14 +3249,31 @@
           }),
           'success'
         );
+        if (m.autoCloseOnSuccess) {
+          shouldAutoClose = true;
+          state.modal = null;
+          await closeAppAfterQuickAction();
+        }
       } catch (e) {
         m.errorMsg = parseErr(e).message;
         setStatus(t('status.packFailed', { msg: m.errorMsg }), 'error');
       } finally {
         state.busy = false;
-        hideProgressModal();
-        renderAll();
+        if (!shouldAutoClose) {
+          hideProgressModal();
+          renderAll();
+        }
       }
+    });
+  }
+
+  function openDocs(section = '') {
+    const loc = (i18n.currentLocale?.() || 'en').toLowerCase();
+    const isZh = loc.startsWith('zh');
+    const clean = String(section || '').replace(/^\/+/, '');
+    const subpath = isZh ? clean : (clean ? `en/${clean}` : 'en/');
+    invoke('open_docs_url', { subpath }).catch((e) => {
+      setStatus(parseErr(e).message, 'error');
     });
   }
 
@@ -3037,7 +3282,10 @@
       <div class="modal-dialog">
         <div class="modal-header">
           <div class="modal-title">${esc(t('remote.title'))}</div>
-          <button class="btn-ghost btn-icon" id="m-close">✕</button>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button class="btn-ghost btn-icon" id="m-remote-docs" title="${esc(t('remote.docsTip'))}">${IC.help(15)}</button>
+            <button class="btn-ghost btn-icon" id="m-close">✕</button>
+          </div>
         </div>
         <div class="modal-body">
           <div>
@@ -3101,6 +3349,7 @@
         reuseSessionAuth: false,
       });
     };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#rm-url')?.addEventListener('input', (ev) => { m.url = ev.target.value; });
@@ -3142,18 +3391,26 @@
         </div>
       </div>
     `;
-    const close = () => { state.modal = null; renderModal(); };
+    const close = () => {
+      if (m.mode === 'quick_extract' && m.autoClose && !state.archive) {
+        invoke('close_app_window').catch(() => {});
+        return;
+      }
+      state.modal = null;
+      renderModal();
+    };
     const submit = () => {
       if (!m.password) { m.errorMsg = t('pw.errEmpty'); renderModal(); return; }
       const pw = m.password;
       if (m.mode === 'quick_extract') {
-        doQuickExtract(m.targetPath, m.toSubfolder, pw);
+        doQuickExtract(m.targetPath, m.toSubfolder, pw, !!m.autoClose);
       } else if (m.mode === 'open_remote') {
         doOpenRemote({ url: m.targetPath, password: pw, reuseSessionAuth: true });
       } else {
         doOpenArchive(m.targetPath, pw);
       }
     };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#pw-toggle')?.addEventListener('click', () => {
@@ -3351,6 +3608,7 @@
     `;
 
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
 
@@ -3462,6 +3720,7 @@
       </div>
     `;
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-ok')?.addEventListener('click', close);
   }
@@ -3557,6 +3816,7 @@
     `;
 
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#ms-add-folder')?.addEventListener('click', async () => {
@@ -3812,6 +4072,7 @@
     `;
 
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#kr-switch-key')?.addEventListener('click', () => {
@@ -4030,6 +4291,7 @@
     `;
 
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelector('#sp-preset')?.addEventListener('change', (ev) => { m.preset = ev.target.value; renderModal(); });
@@ -4094,6 +4356,7 @@
       </div>
     `;
     const close = () => { state.modal = null; renderModal(); };
+    backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
     backdrop.querySelector('#m-close')?.addEventListener('click', close);
     backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
     backdrop.querySelectorAll('[data-drv]').forEach((b) => {
@@ -4121,6 +4384,13 @@
     if (ev.key === 'Escape') {
       hideContextMenu();
       if (state.modal && !state.progress) {
+        if (
+          (state.modal.type === 'security_alert' && state.modal.autoCloseOnDismiss) ||
+          (state.modal.type === 'password' && state.modal.mode === 'quick_extract' && state.modal.autoClose && !state.archive)
+        ) {
+          invoke('close_app_window').catch(() => {});
+          return;
+        }
         state.modal = null;
         renderModal();
       } else if (state.searchQuery) {
@@ -4218,7 +4488,7 @@
     try {
       const init = await invoke('get_init_state');
       state.previewPaneEnabled = !!init.preview_pane_enabled;
-      state.version = init.version || '0.2.1';
+      state.version = init.version || '0.2.2';
       renderAll();
 
       const st = init.startup;
@@ -4229,16 +4499,22 @@
           await doOpenArchive(st.path, null);
         }
       } else if (st && st.kind === 'pack_dialog') {
+        const fromCtx = !!st.from_context_menu;
+        state.contextMenuSession = fromCtx;
         const list = Array.isArray(st.paths) ? st.paths : (st.path ? [st.path] : []);
-        await openPackModal(list);
+        await openPackModal(list, { autoCloseOnSuccess: fromCtx });
       } else if (st && st.kind === 'quick_pack') {
-        await doQuickPack(st.tier, st.target);
+        state.contextMenuSession = true;
+        await doQuickPack(st.tier, st.target, true);
       } else if (st && st.kind === 'quick_pack_legacy') {
-        await doQuickPackLegacy(st.format, st.target);
+        state.contextMenuSession = true;
+        await doQuickPackLegacy(st.format, st.target, true);
       } else if (st && st.kind === 'quick_extract') {
-        await doQuickExtract(st.archive, st.to_subfolder, null);
+        state.contextMenuSession = true;
+        await doQuickExtract(st.archive, st.to_subfolder, null, true);
       } else if (st && st.kind === 'quick_convert') {
-        await doConvertLegacy(st.tier, st.input);
+        state.contextMenuSession = true;
+        await doConvertLegacy(st.tier, st.input, true);
       }
     } catch (e) {
       setStatus(t('status.initFailed', { msg: parseErr(e).message }), 'error');

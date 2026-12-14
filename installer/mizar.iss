@@ -2,7 +2,7 @@
 ; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user default, with optional all-users & CLI PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.2.2"
 #endif
 
 #ifndef MyBuildDir

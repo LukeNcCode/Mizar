@@ -2,6 +2,9 @@
 /target
 /dist
 crates/mizar-gui/gen/
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
 **/*.rs.bk
 *.pdb
 *.exe

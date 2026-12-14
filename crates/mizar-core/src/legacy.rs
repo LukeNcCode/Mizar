@@ -50,6 +50,164 @@ fn check_legacy_ratio(
     Ok(())
 }
 
+/// Computes the tightest streaming output byte cap for legacy extraction so spoofed entry
+/// headers or single-file `.tar.gz`/`.zip`/`.7z` bombs abort mid-stream instead of writing
+/// up to `opts.max_total_bytes` (100 GiB) before the expansion-ratio guard runs.
+fn effective_legacy_max_bytes(archive_size: u64, opts: &ExtractOptions) -> u64 {
+    if opts.allow_high_ratio {
+        return opts.max_total_bytes;
+    }
+    let ratio_cap = ((archive_size.max(1) as f64) * opts.max_expansion_ratio)
+        .min(opts.max_total_bytes as f64) as u64;
+    ratio_cap.max(256 * 1024 * 1024).min(opts.max_total_bytes)
+}
+
+fn sniff_file_signature(path: &Path) -> Option<&'static str> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return Some("empty file (0 bytes)");
+    }
+    let mut buf = [0u8; 16];
+    let n = f.read(&mut buf).ok()?;
+    let head = &buf[..n];
+    if head.starts_with(&[0x50, 0x4B, 0x03, 0x04])
+        || head.starts_with(&[0x50, 0x4B, 0x05, 0x06])
+        || head.starts_with(&[0x50, 0x4B, 0x07, 0x08])
+    {
+        Some("ZIP (PK)")
+    } else if head.starts_with(&[0x1F, 0x8B]) {
+        Some("GZIP (.gz)")
+    } else if head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        Some("7-Zip (.7z)")
+    } else if head.starts_with(&[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07]) {
+        Some("RAR (.rar)")
+    } else if head.starts_with(b"BZh") {
+        Some("BZip2 (.bz2)")
+    } else if head.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+        Some("XZ (.xz)")
+    } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Some("Zstandard (.zst)")
+    } else if head.starts_with(b"MZAR") {
+        Some("Mizar (MZAR)")
+    } else if head.starts_with(b"<!DOC")
+        || head.starts_with(b"<!doc")
+        || head.starts_with(b"<html")
+        || head.starts_with(b"<HTML")
+        || head.starts_with(b"<?xml")
+    {
+        Some("HTML/XML text")
+    } else {
+        None
+    }
+}
+
+fn map_zip_open_error(path: &Path, err: zip::result::ZipError) -> MizarError {
+    match err {
+        zip::result::ZipError::Io(io_e) => MizarError::Io(io_e),
+        other => {
+            let raw = other.to_string();
+            let detail = raw.strip_prefix("invalid Zip archive: ").unwrap_or(&raw);
+            let sig = sniff_file_signature(path);
+            let msg = match sig {
+                Some("empty file (0 bytes)") => {
+                    format!("ZIP parse failed ({detail}): file is empty (0 bytes)")
+                }
+                Some("ZIP (PK)") if detail.contains("EOCD") => format!(
+                    "ZIP parse failed ({detail}): ZIP header found, but End of Central Directory is missing (truncated, corrupted, or malformed ZIP)"
+                ),
+                Some(actual) if actual != "ZIP (PK)" => format!(
+                    "ZIP parse failed ({detail}): file header is {actual}, not a valid ZIP archive"
+                ),
+                _ => format!(
+                    "ZIP parse failed ({detail}): file may be corrupted, truncated, or not a standard ZIP archive"
+                ),
+            };
+            MizarError::InvalidArchive(msg)
+        }
+    }
+}
+
+fn map_zip_entry_error(err: zip::result::ZipError) -> MizarError {
+    match err {
+        zip::result::ZipError::Io(io_e) => MizarError::Io(io_e),
+        zip::result::ZipError::UnsupportedArchive(msg)
+            if msg.to_ascii_lowercase().contains("password")
+                || msg.to_ascii_lowercase().contains("encrypt") =>
+        {
+            MizarError::InvalidArchive(format!(
+                "encrypted ZIP entry is not supported for direct legacy extraction ({msg})"
+            ))
+        }
+        other => MizarError::InvalidArchive(format!("ZIP entry error: {other}")),
+    }
+}
+
+fn open_zip_archive(path: &Path) -> Result<zip::ZipArchive<File>, MizarError> {
+    let file = File::open(path)?;
+    zip::ZipArchive::new(file).map_err(|e| map_zip_open_error(path, e))
+}
+
+fn map_stream_io_err(ctx: &str, e: io::Error) -> MizarError {
+    match e.kind() {
+        io::ErrorKind::InvalidData
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::UnexpectedEof => MizarError::InvalidArchive(format!("{ctx}: {e}")),
+        _ => MizarError::Io(e),
+    }
+}
+
+fn open_targz_decoder(path: &Path) -> Result<GzDecoder<File>, MizarError> {
+    let sig = sniff_file_signature(path);
+    if sig != Some("GZIP (.gz)") {
+        let hint = match sig {
+            Some(actual) => format!("file header is {actual}, not GZIP (.tar.gz)"),
+            None => "missing GZIP header (file may be corrupted or not a .tar.gz archive)".into(),
+        };
+        return Err(MizarError::InvalidArchive(format!(
+            "TAR.GZ parse failed: {hint}"
+        )));
+    }
+    Ok(GzDecoder::new(File::open(path)?))
+}
+
+fn check_zip_declared_bomb(
+    zip: &mut zip::ZipArchive<File>,
+    archive_file_size: u64,
+    opts: &ExtractOptions,
+) -> Result<u64, MizarError> {
+    let total_entries = zip.len();
+    let mut total_raw = 0u64;
+    let mut total_compressed = 0u64;
+    for i in 0..total_entries {
+        let e = zip.by_index_raw(i).map_err(map_zip_entry_error)?;
+        total_raw = total_raw
+            .checked_add(e.size())
+            .ok_or_else(|| MizarError::ZipBombDetected("ZIP declared total size overflow".into()))?;
+        total_compressed = total_compressed.checked_add(e.compressed_size()).ok_or_else(|| {
+            MizarError::ZipBombDetected("ZIP compressed size overflow".into())
+        })?;
+    }
+    // Non-recursive overlapping-entry ZIP bombs (e.g. zbsm/zblg/zbxl) point many directory entries
+    // at shared compressed regions so summed compressed sizes exceed the physical archive size.
+    if !opts.allow_high_ratio
+        && total_compressed > archive_file_size.saturating_mul(2).saturating_add(65536)
+        && total_raw > 16 * 1024 * 1024
+    {
+        return Err(MizarError::ZipBombDetected(format!(
+            "overlapping ZIP entries detected (summed compressed {total_compressed} bytes > archive size {archive_file_size} bytes, declared output {total_raw} bytes)"
+        )));
+    }
+    if total_raw > opts.max_total_bytes {
+        return Err(MizarError::ZipBombDetected(format!(
+            "legacy archive extracted size {total_raw} exceeds safety cap {}",
+            opts.max_total_bytes
+        )));
+    }
+    check_legacy_ratio(total_raw, archive_file_size, opts)?;
+    Ok(total_raw)
+}
+
 use crate::{
     pack_virtual_entries_with_progress, ExtractOptions, ExtractStats, MizarError, PackOptions,
     PackStats, ProgressCallback, ProgressEvent, VirtualInputFile,
@@ -344,7 +502,7 @@ pub fn list_legacy(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFile
     match fmt {
         LegacyFormat::Zip => list_zip(path),
         LegacyFormat::Tar => list_tar(File::open(path)?),
-        LegacyFormat::TarGz => list_tar(GzDecoder::new(File::open(path)?)),
+        LegacyFormat::TarGz => list_tar(open_targz_decoder(path)?),
         LegacyFormat::SevenZ => list_7z(path, password),
     }
 }
@@ -381,13 +539,9 @@ fn read_legacy_file_bounded(
         .ok_or_else(|| MizarError::InvalidInput(format!("unsupported legacy format: {}", path.display())))?;
     match fmt {
         LegacyFormat::Zip => {
-            let file = File::open(path)?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
+            let mut zip = open_zip_archive(path)?;
             for i in 0..zip.len() {
-                let mut entry = zip
-                    .by_index(i)
-                    .map_err(|e| MizarError::InvalidInput(format!("zip entry error: {e}")))?;
+                let mut entry = zip.by_index(i).map_err(map_zip_entry_error)?;
                 if entry.is_dir() {
                     continue;
                 }
@@ -415,7 +569,7 @@ fn read_legacy_file_bounded(
         }
         LegacyFormat::Tar => read_tar_file(File::open(path)?, &target, max_bytes, allow_truncate),
         LegacyFormat::TarGz => {
-            read_tar_file(GzDecoder::new(File::open(path)?), &target, max_bytes, allow_truncate)
+            read_tar_file(open_targz_decoder(path)?, &target, max_bytes, allow_truncate)
         }
         LegacyFormat::SevenZ => {
             let mut found: Option<(Vec<u8>, u64)> = None;
@@ -424,7 +578,7 @@ fn read_legacy_file_bounded(
             let mut f = File::open(path)?;
             let len = f.metadata()?.len();
             let mut sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into())
-                .map_err(map_7z_err)?;
+                .map_err(|e| map_7z_err(path, e))?;
             let res = sz.for_each_entries(|entry, reader| {
                 if !entry.is_directory() {
                     if let Ok(norm) = normalize_archive_path(entry.name()) {
@@ -457,7 +611,7 @@ fn read_legacy_file_bounded(
             if let Some(e) = fatal {
                 return Err(e);
             }
-            res.map_err(map_7z_err)?;
+            res.map_err(|e| map_7z_err(path, e))?;
             found.ok_or(MizarError::FileNotFound(target))
         }
     }
@@ -477,6 +631,7 @@ pub fn extract_legacy_with_progress(
     fs::create_dir_all(dest_dir)?;
 
     let archive_file_size = fs::metadata(path)?.len();
+    let effective_cap = effective_legacy_max_bytes(archive_file_size, opts);
     let mut files_extracted = 0usize;
     let mut bytes_extracted = 0u64;
 
@@ -488,29 +643,22 @@ pub fn extract_legacy_with_progress(
             )));
         }
         check_legacy_ratio(total, archive_file_size, opts)?;
+        if total > effective_cap {
+            return Err(MizarError::ZipBombDetected(format!(
+                "legacy archive extracted size {total} exceeds effective safety cap {effective_cap}"
+            )));
+        }
         Ok(())
     };
 
     match fmt {
         LegacyFormat::Zip => {
-            let file = File::open(path)?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
+            let mut zip = open_zip_archive(path)?;
             let total_entries = zip.len();
-            let mut total_raw = 0u64;
-            for i in 0..total_entries {
-                if let Ok(e) = zip.by_index_raw(i) {
-                    total_raw = total_raw.checked_add(e.size()).ok_or_else(|| {
-                        MizarError::ZipBombDetected("zip declared size overflow".into())
-                    })?;
-                }
-            }
-            check_budget(total_raw)?;
+            let total_raw = check_zip_declared_bomb(&mut zip, archive_file_size, opts)?;
 
             for i in 0..total_entries {
-                let mut entry = zip
-                    .by_index(i)
-                    .map_err(|e| MizarError::InvalidInput(format!("zip entry error: {e}")))?;
+                let mut entry = zip.by_index(i).map_err(map_zip_entry_error)?;
                 if entry.is_dir() {
                     continue;
                 }
@@ -523,10 +671,17 @@ pub fn extract_legacy_with_progress(
                 if let Some(p) = out_path.parent() {
                     fs::create_dir_all(p)?;
                 }
-                let rem = opts.max_total_bytes.saturating_sub(bytes_extracted);
+                let rem = effective_cap.saturating_sub(bytes_extracted);
                 let mut out_f = File::create(&out_path)?;
                 let mut limited = (&mut entry).take(rem.saturating_add(1));
-                let copied = io::copy(&mut limited, &mut out_f)?;
+                let copied = match io::copy(&mut limited, &mut out_f) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        drop(out_f);
+                        let _ = fs::remove_file(&out_path);
+                        return Err(map_stream_io_err("ZIP stream error", e));
+                    }
+                };
                 drop(out_f);
                 bytes_extracted = bytes_extracted.saturating_add(copied);
                 if let Err(e) = check_budget(bytes_extracted) {
@@ -563,7 +718,7 @@ pub fn extract_legacy_with_progress(
         }
         LegacyFormat::TarGz => {
             extract_tar(
-                GzDecoder::new(File::open(path)?),
+                open_targz_decoder(path)?,
                 dest_dir,
                 archive_file_size,
                 opts,
@@ -577,7 +732,7 @@ pub fn extract_legacy_with_progress(
             let mut f = File::open(path)?;
             let len = f.metadata()?.len();
             let mut sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into())
-                .map_err(map_7z_err)?;
+                .map_err(|e| map_7z_err(path, e))?;
             let mut total_raw = 0u64;
             for e in &sz.archive().files {
                 total_raw = total_raw.checked_add(e.size).ok_or_else(|| {
@@ -616,7 +771,7 @@ pub fn extract_legacy_with_progress(
                 if let Some(p) = out_path.parent() {
                     fs::create_dir_all(p)?;
                 }
-                let rem = opts.max_total_bytes.saturating_sub(bytes_extracted);
+                let rem = effective_cap.saturating_sub(bytes_extracted);
                 let mut out_f = File::create(&out_path)?;
                 let mut limited = reader.take(rem.saturating_add(1));
                 let copied = io::copy(&mut limited, &mut out_f)?;
@@ -647,7 +802,7 @@ pub fn extract_legacy_with_progress(
             if let Some(e) = fatal_err {
                 return Err(e);
             }
-            res.map_err(map_7z_err)?;
+            res.map_err(|e| map_7z_err(path, e))?;
         }
     }
 
@@ -693,23 +848,8 @@ pub fn convert_legacy_to_mizar_with_progress(
     if !use_disk_staging {
         match fmt {
             LegacyFormat::Zip => {
-                let file = File::open(input)?;
-                let mut zip = zip::ZipArchive::new(file)
-                    .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
-                let mut total_raw = 0u64;
-                for i in 0..zip.len() {
-                    if let Ok(e) = zip.by_index_raw(i) {
-                        total_raw = total_raw.checked_add(e.size()).ok_or_else(|| {
-                            MizarError::ZipBombDetected("zip declared size overflow".into())
-                        })?;
-                    }
-                }
-                if total_raw > max_convert_bytes {
-                    return Err(MizarError::ZipBombDetected(
-                        "zip exceeds conversion safety cap".into(),
-                    ));
-                }
-                check_legacy_ratio(total_raw, archive_file_size, &guard_opts)?;
+                let mut zip = open_zip_archive(input)?;
+                let total_raw = check_zip_declared_bomb(&mut zip, archive_file_size, &guard_opts)?;
                 if total_raw > IN_RAM_CONVERT_LIMIT {
                     use_disk_staging = true;
                 }
@@ -719,7 +859,7 @@ pub fn convert_legacy_to_mizar_with_progress(
                 let mut f = File::open(input)?;
                 let len = f.metadata()?.len();
                 let sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into())
-                    .map_err(map_7z_err)?;
+                    .map_err(|e| map_7z_err(input, e))?;
                 let mut total_raw = 0u64;
                 for e in &sz.archive().files {
                     total_raw = total_raw.checked_add(e.size).ok_or_else(|| {
@@ -817,22 +957,11 @@ pub fn convert_legacy_to_mizar_with_progress(
 
     match fmt {
         LegacyFormat::Zip => {
-            let file = File::open(input)?;
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
+            let mut zip = open_zip_archive(input)?;
             let total_entries = zip.len();
-            let mut total_raw = 0u64;
+            let total_raw = check_zip_declared_bomb(&mut zip, archive_file_size, &guard_opts)?;
             for i in 0..total_entries {
-                if let Ok(e) = zip.by_index_raw(i) {
-                    total_raw = total_raw.checked_add(e.size()).ok_or_else(|| {
-                        MizarError::ZipBombDetected("zip declared size overflow".into())
-                    })?;
-                }
-            }
-            for i in 0..total_entries {
-                let mut entry = zip
-                    .by_index(i)
-                    .map_err(|e| MizarError::InvalidInput(format!("zip entry error: {e}")))?;
+                let mut entry = zip.by_index(i).map_err(map_zip_entry_error)?;
                 if entry.is_dir() {
                     continue;
                 }
@@ -888,7 +1017,7 @@ pub fn convert_legacy_to_mizar_with_progress(
         }
         LegacyFormat::TarGz => {
             exceeded_ram_threshold = collect_tar_virtual(
-                GzDecoder::new(File::open(input)?),
+                open_targz_decoder(input)?,
                 &mut virtual_files,
                 &mut read_total,
                 IN_RAM_CONVERT_LIMIT,
@@ -902,7 +1031,7 @@ pub fn convert_legacy_to_mizar_with_progress(
             let mut f = File::open(input)?;
             let len = f.metadata()?.len();
             let mut sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into())
-                .map_err(map_7z_err)?;
+                .map_err(|e| map_7z_err(input, e))?;
             let mut total_raw = 0u64;
             for e in &sz.archive().files {
                 total_raw = total_raw.checked_add(e.size).ok_or_else(|| {
@@ -972,7 +1101,7 @@ pub fn convert_legacy_to_mizar_with_progress(
                 return Err(e);
             }
             if !exceeded_ram_threshold {
-                res.map_err(map_7z_err)?;
+                res.map_err(|e| map_7z_err(input, e))?;
             }
         }
     }
@@ -1003,14 +1132,10 @@ pub fn convert_legacy_to_mizar_with_progress(
 }
 
 fn list_zip(path: &Path) -> Result<Vec<LegacyFileEntry>, MizarError> {
-    let file = File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| MizarError::InvalidInput(format!("invalid zip: {e}")))?;
+    let mut zip = open_zip_archive(path)?;
     let mut entries = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
-        let entry = zip
-            .by_index_raw(i)
-            .map_err(|e| MizarError::InvalidInput(format!("zip entry error: {e}")))?;
+        let entry = zip.by_index_raw(i).map_err(map_zip_entry_error)?;
         if entry.is_dir() {
             continue;
         }
@@ -1032,14 +1157,21 @@ fn list_zip(path: &Path) -> Result<Vec<LegacyFileEntry>, MizarError> {
 fn list_tar<R: Read>(reader: R) -> Result<Vec<LegacyFileEntry>, MizarError> {
     let mut ar = tar::Archive::new(reader);
     let mut entries = Vec::new();
-    for entry_res in ar.entries()? {
-        let entry = entry_res?;
+    for entry_res in ar.entries().map_err(|e| map_stream_io_err("TAR parse failed", e))? {
+        let entry = entry_res.map_err(|e| map_stream_io_err("TAR parse failed", e))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let path_str = entry.path()?.to_string_lossy().into_owned();
+        let path_str = entry
+            .path()
+            .map_err(|e| map_stream_io_err("TAR entry path error", e))?
+            .to_string_lossy()
+            .into_owned();
         if let Ok(norm) = normalize_archive_path(&path_str) {
-            let size = entry.header().size()?;
+            let size = entry
+                .header()
+                .size()
+                .map_err(|e| map_stream_io_err("TAR header size error", e))?;
             let mtime = entry.header().mtime().unwrap_or(0) as i64;
             let is_text = !is_incompressible_extension(&norm) && guess_text_by_ext(&norm);
             entries.push(LegacyFileEntry {
@@ -1101,13 +1233,18 @@ fn extract_tar<R: Read>(
     bytes_extracted: &mut u64,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), MizarError> {
+    let effective_cap = effective_legacy_max_bytes(archive_file_size, opts);
     let mut ar = tar::Archive::new(reader);
-    for entry_res in ar.entries()? {
-        let mut entry = entry_res?;
+    for entry_res in ar.entries().map_err(|e| map_stream_io_err("TAR parse failed", e))? {
+        let mut entry = entry_res.map_err(|e| map_stream_io_err("TAR parse failed", e))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let path_str = entry.path()?.to_string_lossy().into_owned();
+        let path_str = entry
+            .path()
+            .map_err(|e| map_stream_io_err("TAR entry path error", e))?
+            .to_string_lossy()
+            .into_owned();
         let norm = normalize_archive_path(&path_str).map_err(FormatError::from)?;
         let out_path = safe_join_extract_path(dest_dir, &norm).map_err(FormatError::from)?;
         verify_no_symlink_escape(dest_dir, &out_path).map_err(FormatError::from)?;
@@ -1117,10 +1254,17 @@ fn extract_tar<R: Read>(
         if let Some(p) = out_path.parent() {
             fs::create_dir_all(p)?;
         }
-        let rem = opts.max_total_bytes.saturating_sub(*bytes_extracted);
+        let rem = effective_cap.saturating_sub(*bytes_extracted);
         let mut out_f = File::create(&out_path)?;
         let mut limited = (&mut entry).take(rem.saturating_add(1));
-        let copied = io::copy(&mut limited, &mut out_f)?;
+        let copied = match io::copy(&mut limited, &mut out_f) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out_f);
+                let _ = fs::remove_file(&out_path);
+                return Err(map_stream_io_err("TAR stream error", e));
+            }
+        };
         drop(out_f);
         *bytes_extracted = bytes_extracted.saturating_add(copied);
         if *bytes_extracted > opts.max_total_bytes {
@@ -1130,6 +1274,13 @@ fn extract_tar<R: Read>(
         if let Err(e) = check_legacy_ratio(*bytes_extracted, archive_file_size, opts) {
             let _ = fs::remove_file(&out_path);
             return Err(e);
+        }
+        if *bytes_extracted > effective_cap {
+            let _ = fs::remove_file(&out_path);
+            return Err(MizarError::ZipBombDetected(format!(
+                "tar extracted size {} exceeded effective safety cap {effective_cap}",
+                *bytes_extracted
+            )));
         }
         *files_extracted += 1;
         if let Some(cb) = progress {
@@ -1214,7 +1365,7 @@ fn list_7z(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFileEntry>, 
     let pw = password.unwrap_or("");
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
-    let sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into()).map_err(map_7z_err)?;
+    let sz = sevenz_rust::SevenZReader::new(&mut f, len, pw.into()).map_err(|e| map_7z_err(path, e))?;
     let mut entries = Vec::new();
     for entry in &sz.archive().files {
         if entry.is_directory {
@@ -1235,12 +1386,21 @@ fn list_7z(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFileEntry>, 
     Ok(entries)
 }
 
-fn map_7z_err(e: sevenz_rust::Error) -> MizarError {
+fn map_7z_err(path: &Path, e: sevenz_rust::Error) -> MizarError {
     let msg = e.to_string();
     if msg.to_ascii_lowercase().contains("password") {
         MizarError::PasswordRequired
     } else {
-        MizarError::InvalidInput(format!("7z error: {msg}"))
+        let sig = sniff_file_signature(path);
+        match sig {
+            Some("empty file (0 bytes)") => {
+                MizarError::InvalidArchive("7z parse failed: file is empty (0 bytes)".into())
+            }
+            Some(actual) if actual != "7-Zip (.7z)" => MizarError::InvalidArchive(format!(
+                "7z parse failed ({msg}): file header is {actual}, not 7-Zip"
+            )),
+            _ => MizarError::InvalidArchive(format!("7z parse failed: {msg}")),
+        }
     }
 }
 
@@ -1344,5 +1504,109 @@ mod tests {
                 "中文传统格式打包解压测试\n"
             );
         }
+    }
+
+    #[test]
+    fn diagnoses_invalid_zip_and_signature_mismatches_as_invalid_archive() {
+        let dir = tempdir().unwrap();
+
+        // 1. GZIP stream renamed to .zip -> InvalidArchive mentioning GZIP (.gz)
+        let fake_gz_zip = dir.path().join("bomb_as_gz.zip");
+        {
+            let mut gz = GzEncoder::new(File::create(&fake_gz_zip).unwrap(), GzCompression::fast());
+            gz.write_all(&vec![0u8; 4096]).unwrap();
+            gz.finish().unwrap();
+        }
+        let err = extract_legacy_with_progress(
+            &fake_gz_zip,
+            &dir.path().join("out1"),
+            &ExtractOptions::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        match err {
+            MizarError::InvalidArchive(msg) => {
+                assert!(msg.contains("GZIP"), "expected GZIP diagnosis, got: {msg}");
+            }
+            other => panic!("expected InvalidArchive, got {other:?}"),
+        }
+
+        // 2. Truncated ZIP (starts with PK\x03\x04 but missing EOCD) -> InvalidArchive mentioning EOCD/truncated
+        let truncated_zip = dir.path().join("truncated.zip");
+        fs::write(&truncated_zip, b"PK\x03\x04\x14\x00\x00\x00\x08\x00truncated_payload").unwrap();
+        let err2 = list_legacy(&truncated_zip, None).unwrap_err();
+        match err2 {
+            MizarError::InvalidArchive(msg) => {
+                assert!(
+                    msg.contains("End of Central Directory") || msg.contains("EOCD"),
+                    "expected EOCD diagnosis, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArchive, got {other:?}"),
+        }
+
+        // 3. RAR bytes renamed to .zip -> InvalidArchive mentioning RAR (.rar)
+        let fake_rar_zip = dir.path().join("rar_disguised.zip");
+        fs::write(&fake_rar_zip, b"Rar!\x1a\x07\x01\x00fake_rar_body").unwrap();
+        let err3 = list_legacy(&fake_rar_zip, None).unwrap_err();
+        match err3 {
+            MizarError::InvalidArchive(msg) => {
+                assert!(msg.contains("RAR"), "expected RAR diagnosis, got: {msg}");
+            }
+            other => panic!("expected InvalidArchive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effective_legacy_max_bytes_caps_streaming_bombs_tightly() {
+        let default_opts = ExtractOptions::default();
+        // A 50 KiB bomb at 1000x ratio must be capped at 256 MiB, NOT 100 GiB.
+        assert_eq!(effective_legacy_max_bytes(50 * 1024, &default_opts), 256 * 1024 * 1024);
+        // A 1 MiB archive at 1000x ratio is capped at 1000 MiB.
+        assert_eq!(
+            effective_legacy_max_bytes(1024 * 1024, &default_opts),
+            1000 * 1024 * 1024
+        );
+        // Explicit low max_total_bytes always wins.
+        let tight = ExtractOptions {
+            max_total_bytes: 2 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert_eq!(effective_legacy_max_bytes(50 * 1024, &tight), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn streaming_targz_bomb_aborts_mid_stream_and_cleans_partial_file() {
+        let dir = tempdir().unwrap();
+        let tgz_path = dir.path().join("bomb.tar.gz");
+        {
+            let gz = GzEncoder::new(File::create(&tgz_path).unwrap(), GzCompression::best());
+            let mut tb = tar::Builder::new(gz);
+            let payload = vec![0u8; 4 * 1024 * 1024]; // 4 MiB of zeros compresses to ~4 KiB!
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "zeros.bin", payload.as_slice()).unwrap();
+            let gz = tb.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+        let out_dir = dir.path().join("out_bomb");
+        let opts = ExtractOptions {
+            max_total_bytes: 512 * 1024, // 512 KiB hard cap for fast test
+            max_expansion_ratio: 10.0,
+            allow_high_ratio: false,
+            overwrite: true,
+        };
+        let res = extract_legacy_with_progress(&tgz_path, &out_dir, &opts, None, None);
+        assert!(
+            matches!(res, Err(MizarError::ZipBombDetected(_))),
+            "expected ZipBombDetected, got {res:?}"
+        );
+        assert!(
+            !out_dir.join("zeros.bin").exists(),
+            "partial extracted bomb file must be removed on abort"
+        );
     }
 }

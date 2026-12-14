@@ -382,14 +382,14 @@ pub fn split_archive_volumes_with_progress(
     }
     if !source.is_file() {
         return Err(MizarError::InvalidInput(format!(
-            "待分卷归档不存在：{}",
+            "待分卷压缩包不存在：{}",
             source.display()
         )));
     }
     let start = Instant::now();
     let total_bytes = fs::metadata(source)?.len();
     if total_bytes == 0 {
-        return Err(MizarError::InvalidInput("归档文件为空，无法分卷".into()));
+        return Err(MizarError::InvalidInput("压缩包文件为空，无法分卷".into()));
     }
     let num_parts = total_bytes.div_ceil(part_size);
     if num_parts > 9999 {
@@ -511,7 +511,7 @@ pub fn merge_archive_volumes_with_progress(
                 done_bytes += n as u64;
                 if let Some(cb) = progress {
                     cb(ProgressEvent {
-                        phase: "合并分卷归档".to_string(),
+                        phase: "合并分卷压缩包".to_string(),
                         fraction: if total_bytes > 0 {
                             (done_bytes as f32 / total_bytes as f32).min(0.99)
                         } else {
@@ -540,7 +540,7 @@ pub fn merge_archive_volumes_with_progress(
 
     if let Some(cb) = progress {
         cb(ProgressEvent {
-            phase: "合并分卷归档".to_string(),
+            phase: "合并分卷压缩包".to_string(),
             fraction: 1.0,
             done_bytes: total_bytes,
             total_bytes,

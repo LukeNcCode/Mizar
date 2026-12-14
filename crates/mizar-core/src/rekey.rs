@@ -55,14 +55,14 @@ fn load_multi_scope_tail(
     let reader = FileArchiveReader::open(archive_path)?;
     let archive_size = reader.len();
     if archive_size < (HEADER_SIZE + FOOTER_SIZE) as u64 {
-        return Err(MizarError::InvalidInput("归档文件过小或已损坏".into()));
+        return Err(MizarError::InvalidInput("压缩包文件过小或已损坏".into()));
     }
     let mut header_buf = [0u8; HEADER_SIZE];
     reader.read_exact_at(0, &mut header_buf)?;
     let header = FileHeader::decode(&header_buf)?;
     if !header.encryption_mode.is_multi_scope() {
         return Err(MizarError::InvalidInput(
-            "此操作仅适用于多密码分权限归档 (MultiScope)".into(),
+            "此操作仅适用于多密码分权限压缩包 (MultiScope)".into(),
         ));
     }
     let footer_offset = archive_size - FOOTER_SIZE as u64;
@@ -72,7 +72,7 @@ fn load_multi_scope_tail(
 
     if footer.manifest_offset + footer.manifest_len != footer_offset {
         return Err(MizarError::IntegrityFailed(
-            "KeyRing 不位于归档尾部，无法执行 O(1) 尾部热更新".into(),
+            "KeyRing 不位于压缩包尾部，无法执行 O(1) 尾部热更新".into(),
         ));
     }
 
@@ -85,7 +85,7 @@ fn load_multi_scope_tail(
     let expected_root = compute_root_hash(&header_buf, &[], &kr_bytes, &[], 0);
     if expected_root != footer.root_hash {
         return Err(MizarError::IntegrityFailed(
-            "KeyRing 根校验不匹配（归档已被篡改）".into(),
+            "KeyRing 根校验不匹配（压缩包已被篡改）".into(),
         ));
     }
     let kr_raw = decode_section(&kr_bytes, SectionType::KeyRing, 0, None)?;
@@ -277,7 +277,7 @@ pub fn list_multi_scope_keys(
     let (_, _, mut master_guard) = unlock_matching_slot(&header, &keyring, master_password)?;
     if !master_guard.0.is_master {
         return Err(MizarError::InvalidInput(
-            "需要管理员主密码才能管理归档钥匙环".into(),
+            "需要管理员主密码才能管理压缩包钥匙环".into(),
         ));
     }
     ensure_master_directory_synced(&keyring, &mut master_guard.0);
@@ -517,7 +517,7 @@ pub fn add_multi_scope_key(
     }
     if granted_compartments.is_empty() {
         return Err(MizarError::InvalidInput(
-            "所选授权目录未匹配归档中的任何文件，请检查路径是否正确".into(),
+            "所选授权目录未匹配压缩包中的任何文件，请检查路径是否正确".into(),
         ));
     }
 
@@ -681,7 +681,7 @@ pub fn reset_multi_scope_key_password(
         .ok_or_else(|| MizarError::InvalidInput(format!("未找到分域钥匙 #{target_slot_id}")))?;
     if summary.scopes.is_empty() {
         return Err(MizarError::InvalidInput(
-            "该旧版归档未记录此钥匙的授权范围，请使用该钥匙原密码执行自助改密".into(),
+            "该旧版压缩包未记录此钥匙的授权范围，请使用该钥匙原密码执行自助改密".into(),
         ));
     }
 
@@ -772,14 +772,14 @@ pub fn change_archive_password_with_progress(
     let reader = FileArchiveReader::open(archive_path)?;
     let archive_size = reader.len();
     if archive_size < (HEADER_SIZE + FOOTER_SIZE) as u64 {
-        return Err(MizarError::InvalidInput("归档文件过小或已损坏".into()));
+        return Err(MizarError::InvalidInput("压缩包文件过小或已损坏".into()));
     }
     let mut header_buf = [0u8; HEADER_SIZE];
     reader.read_exact_at(0, &mut header_buf)?;
     let header = FileHeader::decode(&header_buf)?;
     if !header.encryption_mode.is_encrypted() {
         return Err(MizarError::InvalidInput(
-            "此归档未加密，请重新打包并勾选加密保护".into(),
+            "此压缩包未加密，请重新打包并勾选加密保护".into(),
         ));
     }
 
@@ -885,7 +885,7 @@ pub fn change_archive_password_with_progress(
     );
     if expected_mac != footer.root_hash {
         return Err(MizarError::IntegrityFailed(
-            "归档根校验未通过，无法执行改密".into(),
+            "压缩包根校验未通过，无法执行改密".into(),
         ));
     }
 

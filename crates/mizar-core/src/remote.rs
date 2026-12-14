@@ -228,7 +228,7 @@ impl HttpArchiveReader {
     /// captures total file size & ETag, and prefetches the tail metadata window in 1 round-trip.
     pub fn open(url_str: &str, opts: &RemoteOptions) -> Result<Self, MizarError> {
         let parsed = Url::parse(url_str.trim())
-            .map_err(|e| MizarError::InvalidInput(format!("无效的网络归档 URL：{e}")))?;
+            .map_err(|e| MizarError::InvalidInput(format!("无效的网络压缩包 URL：{e}")))?;
         match parsed.scheme() {
             "http" | "https" => {}
             other => {
@@ -488,7 +488,7 @@ impl HttpArchiveReader {
                                 return Err((
                                     io::Error::new(
                                         io::ErrorKind::InvalidData,
-                                        "远程归档在读取期间已被修改（ETag 变更），请重新打开",
+                                        "远程压缩包在读取期间已被修改（ETag 变更），请重新打开",
                                     ),
                                     false,
                                 ));
@@ -547,8 +547,8 @@ impl HttpArchiveReader {
                         401 | 403 => format!(
                             "远程服务器拒绝访问（HTTP {code}），请检查账号密码、Token 或直链权限"
                         ),
-                        404 => "远程归档文件不存在（HTTP 404），请检查 URL 是否正确".to_string(),
-                        416 => "远程归档分片偏移越界（HTTP 416），文件可能已被截断或过小"
+                        404 => "远程压缩包文件不存在（HTTP 404），请检查 URL 是否正确".to_string(),
+                        416 => "远程压缩包分片偏移越界（HTTP 416），文件可能已被截断或过小"
                             .to_string(),
                         other => format!("远程服务器返回 HTTP {other}"),
                     };

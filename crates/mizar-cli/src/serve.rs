@@ -73,7 +73,7 @@ pub fn run_serve(
         println!("  Throttle : {throttle_kbps} KiB/s simulated bandwidth cap");
     }
     println!("  Security : Only .mzf / .mzb / .mzx archives are served (read-only Range)");
-    println!("\nAvailable archive URLs (paste into Mizar GUI '打开网络归档' or CLI):");
+    println!("\nAvailable archive URLs (paste into Mizar GUI '打开远程压缩包' or CLI):");
 
     let host_display = if bind == "0.0.0.0" {
         "127.0.0.1".to_string()
