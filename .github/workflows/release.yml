@@ -131,6 +131,38 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" repo
+          git -C repo fetch --depth=1 origin "${GITHUB_REF}"
+          git -C repo checkout FETCH_HEAD
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          ver = tag[1:] if tag.startswith("v") else tag
+          changelog = pathlib.Path("repo/CHANGELOG.md")
+          out = pathlib.Path("release_notes.md")
+
+          if not changelog.exists():
+              out.write_text("", encoding="utf-8")
+              raise SystemExit(0)
+
+          text = changelog.read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          body = match.group(1).strip() if match else ""
+          out.write_text((body + "\n") if body else "", encoding="utf-8")
+          print(f"Extracted {len(body)} chars for version {ver}")
+          PY
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -138,5 +170,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release_notes.md
           generate_release_notes: true
           files: artifacts/*
