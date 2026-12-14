@@ -1,174 +1,112 @@
-<div align="center">
-
-<img src="assets/mizar-icon.png" alt="Mizar Logo" width="112" height="112" />
-
 # Mizar
 
-**Open-source, ad-free archive manager and encrypted, searchable archive format (`.mzf` / `.mzb` / `.mzx`), with built-in `.zip`, `.7z`, and `.tar.gz` support.**
-
-[![Release](https://img.shields.io/github/v/release/LukeNcCode/Mizar?color=0067C0&label=Release)](https://github.com/LukeNcCode/Mizar/releases/latest)
+[![Release](https://img.shields.io/github/v/release/LukeNcCode/Mizar)](https://github.com/LukeNcCode/Mizar/releases/latest)
 [![License: LGPL-3.0](https://img.shields.io/badge/License-LGPL--3.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Format](https://img.shields.io/badge/Format-MZAR%20v1.1-38BDF8.svg)](docs/SPEC.md)
-[![Windows](https://img.shields.io/badge/Windows-Desktop%20GUI%20%2B%20Explorer%20Preview-0F7B0F.svg)](#windows-explorer-integration)
+[![Format](https://img.shields.io/badge/Format-MZAR%20v1.1-lightgrey.svg)](docs/SPEC.md)
 
 [简体中文](README.md) | English
 
-**[Download Windows Installer (Setup.exe)](https://github.com/LukeNcCode/Mizar/releases/latest)** · **[Portable ZIP](https://github.com/LukeNcCode/Mizar/releases/latest)** · **[Changelog](CHANGELOG.md)** · **[Format Spec](docs/SPEC.md)** · **[Security](SECURITY.md)** · **[Localization](docs/LOCALIZATION.md)**
+Mizar is an archive and compression tool written in Rust, with a CLI for Windows, Linux, and macOS plus a Windows desktop UI and Explorer integration. Alongside standard `.zip`, `.7z`, `.tar`, and `.tar.gz` archives, it implements an open archive format (`MZAR v1.1`, extensions `.mzf` / `.mzb` / `.mzx`) supporting zero-extract full-text search, HTTP `Range` remote access, per-directory multi-key encryption, append-only snapshots, and driver-free Windows read-only drive mounting.
 
-<br/>
+![Mizar desktop interface](assets/demo/home-light.png)
 
-<img src="assets/demo/home-dark.png" alt="Mizar 3-Column Inspector Desktop UI" width="880" />
+## Archive Format (MZAR v1.1)
 
-</div>
+Archives are identified by header magic bytes; extensions select the compression profile (details in [docs/SPEC.md](docs/SPEC.md)):
 
----
+| Extension | Tier | Compression | Notes |
+| :--- | :--- | :--- | :--- |
+| `.mzf` | Fast | Multi-core LZ4, skips incompressible media | Favors write throughput and media-heavy folders |
+| `.mzb` | Balanced (default) | Zstd + file-type clustering + FastCDC deduplication | General documents, source trees, routine backups |
+| `.mzx` | Extreme | 16 MiB solid LZMA2 (vendored 7-Zip ASM/C kernel) + PE/x86 BCJ + dedup | Favors size while keeping random per-file reads |
 
-For everyday sharing, Mizar handles `.zip`, `.7z`, and `.tar.gz` from the right-click menu with no ads or nags. When archiving your own files, uploading to a NAS/cloud drive, or sharing encrypted bundles across teams, Mizar's open format (`.mzf` / `.mzb` / `.mzx`) adds four capabilities that standard formats lack:
+## Overview
 
-- Full-text and regex search across plain text, code, Word, Excel, PowerPoint, and PDF files without extracting to disk.
-- HTTP `Range` direct browsing, search, and single-file extraction for remote archives without downloading the full file.
-- Multiple passwords per archive with per-directory access control, plus ~0.1s password rotation and key revocation without recompressing data.
-- Driver-free read-only Windows virtual drive mounting (`M:\`) without administrator privileges.
-
----
+- **Zero-extract search**: Built-in partitioned UTF-8 trigram and CJK bigram inverted index covering plain text, source code, and `.docx` / `.xlsx` / `.pptx` / `.pdf`, with regex filtering and parallel search across directories of archives.
+- **HTTP Range remote access**: Open remote archives over WebDAV, OpenList/AList, S3/OSS/R2 presigned URLs, or GitHub Releases without downloading the full file. Reads Windows system proxy settings automatically and bypasses the proxy for LAN and `localhost`.
+- **Encryption & multi-key access**: Supports `FullStealth` (encrypted payloads, filenames, and index), `ContentOnly` (browsable filenames with encrypted payloads and index), and `MultiScope` (1 master key + up to 63 scoped keys isolating directories while storing shared folders once). Uses Argon2id, XChaCha20-Poly1305, keyed BLAKE3 MAC, and `Zeroize`. Password rotation and key add/reset/revoke rewrite only the ~4 KiB tail `KeyRing` without recompressing data chunks. See [SECURITY.md](SECURITY.md).
+- **Windows read-only virtual drive**: Uses Windows 10/11's native Cloud Files API (`cldapi.dll`) with no administrator rights or third-party kernel drivers (no Dokany/WinFsp). Mounts local, split, encrypted, or remote archives as a read-only drive letter, decrypting requested chunks in RAM and unmounting automatically on close.
+- **Streaming I/O & split volumes**: Disk-to-disk bounded-memory streaming for packing, `.7z` writing, and 256 MiB windowed extraction. Split volumes default to `*.part001.<ext>` (with `.001` compatibility) and can be browsed, searched, extracted, or mounted directly without merging.
+- **Append-only snapshots**: Append new files at EOF (`append`), remove entries reversibly (`remove`), inspect revisions (`history` / `diff`), and reclaim deleted space (`compact`).
+- **Legacy formats & Explorer integration**: Browse, extract, pack, and stream-convert `.zip`, `.7z`, `.tar`, and `.tar.gz`. On Windows, per-user (`HKCU`) registration adds context menus, tier icons, and the Explorer Preview Pane (`Alt+P`, `mizar_preview.dll`) without admin privileges.
+- **Localization**: Built-in English, Simplified Chinese, Traditional Chinese, and Japanese, with external JSON locale loading ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
 
 ## Demos
 
-### 1. Cloud / NAS / HTTP Range Direct Read & Search
-> Tested on a `74.91 MiB` encrypted `.mzx` archive hosted on Quark Cloud Drive via **OpenList**: Mizar loaded the directory tree in **2 HTTP `Range` requests using `256 KiB` (99.67% bandwidth saved)**, supporting full-text Office/PDF search, in-memory image preview, and single-file extraction without downloading the archive.
->
-> Works with Synology/QNAP/fnOS NAS, WebDAV, OpenList/AList, S3/OSS/R2 presigned URLs, and GitHub Releases. Reads Windows system proxy settings automatically and bypasses proxy for LAN and `localhost`.
+### HTTP Range remote read
 
-<div align="center">
-  <img src="assets/demo/demo-http.gif" alt="HTTP Range direct read over OpenList" width="880" />
-</div>
+Opening a remote `74.91 MiB` encrypted `.mzx` over OpenList uses `256 KiB` across 2 Range requests to load the file tree, followed by in-archive text search and single-file extraction:
 
-### 2. Multi-Key Per-Scope Encryption & 0.1s Key Management
-> Set **1 Master password + up to 63 scoped keys** inside one archive. Each password decrypts only its authorized directories via compartment key wrapping; unauthorized folders and filenames remain ciphertext, while shared folders are stored once.
->
-> Changing passwords, adding keys, resetting forgotten scoped passwords, or revoking keys (with physical tail zero-wipe) rewrites only the ~4 KiB tail `KeyRing` in **~0.1s with no data recompression**. Useful for updating access on a shared NAS archive or adjusting permissions before re-sharing multi-gigabyte bundles.
+![HTTP Range remote read](assets/demo/demo-http.gif)
 
-<div align="center">
-  <img src="assets/demo/demo-multikey.gif" alt="Multi-key per-scope encryption and key switching" width="880" />
-</div>
+### Per-directory multi-key encryption (`MultiScope`)
 
-### 3. Windows Driver-Free Read-Only Virtual Drive Mount (`M:\`)
-> Built on Windows 10/11's native Cloud Files Filter (`cldapi.dll` / `cldflt.sys`), requiring **no administrator rights and no third-party drivers (no Dokany or WinFsp)**. Mount local, split-volume, encrypted, or remote HTTP archives as a read-only drive (`M:\`).
->
-> External apps read files on demand with chunks decrypted in RAM and nothing extracted to disk. Switching archives or exiting unmounts the drive automatically.
+Each scoped password decrypts only its authorized folders while unauthorized entries remain ciphertext; adding, resetting, or revoking keys updates only the tail `KeyRing`:
 
-<div align="center">
-  <img src="assets/demo/demo-mount.gif" alt="Windows driver-free read-only virtual drive mount" width="880" />
-</div>
+![Per-directory multi-key encryption](assets/demo/demo-multikey.gif)
 
----
+### Windows read-only virtual drive mount
 
-## Comparison
+Mounting an archive as a read-only drive (`M:\`) decrypts accessed blocks in RAM on demand without extracting the archive to disk:
 
-| Feature | **Mizar** | 7-Zip | Bandizip |
-| :--- | :---: | :---: | :---: |
-| Open-source, ad-free | **LGPL-3.0** | Open-source | Ads in free edition |
-| Context-menu pack & extract for `.zip / .7z / .tar.gz` | **Yes** | Yes | Yes |
-| Zero-extract full-text & regex search (Text + Office + PDF) | **Indexed** | No | No |
-| Parallel search across folders of archives | **Yes** | No | No |
-| HTTP Range direct read for cloud / NAS archives | **Yes (99%+ less traffic)** | No | No |
-| Per-directory multi-key encryption + 0.1s key changes | **Yes** | No | No |
-| Driver-free read-only virtual drive mount (`M:\`) | **Built-in (`cldapi`)** | No | No |
-| Direct read / search / mount on split volumes without merging | **`.part001.mzx` direct** | Sequential read | Sequential read |
-| Append-only snapshots, reversible remove, diff & compact | **Multi-version snapshots** | Full repack | Full repack |
-| Windows Explorer `Alt+P` Preview Pane with search & unlock | **Per-user COM DLL** | No | No |
-| Desktop UI & Languages | **3-Column Inspector (Tauri 2 · 4 locales)** | Win32 | Win32 |
+![Windows read-only virtual drive mount](assets/demo/demo-mount.gif)
 
----
+## Installation
 
-## Key Features
+Download release builds from [GitHub Releases](https://github.com/LukeNcCode/Mizar/releases/latest):
 
-### Three Extensions, One Open Format (`MZAR v1.1`)
-Archives are identified by header magic bytes; extensions only indicate the compression tier and icon:
+- `Mizar-v*-windows-x86_64-setup.exe`: Per-user Windows installer with optional Explorer context menu, Preview Pane, file icons, and CLI `PATH`.
+- `Mizar-v*-windows-x86_64.zip`: Portable Windows archive. Run `mizar-gui.exe` and toggle Explorer integration from the bottom of the right sidebar if needed.
+- `mizar-v*-linux-x86_64.tar.gz` / `mizar-v*-macos-aarch64.tar.gz`: Standalone CLI binaries for Linux and macOS.
 
-| Extension | Tier | Engine | Best For |
-| :---: | :--- | :--- | :--- |
-| **`.mzf`** | **Fast** | Multi-core LZ4 + automatic skip for incompressible media | Quick backups, large media, frequent writes |
-| **`.mzb`** | **Balanced (Default)** | Zstd + file-type clustering + FastCDC cross-file deduplication | General archives, source code, documents, logs |
-| **`.mzx`** | **Extreme** | 16 MiB solid LZMA2 (7-Zip ASM/C microkernel) + PE/x86 BCJ + dedup | High compression ratio matching 7z with random file access |
+Release binaries are currently unsigned, so Windows SmartScreen may warn on first launch. Verify downloads against the published `.sha256` files or build from source.
 
-### Search, Streaming Low-Memory Engine & Split Volumes
-- **Single & Multi-Archive Search**: Partitioned UTF-8 trigram + CJK bigram inverted index covering plain text, source code, `.docx`, `.xlsx`, `.pptx`, and `.pdf`; searches whole directories of archives in parallel.
-- **In-Memory Preview & Safe Native Open**: Text and images decrypt strictly in RAM. Double-clicking Office or PDF documents opens them with installed desktop apps inside a temporary sandbox cleaned on exit.
-- **Bounded-Memory Streaming Pipeline**: Large files pack disk-to-disk without full-file RAM buffering and extract in 256 MiB parallel windows; `.7z` writing also streams directly to disk.
-- **Smart Split Volumes**: Presets for `50M` (email), `190M` (chat), `1.9G` (GitHub Release), `3.9G` (FAT32), or custom sizes named `*.part001.mzx` .. `*.part00N.mzx`. Every part keeps its tier icon and opens directly without merging (`.001` naming is also supported).
-- **Append-Only Snapshots & Compaction**: Append new files at EOF without recompressing existing chunks, remove files reversibly, diff any two snapshots, and reclaim dead space with `compact`.
-- **Legacy Archive Interop**: Browse, extract, pack, and stream-convert `.zip`, `.7z`, `.tar`, `.tar.gz`, and `.tgz` without temporary directories.
-- **Desktop GUI & Localization**: 3-column inspector layout with Light and Dark themes, built-in English, Simplified Chinese, Traditional Chinese, and Japanese, plus external JSON locale loading ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
-
-### Encryption & Security
-- **Three Modes**: `FullStealth` (encrypts payloads, filenames, sizes, chunk table, and search index), `ContentOnly` (browsable filenames with encrypted payloads and index), and `MultiScope` (compartment-isolated per-directory keys).
-- **Primitives**: Argon2id (64 MiB standard / 256 MiB high) + XChaCha20-Poly1305 AEAD (per-chunk 192-bit random nonces bound to header/slot AAD) + keyed BLAKE3 MAC + `Zeroize` key wiping.
-- **Runtime Defenses**: Zip-Slip and NTFS symlink/junction escape checks, streaming Zip-Bomb limits, 128 MiB LZMA2 decoder cap, bounded Roaring bitmap deserialization, and a native-open allowlist blocking executables, scripts, and macro documents. See [SECURITY.md](SECURITY.md).
-
-### Windows Explorer Integration
-- **Per-User Registration (No Admin)**: Writes only to `HKCU` for tier icons (`.mzf` / `.mzb` / `.mzx`), cascading right-click menus for Mizar and `.zip / .7z / .tar.gz`, and drag-onto-icon packing.
-- **Explorer Preview Pane (`Alt+P`)**: Offline `mizar_preview.dll` running read-only inside `prevhost.exe`, supporting file browsing, password/scoped-key unlock, and text search inside File Explorer, with content-hashed shadow-copy updates.
-
----
-
-## Download & Install
-
-Get the latest build from **[GitHub Releases](https://github.com/LukeNcCode/Mizar/releases/latest)**:
-- **`Mizar-v*-windows-x86_64-setup.exe`** (Recommended): Per-user installer with optional Explorer Preview Pane, context menus, file icons, and CLI `PATH`.
-- **`Mizar-v*-windows-x86_64.zip`**: Portable zip. Extract and run `mizar-gui.exe`; toggle Explorer integration anytime from the UI.
-- **Linux / macOS**: Single-binary `mizar` CLI tarballs.
-
-> **Windows SmartScreen**: Mizar does not currently have a commercial EV code-signing certificate, so Windows SmartScreen may show an "Unknown publisher" prompt on first run. Click **More info → Run anyway**. Release binaries are built automatically from this repository via [GitHub Actions](https://github.com/LukeNcCode/Mizar/actions) with `.sha256` checksums.
-
----
-
-## CLI Examples
+## CLI Usage
 
 <details>
-<summary>Expand CLI examples (pack / MultiScope / KeyRing / cross-archive search / HTTP Range / mount / split)</summary>
+<summary>Common commands</summary>
 
 ```bash
-# Pack with Fast (.mzf), Balanced (.mzb, default), or Extreme (.mzx)
+# Pack (defaults to Balanced .mzb with full-text index)
 mizar pack ./docs ./src -o backup
-mizar pack ./game -t extreme -o game_pack
+mizar pack ./media -t fast -o media_fast
+mizar pack ./archive -t extreme -o archive_ext
 
-# Full-stealth encrypted pack with 256 MiB Argon2id KDF
+# Encrypt (--kdf-high uses 256 MiB Argon2id)
 mizar pack ./secrets -o vault --encrypt --kdf-high
 
-# Multi-key per-scope encrypted pack (1 Master key + scoped keys)
-mizar pack ./company_project -o delivery --encrypt \
+# Per-directory multi-key encryption
+mizar pack ./project -o delivery --encrypt \
   --scope-key "Finance::finance,public" \
   --scope-key "Engineering::src,public"
 
-# 0.1s password rotation & MultiScope KeyRing management
+# Password rotation and KeyRing management
 mizar passwd vault.mzb
 mizar keys list delivery.mzb
 mizar keys add delivery.mzb --label "Audit" --scopes "finance,public"
 mizar keys reset delivery.mzb --slot 1
 mizar keys revoke delivery.mzb --slot 2
 
-# Zero-extract single-archive or cross-archive parallel folder search
+# Single-archive and cross-archive search
 mizar search backup.mzb "needle"
 mizar search ./all_backups --regex -i "ERR_[0-9]{4}"
 
-# Cloud / NAS / HTTP Range direct read, search & selective extract
-mizar ls https://nas.example.com/archive/2026_docs.mzb --http-user admin
-mizar search https://nas.example.com/archive/2026_docs.mzb "needle"
-mizar extract https://nas.example.com/archive/2026_docs.mzb --select docs/report.docx -d ./out
+# HTTP Range remote access and local Range server
+mizar ls https://nas.example.com/archive/docs.mzb --http-user admin
+mizar search https://nas.example.com/archive/docs.mzb "needle"
+mizar extract https://nas.example.com/archive/docs.mzb --select docs/report.docx -d ./out
 mizar serve ./my_archives --port 8765
 
-# Windows driver-free read-only virtual drive mount (no admin required)
+# Windows read-only virtual drive mount
 mizar mount backup.mzb --drive M
 
-# Smart split volumes (.part001.mzb..N) with direct read & merge
+# Split volumes (direct read without merging)
 mizar pack ./big_data -o release --split 190M
 mizar split backup.mzb --size 50M
 mizar ls backup.part001.mzb
 mizar merge backup.part001.mzb
 
-# Append-only snapshots, diff, compaction & streaming legacy conversion
+# Snapshots, diff, compaction, and legacy format conversion
 mizar append backup.mzb ./new_file.md
 mizar remove backup.mzb old_logs/
 mizar history backup.mzb
@@ -176,29 +114,43 @@ mizar diff backup.mzb --from 1 --to 3
 mizar compact backup.mzb
 mizar convert legacy.zip -o upgraded -t balanced
 
-# Windows Explorer Preview Pane & context menu registration (no admin required)
+# Windows Preview Pane and context menu registration
 mizar preview register
+mizar preview status
+mizar preview unregister
 ```
 
 </details>
 
----
-
 ## Building from Source
 
-Requires Rust `1.80+`:
+Requires Rust `1.80+` (Windows supports MSVC and MinGW-w64):
 
 ```bash
-# Build workspace release binaries + mizar_preview.dll on Windows
 cargo build --release --workspace
-cargo build --release -p mizar-preview
-
-# Run all 50 unit and integration tests
+cargo build --release -p mizar-preview   # Windows only
 cargo test --workspace
 ```
 
----
+Workspace layout:
 
-## License
+```text
+crates/
+├── mizar-format/   # MZAR v1.1 binary format, KeyRing, path validation
+├── mizar-crypto/   # Argon2id, XChaCha20-Poly1305, compartment wrapping, BLAKE3, Zeroize
+├── mizar-chunk/    # LZ4 / Zstd / LZMA2 (7-Zip ASM/C) + BCJ, media skip, FastCDC
+├── mizar-index/    # UTF-8 trigram + CJK bigram inverted index and regex pruning
+├── mizar-core/     # Streaming pack/extract, doc indexing, HTTP Range, rekey, split, virtual mount
+├── mizar-cli/      # CLI binary (mizar) and local Range server (mizar serve)
+├── mizar-gui/      # Tauri 2 desktop UI and locale assets
+└── mizar-preview/  # Windows Explorer IPreviewHandler DLL
+```
 
-Licensed under [GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later)](LICENSE) (with [GPL-3.0](COPYING) included). Modifications to Mizar's source remain open-source under LGPL-3.0; third-party software may link or integrate Mizar under LGPL terms.
+## Documentation & License
+
+- Format specification: [docs/SPEC.md](docs/SPEC.md)
+- Security: [SECURITY.md](SECURITY.md)
+- Localization: [docs/LOCALIZATION.md](docs/LOCALIZATION.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+
+Licensed under [LGPL-3.0-or-later](LICENSE) (see also [COPYING](COPYING)).
