@@ -1,4 +1,4 @@
-name: Release
+name: Release (Windows)
 
 on:
   push:
@@ -8,6 +8,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -82,183 +86,9 @@ jobs:
             dist/*.zip
             dist/*.sha256
 
-  build-unix:
-    name: Build ${{ matrix.target_name }} CLI
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-            rust_target: x86_64-unknown-linux-musl
-            bin_path: target/x86_64-unknown-linux-musl/release/mizar
-          - os: macos-latest
-            target_name: macos-aarch64
-            rust_target: ""
-            bin_path: target/release/mizar
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout FETCH_HEAD
-      - name: Install musl-tools (static Linux C toolchain)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Add musl Rust target
-        if: matrix.rust_target != ''
-        run: rustup target add ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Run core tests & build static release CLI (Linux musl)
-        if: matrix.rust_target != ''
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          cargo test --workspace --exclude mizar-gui --target ${{ matrix.rust_target }}
-          cargo build --release --target ${{ matrix.rust_target }} -p mizar-cli
-      - name: Verify static linkage & run smoke test (Linux musl)
-        if: matrix.rust_target != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          BIN="${{ matrix.bin_path }}"
-          file "$BIN"
-          LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
-          echo "$LDD_OUT"
-          if echo "$LDD_OUT" | grep -Eq '=>|libc\.so|libssl|libcrypto|libgcc_s'; then
-            echo "ERROR: Expected a fully statically linked Linux musl binary!"
-            exit 1
-          fi
-          "$BIN" --version
-      - name: Run core tests & build release CLI (macOS)
-        if: matrix.rust_target == ''
-        run: |
-          cargo test --workspace --exclude mizar-gui
-          cargo build --release -p mizar-cli
-          ./target/release/mizar --version
-      - name: Package CLI tarball
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME:-v0.2.3-dev}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.2.3-dev"; fi
-          PKG="mizar-${TAG}-${{ matrix.target_name }}"
-          mkdir -p "dist/${PKG}"
-          cp "${{ matrix.bin_path }}" "dist/${PKG}/"
-          cp README.md README_EN.md LICENSE COPYING "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (cd dist && (sha256sum "${PKG}.tar.gz" || shasum -a 256 "${PKG}.tar.gz") > "${PKG}.tar.gz.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target_name }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
-
-  build-macos-gui:
-    name: Build macOS Universal Desktop GUI (.dmg)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout FETCH_HEAD
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - name: Run GUI unit tests
-        run: cargo test -p mizar-gui
-      - name: Build Universal macOS .dmg bundle
-        working-directory: crates/mizar-gui
-        run: npx --yes @tauri-apps/cli@2 build --ci --target universal-apple-darwin --bundles dmg
-      - name: Collect macOS DMG artifact & checksum
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.2.3-dev}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.2.3-dev"; fi
-          mkdir -p dist
-          DMG="$(ls target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)"
-          OUT="Mizar-${TAG}-macos-universal.dmg"
-          cp "$DMG" "dist/${OUT}"
-          (cd dist && shasum -a 256 "${OUT}" > "${OUT}.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-gui-universal
-          path: |
-            dist/*.dmg
-            dist/*.sha256
-
-  build-linux-gui:
-    name: Build Linux x86_64 Desktop GUI (.deb / .AppImage)
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
-          git fetch --depth=1 origin "${GITHUB_REF}"
-          git checkout FETCH_HEAD
-      - name: Install Linux GTK / WebKit2GTK dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            file
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Run GUI unit tests
-        run: cargo test -p mizar-gui
-      - name: Build Linux .deb and .AppImage bundles
-        working-directory: crates/mizar-gui
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npx --yes @tauri-apps/cli@2 build --ci --bundles deb,appimage
-      - name: Collect Linux GUI artifacts & checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.2.3-dev}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v0.2.3-dev"; fi
-          mkdir -p dist
-          DEB="$(ls target/release/bundle/deb/*.deb | head -n 1)"
-          APPIMG="$(ls target/release/bundle/appimage/*.AppImage | head -n 1)"
-          DEB_OUT="Mizar-${TAG}-linux-x86_64.deb"
-          APP_OUT="Mizar-${TAG}-linux-x86_64.AppImage"
-          cp "$DEB" "dist/${DEB_OUT}"
-          cp "$APPIMG" "dist/${APP_OUT}"
-          chmod +x "dist/${APP_OUT}"
-          (cd dist && sha256sum "${DEB_OUT}" > "${DEB_OUT}.sha256" && sha256sum "${APP_OUT}" > "${APP_OUT}.sha256")
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-gui-x86_64
-          path: |
-            dist/*.deb
-            dist/*.AppImage
-            dist/*.sha256
-
   publish:
-    name: Publish GitHub Release
-    needs: [build-windows, build-unix, build-macos-gui, build-linux-gui]
+    name: Publish Windows GitHub Release
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -296,9 +126,9 @@ jobs:
           PY
       - uses: actions/download-artifact@v4
         with:
+          name: windows-x86_64
           path: artifacts
-          merge-multiple: true
-      - name: Create GitHub Release
+      - name: Create GitHub Release (Windows assets)
         uses: softprops/action-gh-release@v2
         with:
           body_path: release_notes.md

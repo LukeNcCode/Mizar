@@ -1,0 +1,220 @@
+name: Release (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Target Release tag (e.g. v0.2.4)"
+        required: true
+        type: string
+      source_ref:
+        description: "Source ref to build (tag = exact release tag; main = latest main after follow-up fixes)"
+        required: true
+        default: "tag"
+        type: choice
+        options:
+          - tag
+          - main
+      upload_to_release:
+        description: "Append assets to the existing GitHub Release (leave unchecked for test artifacts only)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-linux-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Target Release & Source Ref
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      git_ref: ${{ steps.check.outputs.git_ref }}
+    steps:
+      - name: Validate release tag and source ref
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release_tag '$RELEASE_TAG' (expected e.g. v0.2.4)"
+            exit 1
+          fi
+
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if [[ "$SOURCE_REF" == "tag" ]]; then
+            GIT_REF="refs/tags/${RELEASE_TAG}"
+            if ! git ls-remote --exit-code --tags "$REPO_URL" "$GIT_REF" >/dev/null 2>&1; then
+              echo "ERROR: Tag '${RELEASE_TAG}' does not exist on origin."
+              exit 1
+            fi
+          elif [[ "$SOURCE_REF" == "main" ]]; then
+            GIT_REF="refs/heads/main"
+          else
+            echo "ERROR: Unsupported source_ref '${SOURCE_REF}'"
+            exit 1
+          fi
+
+          if [[ "$UPLOAD_TO_RELEASE" == "true" ]]; then
+            if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "ERROR: GitHub Release '${RELEASE_TAG}' does not exist yet. Wait for the Windows release to create it first."
+              exit 1
+            fi
+          fi
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "git_ref=${GIT_REF}" >> "$GITHUB_OUTPUT"
+          echo "Validated: tag=${RELEASE_TAG}, git_ref=${GIT_REF}, upload=${UPLOAD_TO_RELEASE}"
+
+  build-linux-cli:
+    name: Build Linux x86_64 Static musl CLI (.tar.gz)
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout validated ref (SHA-256 compatible)
+        shell: bash
+        env:
+          GIT_REF: ${{ needs.validate.outputs.git_ref }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GIT_REF}"
+          git checkout FETCH_HEAD
+      - name: Install musl-tools (static Linux C toolchain)
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Add musl Rust target
+        run: rustup target add x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core tests & build static release CLI (Linux musl)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo test --workspace --exclude mizar-gui --target x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl -p mizar-cli
+      - name: Verify static linkage & run smoke test (Linux musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-musl/release/mizar"
+          file "$BIN"
+          LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -Eq '=>|libc\.so|libssl|libcrypto|libgcc_s'; then
+            echo "ERROR: Expected a fully statically linked Linux musl binary!"
+            exit 1
+          fi
+          "$BIN" --version
+      - name: Package Linux CLI tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PKG="mizar-${RELEASE_TAG}-linux-x86_64"
+          mkdir -p "dist/${PKG}"
+          cp target/x86_64-unknown-linux-musl/release/mizar "dist/${PKG}/"
+          cp README.md README_EN.md LICENSE COPYING "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-cli-${{ needs.validate.outputs.release_tag }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-linux-gui:
+    name: Build Linux x86_64 Desktop GUI (.deb / .AppImage)
+    needs: [validate]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout validated ref (SHA-256 compatible)
+        shell: bash
+        env:
+          GIT_REF: ${{ needs.validate.outputs.git_ref }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GIT_REF}"
+          git checkout FETCH_HEAD
+      - name: Install Linux GTK / WebKit2GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run GUI unit tests
+        run: cargo test -p mizar-gui
+      - name: Build Linux .deb and .AppImage bundles
+        working-directory: crates/mizar-gui
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npx --yes @tauri-apps/cli@2 build --ci --bundles deb,appimage
+      - name: Collect Linux GUI artifacts & checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          DEB="$(ls target/release/bundle/deb/*.deb | head -n 1)"
+          APPIMG="$(ls target/release/bundle/appimage/*.AppImage | head -n 1)"
+          DEB_OUT="Mizar-${RELEASE_TAG}-linux-x86_64.deb"
+          APP_OUT="Mizar-${RELEASE_TAG}-linux-x86_64.AppImage"
+          cp "$DEB" "dist/${DEB_OUT}"
+          cp "$APPIMG" "dist/${APP_OUT}"
+          chmod +x "dist/${APP_OUT}"
+          (cd dist && sha256sum "${DEB_OUT}" > "${DEB_OUT}.sha256" && sha256sum "${APP_OUT}" > "${APP_OUT}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-gui-${{ needs.validate.outputs.release_tag }}
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+            dist/*.sha256
+
+  attach-to-release:
+    name: Append Linux Assets to GitHub Release
+    needs: [validate, build-linux-cli, build-linux-gui]
+    if: inputs.upload_to_release == true
+    runs-on: ubuntu-latest
+    environment: release-append
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Append Linux assets to existing Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ls -lh artifacts/
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber

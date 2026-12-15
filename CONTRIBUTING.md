@@ -13,8 +13,8 @@
 | :--- | :--- |
 | `crates/mizar-format/`、`mizar-crypto/`、`mizar-chunk/`、`mizar-index/`、`mizar-core/` | `MZAR v1.1` 格式、加密安全、压缩引擎、全文检索、传统格式读写与流式转换 |
 | `crates/mizar-cli/` | 跨平台 `mizar` 命令行程序 |
-| `crates/mizar-gui/ui/` | Tauri 2 三端共用前端界面与 4 语言包（纯静态资源，零构建工具） |
-| `crates/mizar-gui/src/main.rs`、`window_state.rs`、`i18n_backend.rs`、`platform/mod.rs` | GUI 通用 IPC 命令、窗口记忆、后端多语言与平台抽象接口 |
+| `crates/mizar-gui/ui/` | Tauri 2 三端共用前端界面（原生 ES Modules `ui/js/`）与 4 语言包（纯静态资源，零构建工具） |
+| `crates/mizar-gui/src/{main,state,dto,startup,window_state,i18n_backend}.rs`、`commands/`、`platform/mod.rs` | GUI 通用 IPC 命令、状态与 DTO、窗口记忆、后端多语言与平台抽象接口 |
 | `Cargo.toml`、`CHANGELOG.md`、`.github/workflows/` | 工作区依赖、版本号、更新日志与 CI/Release 流水线 |
 | `docs/` | VitePress 中英双语在线文档 |
 
@@ -40,7 +40,7 @@
 | `platform/linux/` | Linux 专属桌面与分发资源（Dolphin ServiceMenu / Nautilus 脚本、AUR `PKGBUILD` / Flatpak / `.rpm` 等） |
 | 协同改动点（改动需提前说明） | `crates/mizar-gui/tauri.conf.json`（`bundle.linux`） |
 
-> **跨平台接口协作约定**：当主维护者开发涉及系统原生能力的新功能并在 `platform/mod.rs` 新增接口时，会在 `windows.rs` 中实现并在 `macos.rs` / `linux.rs` 留好可编译占位，随后开启带 `help wanted` 标签的 Issue，由 macOS / Linux 维护者在各自工作目录中补全实现。
+> **跨平台接口协作约定**：`platform/mod.rs` 中的 `trait PlatformIntegration` 为所有可选系统能力提供默认兜底实现（`PlatformCapabilities::new(...)` 默认将未适配项置为 `false`）。主维护者在新增涉及系统原生能力的功能时，只需在 `PlatformIntegration` 新增带默认实现的方法并在 `windows.rs` 中覆盖实现，**无需修改 `macos.rs` / `linux.rs`** 即可保持三端 CI 全绿；macOS / Linux 维护者按接口文档在各自 `impl PlatformIntegration` 中覆盖实现并打开能力开关即可。
 
 ---
 
@@ -55,7 +55,7 @@
 ### 2. 改动边界与粒度
 - **单一职责**：一个 PR 只解决一个明确需求或 Bug，避免混入无关的格式调整或大范围代码重构。
 - **不越界修改**：平台专属 PR 应尽量收敛在对应平台工作目录内；如需修改核心 crate（`mizar-core` / `mizar-crypto` 等）、`.github/workflows/` 或在 `Cargo.toml` 新增第三方依赖，**请先在对应 Issue 中说明并确认**。
-- **保持三端可编译**：修改 `platform/mod.rs` 公共签名时，必须同步更新 `windows.rs`、`macos.rs`、`linux.rs`，不得破坏其他平台构建。
+- **保持三端可编译**：向 `platform/mod.rs` 的 `PlatformIntegration` 新增可选接口时必须提供默认兜底实现；若改动已有签名，须同步更新对应实现，不得破坏其他平台构建。
 
 ### 3. 质量、安全与多语言要求
 - **CI 全绿且零新增警告**：提交前请运行本地测试，并确保 PR 的 6 项 GitHub Actions 检查全部通过。
@@ -69,7 +69,11 @@
 - **异平台验货**：涉及 **macOS 或 Linux 原生能力/界面兼容** 的 PR，请在 PR 描述中附上 **实机截图或短录屏**（展示核心操作成功及取消/卸载效果），便于无对应设备的维护者验收。
 - **冲突处理**：并行开发遵循「先合入者优先，后合入者负责拉取最新 `main` 解决冲突」。
 - **合入方式**：审核通过后由主维护者以 **Squash and merge** 合入 `main` 并清理分支；若 Approve 后又追加了新提交，既有审批会自动失效，需重新复核。
-- **发版权限**：版本号变更与 `v*` 标签发布由仓库管理员在 `main` 统一执行，各平台 PR 无需自行修改版本号。
+- **发版与多端追加流程**：
+  - 版本号更新与 `v*` 标签由仓库管理员在 `main` 统一执行；推送 `v*` 后 [`release.yml`](.github/workflows/release.yml) 会先自动构建并发布 **Windows** 安装包与 Release 说明。
+  - 对应的 **macOS / Linux** 发布包由各自平台维护者在 GitHub Actions 中手动触发 [`release-macos.yml`](.github/workflows/release-macos.yml) 或 [`release-linux.yml`](.github/workflows/release-linux.yml)：
+    1. 先保持 `upload_to_release = false` 构建一次，下载 Actions 产物到真机实测；
+    2. 实测通过后填写目标 `release_tag`（如 `v0.2.4`）、选择源码来源（`tag` 或合入修复后的 `main`），勾选 `upload_to_release = true` 将对应平台安装包追加到该 Release（不覆盖 Windows 文件与更新说明；若管理员为 `release-append` 环境开启了审批，则需管理员点击 Approve 后自动上传）。
 
 ---
 
@@ -114,7 +118,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
 
 ### 文档与前端校验
 ```bash
-node --check crates/mizar-gui/ui/app.js
+for f in crates/mizar-gui/ui/js/*.js; do node --input-type=module --check < "$f"; done
 npm --prefix docs ci && npm --prefix docs run docs:build
 ```
 

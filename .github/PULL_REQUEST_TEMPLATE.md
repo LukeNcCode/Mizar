@@ -26,7 +26,7 @@ Closes #
 
 - [ ] 仅包含与本 PR 主题直接相关的改动，未引入无关依赖或编译产物
 - [ ] `cargo test` 通过且无新增编译警告（全部 6 项 CI 需通过）
-- [ ] 若改动 `platform/mod.rs` 公共接口，已同步更新 Windows / macOS / Linux 三端实现或占位
-- [ ] 若修改前端脚本或提示文案，已通过 `node --check crates/mizar-gui/ui/app.js` 且同步 4 语言包
+- [ ] 若改动 `platform/mod.rs` 的 `PlatformIntegration` 接口，新增方法已提供默认实现（或已同步更新受影响平台）
+- [ ] 若修改前端脚本或提示文案，已通过 `crates/mizar-gui/ui/js/*.js` 的 Node ESM 语法检查且同步 4 语言包
 - [ ] 若修改文档，已通过 `npm --prefix docs run docs:build`
 - [ ] 未改动版本号（发版版本号由主维护者统一维护）

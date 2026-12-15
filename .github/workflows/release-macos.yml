@@ -1,0 +1,186 @@
+name: Release (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Target Release tag (e.g. v0.2.4)"
+        required: true
+        type: string
+      source_ref:
+        description: "Source ref to build (tag = exact release tag; main = latest main after follow-up fixes)"
+        required: true
+        default: "tag"
+        type: choice
+        options:
+          - tag
+          - main
+      upload_to_release:
+        description: "Append assets to the existing GitHub Release (leave unchecked for test artifacts only)"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Target Release & Source Ref
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      git_ref: ${{ steps.check.outputs.git_ref }}
+    steps:
+      - name: Validate release tag and source ref
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid release_tag '$RELEASE_TAG' (expected e.g. v0.2.4)"
+            exit 1
+          fi
+
+          REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if [[ "$SOURCE_REF" == "tag" ]]; then
+            GIT_REF="refs/tags/${RELEASE_TAG}"
+            if ! git ls-remote --exit-code --tags "$REPO_URL" "$GIT_REF" >/dev/null 2>&1; then
+              echo "ERROR: Tag '${RELEASE_TAG}' does not exist on origin."
+              exit 1
+            fi
+          elif [[ "$SOURCE_REF" == "main" ]]; then
+            GIT_REF="refs/heads/main"
+          else
+            echo "ERROR: Unsupported source_ref '${SOURCE_REF}'"
+            exit 1
+          fi
+
+          if [[ "$UPLOAD_TO_RELEASE" == "true" ]]; then
+            if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "ERROR: GitHub Release '${RELEASE_TAG}' does not exist yet. Wait for the Windows release to create it first."
+              exit 1
+            fi
+          fi
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "git_ref=${GIT_REF}" >> "$GITHUB_OUTPUT"
+          echo "Validated: tag=${RELEASE_TAG}, git_ref=${GIT_REF}, upload=${UPLOAD_TO_RELEASE}"
+
+  build-macos-cli:
+    name: Build macOS CLI (.tar.gz)
+    needs: [validate]
+    runs-on: macos-latest
+    steps:
+      - name: Checkout validated ref (SHA-256 compatible)
+        shell: bash
+        env:
+          GIT_REF: ${{ needs.validate.outputs.git_ref }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GIT_REF}"
+          git checkout FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core tests & build release CLI (macOS)
+        run: |
+          cargo test --workspace --exclude mizar-gui
+          cargo build --release -p mizar-cli
+          ./target/release/mizar --version
+      - name: Package macOS CLI tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          PKG="mizar-${RELEASE_TAG}-macos-aarch64"
+          mkdir -p "dist/${PKG}"
+          cp target/release/mizar "dist/${PKG}/"
+          cp README.md README_EN.md LICENSE COPYING "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-cli-${{ needs.validate.outputs.release_tag }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-macos-gui:
+    name: Build macOS Universal Desktop GUI (.dmg)
+    needs: [validate]
+    runs-on: macos-latest
+    steps:
+      - name: Checkout validated ref (SHA-256 compatible)
+        shell: bash
+        env:
+          GIT_REF: ${{ needs.validate.outputs.git_ref }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git fetch --depth=1 origin "${GIT_REF}"
+          git checkout FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Run GUI unit tests
+        run: cargo test -p mizar-gui
+      - name: Build Universal macOS .dmg bundle
+        working-directory: crates/mizar-gui
+        run: npx --yes @tauri-apps/cli@2 build --ci --target universal-apple-darwin --bundles dmg
+      - name: Collect macOS DMG artifact & checksum
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          DMG="$(ls target/universal-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)"
+          OUT="Mizar-${RELEASE_TAG}-macos-universal.dmg"
+          cp "$DMG" "dist/${OUT}"
+          (cd dist && shasum -a 256 "${OUT}" > "${OUT}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-gui-${{ needs.validate.outputs.release_tag }}
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+
+  attach-to-release:
+    name: Append macOS Assets to GitHub Release
+    needs: [validate, build-macos-cli, build-macos-gui]
+    if: inputs.upload_to_release == true
+    runs-on: ubuntu-latest
+    environment: release-append
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Append macOS assets to existing Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ls -lh artifacts/
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
