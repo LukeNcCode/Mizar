@@ -45,6 +45,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", ico_app.display());
     println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=ui/js");
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed={}", icons_dir.display());
 

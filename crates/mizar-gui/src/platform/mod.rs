@@ -1,13 +1,20 @@
 //! OS-specific desktop integration layer for `mizar-gui`.
 //!
-//! Each target platform lives in its own module so platform maintainers can evolve
-//! native shell integration, drag-out extraction, and system hooks without touching
-//! cross-platform UI or archive logic in `main.rs`:
+//! Each target platform lives in its own module and implements [`PlatformIntegration`].
+//! Optional desktop hooks carry safe default fallbacks right here in the trait, so adding
+//! a new platform capability on Windows never requires editing `macos.rs` or `linux.rs` to
+//! keep cross-platform CI green — macOS / Linux maintainers can override the trait method
+//! and flip the corresponding flag on [`PlatformCapabilities`] whenever they implement it.
+//!
 //! - `windows.rs`: DWM titlebar colors, OLE drag-out, HKCU Preview Pane & context menus, MOTW
 //! - `macos.rs`: `~/Library/Application Support/Mizar`, `open`, Finder Quick Actions hook
 //! - `linux.rs`: XDG config dir, `xdg-open`, `/proc` liveness, file-manager integration hook
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use tauri::WebviewWindow;
+
+use crate::i18n_backend::UiLang;
 
 #[cfg(windows)]
 mod windows;
@@ -32,17 +39,124 @@ pub struct PlatformCapabilities {
     pub supports_drag_out: bool,
 }
 
+impl PlatformCapabilities {
+    /// Creates a baseline capability set with all optional native capabilities disabled.
+    /// Platforms opt in individually via `.with_*()` so adding future fields never breaks
+    /// other platforms.
+    pub const fn new(platform: &'static str) -> Self {
+        Self {
+            platform,
+            supports_shell_integration: false,
+            supports_virtual_mount: false,
+            supports_drag_out: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_shell_integration(mut self, enabled: bool) -> Self {
+        self.supports_shell_integration = enabled;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_virtual_mount(mut self, enabled: bool) -> Self {
+        self.supports_virtual_mount = enabled;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_drag_out(mut self, enabled: bool) -> Self {
+        self.supports_drag_out = enabled;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellToggleOutcome {
     pub enabled: bool,
     pub message: String,
 }
 
-pub use imp::{
-    apply_mark_of_the_web, apply_titlebar_theme, capabilities, config_dir, is_process_alive,
-    is_shell_integration_enabled, open_with_os_default, schedule_delete_on_reboot,
-    start_native_file_drag, toggle_shell_integration,
-};
+/// Platform integration contract implemented by `windows::Platform`, `macos::Platform`,
+/// and `linux::Platform`.
+///
+/// New optional capabilities should always be added here with a safe default implementation
+/// so every platform continues to compile cleanly until its maintainer opts in.
+pub trait PlatformIntegration {
+    fn capabilities(&self) -> PlatformCapabilities;
+    fn config_dir(&self) -> Option<PathBuf>;
+    fn open_with_os_default(&self, path: &Path, lang: UiLang) -> Result<(), String>;
+    fn is_process_alive(&self, pid: u32) -> bool;
+
+    fn apply_titlebar_theme(&self, _window: &WebviewWindow, _dark: bool) {}
+    fn apply_mark_of_the_web(&self, _path: &Path) {}
+    fn schedule_delete_on_reboot(&self, _path: &Path) {}
+
+    fn is_shell_integration_enabled(&self) -> bool {
+        false
+    }
+
+    fn toggle_shell_integration(&self, lang: UiLang) -> Result<ShellToggleOutcome, String> {
+        Err(lang
+            .tr(
+                "当前平台暂未适配系统集成",
+                "目前平台暫未適配系統整合",
+                "System shell integration is not yet implemented on this platform",
+                "このプラットフォームではシェル統合が未実装です",
+            )
+            .to_string())
+    }
+
+    fn start_native_file_drag(
+        &self,
+        _parent_dir: &Path,
+        _child_paths: &[PathBuf],
+    ) -> Result<bool, String> {
+        Err("Native drag-out is not yet implemented on this platform".to_string())
+    }
+}
+
+const CURRENT: imp::Platform = imp::Platform;
+
+pub fn capabilities() -> PlatformCapabilities {
+    CURRENT.capabilities()
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    CURRENT.config_dir()
+}
+
+pub fn apply_titlebar_theme(window: &WebviewWindow, dark: bool) {
+    CURRENT.apply_titlebar_theme(window, dark)
+}
+
+pub fn apply_mark_of_the_web(path: &Path) {
+    CURRENT.apply_mark_of_the_web(path)
+}
+
+pub fn open_with_os_default(path: &Path, lang: UiLang) -> Result<(), String> {
+    CURRENT.open_with_os_default(path, lang)
+}
+
+pub fn is_process_alive(pid: u32) -> bool {
+    CURRENT.is_process_alive(pid)
+}
+
+pub fn schedule_delete_on_reboot(path: &Path) {
+    CURRENT.schedule_delete_on_reboot(path)
+}
+
+pub fn is_shell_integration_enabled() -> bool {
+    CURRENT.is_shell_integration_enabled()
+}
+
+pub fn toggle_shell_integration(lang: UiLang) -> Result<ShellToggleOutcome, String> {
+    CURRENT.toggle_shell_integration(lang)
+}
+
+pub fn start_native_file_drag(parent_dir: &Path, child_paths: &[PathBuf]) -> Result<bool, String> {
+    CURRENT.start_native_file_drag(parent_dir, child_paths)
+}
 
 pub fn user_locales_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("locales"))
