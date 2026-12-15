@@ -15,7 +15,6 @@ path = "src/main.rs"
 mizar-format = { path = "../mizar-format" }
 mizar-crypto = { path = "../mizar-crypto" }
 mizar-core = { path = "../mizar-core" }
-mizar-preview = { path = "../mizar-preview" }
 tauri.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +22,21 @@ base64.workspace = true
 rfd.workspace = true
 zeroize.workspace = true
 image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mizar-preview = { path = "../mizar-preview" }
+windows-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 tauri-build.workspace = true

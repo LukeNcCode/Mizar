@@ -40,11 +40,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Mizar Open Source"
             VALUE "FileDescription", "Mizar Archive CLI"
-            VALUE "FileVersion", "0.2.2.0"
+            VALUE "FileVersion", "0.2.3.0"
             VALUE "InternalName", "mizar"
             VALUE "OriginalFilename", "mizar.exe"
             VALUE "ProductName", "Mizar"
-            VALUE "ProductVersion", "0.2.2.0"
+            VALUE "ProductVersion", "0.2.3.0"
         END
     END
     BLOCK "VarFileInfo"

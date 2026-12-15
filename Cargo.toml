@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 authors = ["Mizar Contributors"]
@@ -47,13 +47,14 @@ tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
 windows = "0.58"
 windows-core = "0.58"
-zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
+zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto"] }
 tar = "0.4"
 flate2 = "1.0"
 sevenz-rust = { version = "0.6", default-features = false, features = ["aes256", "bzip2", "compress"] }
+unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rust"] }
 lopdf = { version = "0.48", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
-ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+ureq = { version = "2.12", default-features = false }
 native-tls = "0.2"
 url = "2.5"
 

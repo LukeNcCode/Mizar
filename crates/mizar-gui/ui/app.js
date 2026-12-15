@@ -13,7 +13,7 @@
 
   const state = {
     theme: localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light',
-    version: '0.2.2',
+    version: '0.2.3',
     previewPaneEnabled: false,
     sidebarOpen: true,
     inspectorOpen: true,
@@ -25,6 +25,10 @@
     expandedDirs: new Set(['']),
     selected: new Set(),
     focusedKey: null,
+    selectionAnchorKey: null,
+    sortBy: 'name', // 'name' | 'size' | 'type'
+    sortDir: 'asc', // 'asc' | 'desc'
+    draggingOut: false,
 
     // Search
     searchQuery: '',
@@ -43,6 +47,11 @@
     progress: null,
     recent: loadRecent(),
     contextMenuSession: false,
+    compactMode: false,
+    platform: 'windows',
+    supportsShellIntegration: true,
+    supportsVirtualMount: true,
+    supportsDragOut: true,
   };
 
   /* ---------------- Utilities ---------------- */
@@ -85,6 +94,7 @@
     if (code === 'extreme') return t('tier.extreme');
     if (code === 'zip') return t('tier.legacy', { format: 'ZIP' });
     if (code === '7z') return t('tier.legacy', { format: '7-Zip' });
+    if (code === 'rar') return t('tier.legacy', { format: 'RAR' });
     if (code === 'tar') return t('tier.legacy', { format: 'TAR' });
     if (code === 'tar.gz') return t('tier.legacy', { format: 'TAR.GZ' });
     return obj.tier || code;
@@ -311,14 +321,39 @@
     }
   }
 
+  function rowKey(r) {
+    return r.kind === 'folder' ? r.fullPath : r.entry.path;
+  }
+
+  function sortVisibleRows(dirs, directFiles) {
+    const dirMul = state.sortDir === 'desc' ? -1 : 1;
+    const cmpName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+    if (state.sortBy === 'size') {
+      dirs.sort((a, b) => ((a.itemCount - b.itemCount) * dirMul) || cmpName(a.name, b.name));
+      directFiles.sort((a, b) => (((a.entry.size || 0) - (b.entry.size || 0)) * dirMul) || cmpName(a.name, b.name));
+    } else if (state.sortBy === 'type') {
+      dirs.sort((a, b) => cmpName(a.name, b.name) * dirMul);
+      directFiles.sort((a, b) => {
+        const ta = formatFileKind(a.entry.file_kind);
+        const tb = formatFileKind(b.entry.file_kind);
+        return (cmpName(ta, tb) * dirMul) || cmpName(a.name, b.name);
+      });
+    } else {
+      dirs.sort((a, b) => cmpName(a.name, b.name) * dirMul);
+      directFiles.sort((a, b) => cmpName(a.name, b.name) * dirMul);
+    }
+  }
+
   function computeVisibleRows() {
     if (!state.archive) return [];
     const files = state.archive.files || [];
     const filterQ = !state.searchContent ? state.searchQuery.trim().toLowerCase() : '';
     if (filterQ) {
-      return files
+      const matched = files
         .filter((f) => f.path.toLowerCase().includes(filterQ))
         .map((f) => ({ kind: 'file', name: f.path, entry: f }));
+      sortVisibleRows([], matched);
+      return matched;
     }
     const prefix = state.curDir ? `${state.curDir}/` : '';
     const subdirCounts = new Map();
@@ -334,16 +369,71 @@
         directFiles.push({ kind: 'file', name: rest, entry: f });
       }
     }
-    const dirs = Array.from(subdirCounts.keys())
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => ({
-        kind: 'folder',
-        name,
-        fullPath: `${prefix}${name}`,
-        itemCount: subdirCounts.get(name),
-      }));
-    directFiles.sort((a, b) => a.name.localeCompare(b.name));
+    const dirs = Array.from(subdirCounts.keys()).map((name) => ({
+      kind: 'folder',
+      name,
+      fullPath: `${prefix}${name}`,
+      itemCount: subdirCounts.get(name),
+    }));
+    sortVisibleRows(dirs, directFiles);
     return [...dirs, ...directFiles];
+  }
+
+  function activateRow(r) {
+    if (!r) return;
+    if (r.kind === 'folder') {
+      enterDir(r.fullPath);
+      return;
+    }
+    const e = r.entry;
+    if (['word', 'excel', 'ppt', 'pdf', 'doc', 'image'].includes(e.file_kind)) {
+      doOpenNative(e.path);
+    } else if (e.is_text) {
+      doPreviewText(e.path, null);
+    } else {
+      doExtractSingle(e.path);
+    }
+  }
+
+  async function doDragOutRows(dragPaths) {
+    if (!state.archive || state.busy || state.draggingOut || !dragPaths || dragPaths.length === 0) return;
+    state.draggingOut = true;
+    setStatus(t('status.dragPreparing', { count: dragPaths.length }), 'normal');
+    try {
+      const dropped = await invoke('start_drag_out', {
+        paths: dragPaths,
+        baseDir: state.curDir || null,
+      });
+      if (dropped) {
+        setStatus(t('status.dragDone', { count: dragPaths.length }), 'success');
+      } else {
+        setStatus(t('status.ready'), 'normal', true);
+      }
+    } catch (e) {
+      const err = parseErr(e);
+      if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+        openPasswordModal({
+          mode: state.archive.is_remote ? 'open_remote' : 'open',
+          targetPath: state.archive.path,
+          errorMsg: t('pw.errExtract'),
+        });
+      } else if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, { targetPath: state.archive ? state.archive.path : '' });
+      }
+      setStatus(t('status.dragFailed', { msg: err.message }), 'error');
+    } finally {
+      state.draggingOut = false;
+    }
+  }
+
+  function applyCompactMode(enabled, width, height) {
+    state.compactMode = !!enabled;
+    document.body.classList.toggle('compact-mode', state.compactMode);
+    if (state.compactMode) {
+      invoke('set_window_mode', { mode: 'compact', width: width || 460, height: height || 215 }).catch(() => {});
+    } else {
+      invoke('set_window_mode', { mode: 'full' }).catch(() => {});
+    }
   }
 
   function currentSiblingImages() {
@@ -409,6 +499,9 @@
       targetPath: opts.targetPath || '',
       autoCloseOnDismiss: !!opts.autoCloseOnDismiss,
     };
+    if (state.compactMode) {
+      applyCompactMode(true, 540, 395);
+    }
     renderModal();
     setTimeout(() => {
       document.getElementById('sa-ok')?.focus();
@@ -616,18 +709,27 @@
     }
   }
 
-  async function doQuickExtract(archivePath, toSubfolder, password = null, autoClose = false) {
+  async function doQuickExtract(
+    archivePath,
+    toSubfolder,
+    password = null,
+    autoClose = false,
+    destDir = null,
+    overwrite = false
+  ) {
     state.busy = true;
+    state.modal = null;
     showProgressModal(toSubfolder ? t('prog.quickExtractSub') : t('prog.quickExtractHere'));
     let shouldAutoClose = false;
     try {
       const res = await invoke('extract_archive', {
         req: {
-          dest_dir: null,
+          dest_dir: destDir || null,
           selected_paths: [],
           quick_archive: archivePath,
           quick_to_subfolder: toSubfolder,
           password,
+          overwrite: !!overwrite,
         },
       });
       if (state.modal && state.modal.type === 'password') state.modal = null;
@@ -651,6 +753,8 @@
           mode: 'quick_extract',
           targetPath: archivePath,
           toSubfolder,
+          destDir: destDir || null,
+          overwrite: !!overwrite,
           autoClose,
           errorMsg: err.message,
         });
@@ -751,13 +855,14 @@
     }
   }
 
-  async function doConvertLegacy(tier, inputPath = null, autoClose = false) {
+  async function doConvertLegacy(tier, inputPath = null, autoClose = false, password = null) {
     if (state.busy) return;
+    state.modal = null;
     state.busy = true;
     showProgressModal(t('prog.convert', { tier }));
     let shouldAutoClose = false;
     try {
-      const stats = await invoke('convert_legacy', { tier, inputPath });
+      const stats = await invoke('convert_legacy', { tier, inputPath, password: password || null });
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
       const msg = t('status.convertDone', {
         path: stats.output_path,
@@ -771,17 +876,90 @@
         setStatus(msg, 'success');
         await closeAppAfterQuickAction();
       } else {
-        await doOpenArchive(stats.output_path, null);
+        await doOpenArchive(stats.output_path, password || null);
         setStatus(msg, 'success');
       }
     } catch (e) {
       const err = parseErr(e);
-      setStatus(t('status.convertFailed', { msg: err.message }), 'error');
-      if (autoClose || isSecurityAlertError(err)) {
-        openSecurityAlertModal(err, {
+      if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+        openPasswordModal({
+          mode: 'quick_convert',
           targetPath: inputPath || (state.archive ? state.archive.path : ''),
-          autoCloseOnDismiss: autoClose && !state.archive,
+          targetFormat: tier,
+          autoClose,
+          errorMsg: err.code === 'WRONG_PASSWORD' ? err.message : t('pw.errConvert'),
         });
+      } else {
+        setStatus(t('status.convertFailed', { msg: err.message }), 'error');
+        if (autoClose || isSecurityAlertError(err)) {
+          openSecurityAlertModal(err, {
+            targetPath: inputPath || (state.archive ? state.archive.path : ''),
+            autoCloseOnDismiss: autoClose && !state.archive,
+          });
+        }
+      }
+    } finally {
+      state.busy = false;
+      if (!shouldAutoClose) {
+        hideProgressModal();
+        renderAll();
+      }
+    }
+  }
+
+  async function doConvertArchiveTo(inputPath, outputPath, targetFormat, password = null, overwrite = false, autoClose = false, preservePassword = true) {
+    if (state.busy) return;
+    state.modal = null;
+    state.busy = true;
+    showProgressModal(t('prog.convertTo', { ext: packFormatExt(targetFormat) }));
+    let shouldAutoClose = false;
+    try {
+      const stats = await invoke('convert_archive_to', {
+        req: {
+          input_path: inputPath,
+          output_path: outputPath,
+          target_format: targetFormat,
+          password: password || null,
+          overwrite: !!overwrite,
+          preserve_password: !!preservePassword,
+        },
+      });
+      const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
+      const msg = t('status.convertDone', {
+        path: stats.output_path,
+        raw: formatBytes(stats.raw_bytes),
+        arc: formatBytes(stats.archive_bytes),
+        ratio,
+        ms: stats.elapsed_ms,
+      });
+      if (autoClose) {
+        shouldAutoClose = true;
+        setStatus(msg, 'success');
+        await closeAppAfterQuickAction();
+      } else {
+        setStatus(msg, 'success');
+      }
+    } catch (e) {
+      const err = parseErr(e);
+      if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+        openPasswordModal({
+          mode: 'convert_to',
+          targetPath: inputPath,
+          outputPath,
+          targetFormat,
+          overwrite: !!overwrite,
+          preservePassword: !!preservePassword,
+          autoClose,
+          errorMsg: err.code === 'WRONG_PASSWORD' ? err.message : t('pw.errConvert'),
+        });
+      } else {
+        setStatus(t('status.convertFailed', { msg: err.message }), 'error');
+        if (autoClose || isSecurityAlertError(err)) {
+          openSecurityAlertModal(err, {
+            targetPath: inputPath,
+            autoCloseOnDismiss: autoClose && !state.archive,
+          });
+        }
       }
     } finally {
       state.busy = false;
@@ -1350,15 +1528,118 @@
       hint: opts.hint || null,
       targetPath: opts.targetPath || '',
       toSubfolder: !!opts.toSubfolder,
+      destDir: opts.destDir || null,
+      outputPath: opts.outputPath || null,
+      targetFormat: opts.targetFormat || null,
+      overwrite: !!opts.overwrite,
+      preservePassword: opts.preservePassword !== false,
       autoClose: !!opts.autoClose,
       password: '',
       showPassword: false,
       errorMsg: opts.errorMsg || null,
     };
+    if (state.compactMode) {
+      applyCompactMode(true, 460, 275);
+    }
     renderModal();
     setTimeout(() => {
       const el = document.getElementById('pw-input');
       if (el) el.focus();
+    }, 20);
+  }
+
+  function openExtractToModal(archive, defaultDir, folderName) {
+    state.modal = {
+      type: 'extract_to',
+      archive: archive || '',
+      destDir: defaultDir || '',
+      folderName: folderName || 'extracted',
+      toSubfolder: true,
+      overwrite: false,
+      errorMsg: null,
+    };
+    if (state.compactMode) {
+      applyCompactMode(true, 510, 420);
+    }
+    renderModal();
+    setTimeout(() => {
+      document.getElementById('et-dest')?.focus();
+    }, 20);
+  }
+
+  function openPackToModal(paths, defaultDir, defaultName) {
+    state.modal = {
+      type: 'pack_to',
+      paths: Array.isArray(paths) ? paths : [],
+      destDir: defaultDir || '',
+      fileName: defaultName || 'archive',
+      format: 'balanced', // 'balanced' | 'fast' | 'extreme' | 'zip' | '7z' | 'targz'
+      errorMsg: null,
+    };
+    if (state.compactMode) {
+      applyCompactMode(true, 530, 480);
+    }
+    renderModal();
+    setTimeout(() => {
+      const el = document.getElementById('pt-name');
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    }, 20);
+  }
+
+  function stripArchiveStemJs(name) {
+    let s = String(name || '').trim();
+    const low = s.toLowerCase();
+    for (const suf of ['.tar.gz', '.tgz', '.mzf', '.mzb', '.mzx', '.zip', '.7z', '.rar', '.tar']) {
+      if (low.endsWith(suf) && s.length > suf.length) {
+        s = s.slice(0, s.length - suf.length);
+        break;
+      }
+    }
+    return s || 'archive';
+  }
+
+  function openConvertCurrentArchive() {
+    const arc = state.archive;
+    if (!arc || arc.is_remote) return;
+    const p = String(arc.path || '');
+    const sepIdx = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/'));
+    const defaultDir = sepIdx > 0 ? p.slice(0, sepIdx) : '';
+    const fileName = sepIdx >= 0 ? p.slice(sepIdx + 1) : p;
+    const defaultName = stripArchiveStemJs(fileName);
+    const srcFmt = arc.tier_code === 'tar.gz' ? 'targz' : (arc.tier_code || '');
+    openConvertToModal(p, defaultDir, defaultName, srcFmt, !!arc.is_encrypted, false);
+  }
+
+  function openConvertToModal(archive, defaultDir, defaultName, sourceFormat, sourceEncrypted = false, autoClose = true) {
+    const srcFmt = (sourceFormat || '').toLowerCase();
+    const isMizarSrc = srcFmt === 'fast' || srcFmt === 'balanced' || srcFmt === 'extreme';
+    const defaultTarget = isMizarSrc ? 'zip' : 'balanced';
+    state.modal = {
+      type: 'convert_to',
+      archive: archive || '',
+      destDir: defaultDir || '',
+      fileName: defaultName || 'archive',
+      sourceFormat: srcFmt,
+      sourceEncrypted: !!sourceEncrypted,
+      preservePassword: true,
+      autoClose: !!autoClose,
+      format: defaultTarget,
+      overwrite: false,
+      errorMsg: null,
+    };
+    if (state.compactMode) {
+      applyCompactMode(true, 530, sourceEncrypted ? 548 : 515);
+    }
+    renderModal();
+    setTimeout(() => {
+      const el = document.getElementById('ct-name');
+      if (el) {
+        el.focus();
+        el.select();
+      }
     }, 20);
   }
 
@@ -1372,6 +1653,9 @@
       detail: t('prog.initEngine'),
       elapsed_ms: 0,
     };
+    if (state.compactMode) {
+      applyCompactMode(true, 460, 215);
+    }
     renderModal();
   }
 
@@ -1401,11 +1685,13 @@
       el.innerHTML = `
         <div class="tb-left"></div>
         <div class="tb-right">
-          <button class="btn-ghost" id="cmd-shell" title="${esc(t('cmd.shellTip'))}">
-            <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
-            <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
-          </button>
-          <span class="tb-sep"></span>
+          ${state.supportsShellIntegration ? `
+            <button class="btn-ghost" id="cmd-shell" title="${esc(t('cmd.shellTip'))}">
+              <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
+              <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
+            </button>
+            <span class="tb-sep"></span>
+          ` : ''}
           <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
             <span>${esc(i18n.shortLabel())}</span>
             ${IC.chevDown(11)}
@@ -1433,7 +1719,7 @@
         ? t('nav.searchContentPlaceholder')
         : t('nav.searchNamePlaceholder');
 
-      const extractLabel = isLegacy || selCount === 0
+      const extractLabel = selCount === 0
         ? t('cmd.extractAll')
         : t('cmd.extractSelected', { count: selCount });
 
@@ -1479,6 +1765,9 @@
               <span class="ic">${IC.append(14)}</span><span>${esc(t('cmd.append'))}</span>
             </button>
           ` : ''}
+          <button class="btn-std" id="cmd-convert" ${busy || isRemote ? 'disabled' : ''} title="${esc(isRemote ? t('cmd.convertDisabledRemote') : t('cmd.convertTip'))}">
+            <span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convert'))}</span>
+          </button>
           <button class="btn-primary" id="cmd-extract" ${busy ? 'disabled' : ''}>
             ${IC.extract(14)}<span>${esc(extractLabel)}</span>
           </button>
@@ -1514,7 +1803,8 @@
       renderCommandBar();
       renderWorkspace();
     });
-    bind('cmd-extract', () => doExtract(state.selected.size > 0 && isMizar));
+    bind('cmd-convert', () => openConvertCurrentArchive());
+    bind('cmd-extract', () => doExtract(state.selected.size > 0));
     bind('cmd-append', (ev) => {
       ev.stopPropagation();
       const menu = document.getElementById('context-menu');
@@ -1951,9 +2241,14 @@
     // Section 3: 2x2 Archive Tool Grid
     let toolGridHtml = '';
     if (isMizar) {
-      const mountBtn = state.mountedDrive
-        ? `<button class="tg-btn success-pill" id="insp-mount-menu" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountedTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mounted', { root: state.mountedDrive.drive_root }))}</span></button>`
-        : `<button class="tg-btn" id="insp-mount" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mount'))}</span></button>`;
+      let firstBtn = '';
+      if (state.supportsVirtualMount) {
+        firstBtn = state.mountedDrive
+          ? `<button class="tg-btn success-pill" id="insp-mount-menu" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountedTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mounted', { root: state.mountedDrive.drive_root }))}</span></button>`
+          : `<button class="tg-btn" id="insp-mount" ${busy ? 'disabled' : ''} title="${esc(t('cmd.mountTip'))}"><span class="ic">${IC.drive(14)}</span><span>${esc(t('cmd.mount'))}</span></button>`;
+      } else {
+        firstBtn = `<button class="tg-btn" id="insp-conv-any" ${busy || isRemote ? 'disabled' : ''} title="${esc(isRemote ? t('cmd.convertDisabledRemote') : t('cmd.convertTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convert'))}</span></button>`;
+      }
 
       let secondBtn = '';
       if (isEncrypted) {
@@ -1968,7 +2263,7 @@
 
       toolGridHtml = `
         <div class="tool-grid">
-          ${mountBtn}
+          ${firstBtn}
           ${secondBtn}
           <button class="tg-btn" id="insp-history" ${busy ? 'disabled' : ''} title="${esc(t('cmd.historyTip'))}"><span class="ic">${IC.history(14)}</span><span>${esc(t('cmd.history'))}</span></button>
           <button class="tg-btn" id="insp-tools" ${busy ? 'disabled' : ''} title="${esc(t('cmd.toolsTip'))}"><span class="ic">${IC.more(14)}</span><span>${esc(t('cmd.tools'))}</span></button>
@@ -1979,8 +2274,8 @@
         <div class="tool-grid">
           <button class="tg-btn" id="insp-conv-mzb" ${busy ? 'disabled' : ''} title="${esc(t('cmd.convMzbTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convMzb'))}</span></button>
           <button class="tg-btn" id="insp-conv-mzx" ${busy ? 'disabled' : ''} title="${esc(t('cmd.convMzxTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convMzx'))}</span></button>
+          <button class="tg-btn" id="insp-conv-any" ${busy ? 'disabled' : ''} title="${esc(t('cmd.convertTip'))}"><span class="ic">${IC.convert(14)}</span><span>${esc(t('cmd.convert'))}</span></button>
           <button class="tg-btn" id="insp-info" ${busy ? 'disabled' : ''}><span class="ic">${IC.info(14)}</span><span>${esc(t('cmd.properties'))}</span></button>
-          <button class="tg-btn" id="insp-extract-all" ${busy ? 'disabled' : ''}><span class="ic">${IC.extract(14)}</span><span>${esc(t('cmd.extractAll'))}</span></button>
         </div>
       `;
     }
@@ -1990,15 +2285,17 @@
         ${itemCardHtml}
         ${overviewCardHtml}
         ${toolGridHtml}
-        <div class="insp-foot">
-          <button class="insp-shell-btn" id="insp-shell" title="${esc(t('cmd.shellTip'))}">
-            <span class="insp-shell-l">
-              <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
-              <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
-            </span>
-            <span class="insp-shell-r">${esc(t('inspector.toggle'))}</span>
-          </button>
-        </div>
+        ${state.supportsShellIntegration ? `
+          <div class="insp-foot">
+            <button class="insp-shell-btn" id="insp-shell" title="${esc(t('cmd.shellTip'))}">
+              <span class="insp-shell-l">
+                <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
+                <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
+              </span>
+              <span class="insp-shell-r">${esc(t('inspector.toggle'))}</span>
+            </button>
+          </div>
+        ` : ''}
       </aside>
     `;
   }
@@ -2072,6 +2369,7 @@
     });
     el.querySelector('#insp-conv-mzb')?.addEventListener('click', () => doConvertLegacy('balanced'));
     el.querySelector('#insp-conv-mzx')?.addEventListener('click', () => doConvertLegacy('extreme'));
+    el.querySelector('#insp-conv-any')?.addEventListener('click', () => openConvertCurrentArchive());
     el.querySelector('#insp-info')?.addEventListener('click', () => openInfoModal());
     el.querySelector('#insp-extract-all')?.addEventListener('click', () => doExtract(false));
     el.querySelector('#insp-shell')?.addEventListener('click', () => doToggleShell());
@@ -2246,15 +2544,24 @@
       return `${bannerHtml}<div class="empty-state"><div>${esc(t('table.empty'))}</div></div>`;
     }
 
+    const sortArrow = (col) =>
+      state.sortBy === col ? `<span class="sort-arrow">${state.sortDir === 'asc' ? '▲' : '▼'}</span>` : '';
+
     return `
       ${bannerHtml}
       <div class="table-header browse-grid">
         <div>
-          ${isMizar ? `<button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="${esc(t('table.selectAllTip'))}">${allChecked ? IC.check() : ''}</button>` : ''}
+          <button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="${esc(t('table.selectAllTip'))}">${allChecked ? IC.check() : ''}</button>
         </div>
-        <div>${esc(t('table.name'))}</div>
-        <div style="text-align:right;padding-right:16px">${esc(t('table.size'))}</div>
-        <div>${esc(t('table.type'))}</div>
+        <div>
+          <button class="th-sort ${state.sortBy === 'name' ? 'active' : ''}" data-sort="name">${esc(t('table.name'))}${sortArrow('name')}</button>
+        </div>
+        <div style="display:flex;justify-content:flex-end;padding-right:16px">
+          <button class="th-sort right ${state.sortBy === 'size' ? 'active' : ''}" data-sort="size">${esc(t('table.size'))}${sortArrow('size')}</button>
+        </div>
+        <div>
+          <button class="th-sort ${state.sortBy === 'type' ? 'active' : ''}" data-sort="type">${esc(t('table.type'))}${sortArrow('type')}</button>
+        </div>
       </div>
       <div class="table-scroll" id="file-table-scroll">
         ${rows.map((r, idx) => {
@@ -2263,9 +2570,9 @@
             const checked = state.selected.has(key);
             const focused = state.focusedKey === key;
             return `
-              <div class="file-row browse-grid ${checked || focused ? 'selected' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="1">
+              <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="1">
                 <div>
-                  ${isMizar ? `<button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>` : ''}
+                  <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
                 </div>
                 <div class="cell-name">
                   ${fileIcon('folder', 17)}
@@ -2281,9 +2588,9 @@
           const checked = state.selected.has(key);
           const focused = state.focusedKey === key;
           return `
-            <div class="file-row browse-grid ${checked || focused ? 'selected' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="0">
+            <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="0">
               <div>
-                ${isMizar ? `<button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>` : ''}
+                <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
               </div>
               <div class="cell-name">
                 ${fileIcon(e.file_kind, 17)}
@@ -2423,37 +2730,66 @@
 
     // File table bindings
     const rows = computeVisibleRows();
-    ws.querySelector('#chk-all')?.addEventListener('click', () => {
+    const rerenderKeepingScroll = () => {
       const scrollEl = document.getElementById('file-table-scroll');
       const savedTop = scrollEl ? scrollEl.scrollTop : 0;
-      const allSelected = rows.length > 0 && rows.every((r) => state.selected.has(r.kind === 'folder' ? r.fullPath : r.entry.path));
-      state.selected.clear();
-      if (!allSelected) {
-        for (const r of rows) {
-          state.selected.add(r.kind === 'folder' ? r.fullPath : r.entry.path);
-        }
-      }
       renderCommandBar();
       renderWorkspace();
       renderStatus();
       const nextScroll = document.getElementById('file-table-scroll');
       if (nextScroll) nextScroll.scrollTop = savedTop;
+    };
+
+    const selectRangeTo = (targetIdx, additive = false) => {
+      if (!additive) state.selected.clear();
+      const anchorKey = state.selectionAnchorKey || state.focusedKey;
+      let anchorIdx = rows.findIndex((r) => rowKey(r) === anchorKey);
+      if (anchorIdx < 0) anchorIdx = targetIdx;
+      const lo = Math.min(anchorIdx, targetIdx);
+      const hi = Math.max(anchorIdx, targetIdx);
+      for (let i = lo; i <= hi; i++) {
+        state.selected.add(rowKey(rows[i]));
+      }
+    };
+
+    ws.querySelectorAll('[data-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const col = btn.dataset.sort;
+        if (state.sortBy === col) {
+          state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          state.sortBy = col;
+          state.sortDir = col === 'size' ? 'desc' : 'asc';
+        }
+        renderWorkspace();
+      });
+    });
+
+    ws.querySelector('#chk-all')?.addEventListener('click', () => {
+      const allSelected = rows.length > 0 && rows.every((r) => state.selected.has(rowKey(r)));
+      state.selected.clear();
+      if (!allSelected) {
+        for (const r of rows) {
+          state.selected.add(rowKey(r));
+        }
+      }
+      rerenderKeepingScroll();
     });
 
     ws.querySelectorAll('[data-chk]').forEach((btn) => {
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        const scrollEl = document.getElementById('file-table-scroll');
-        const savedTop = scrollEl ? scrollEl.scrollTop : 0;
         const k = btn.dataset.chk;
-        if (state.selected.has(k)) state.selected.delete(k);
-        else state.selected.add(k);
+        const idx = rows.findIndex((r) => rowKey(r) === k);
+        if (ev.shiftKey && idx >= 0) {
+          selectRangeTo(idx, true);
+        } else {
+          if (state.selected.has(k)) state.selected.delete(k);
+          else state.selected.add(k);
+          state.selectionAnchorKey = k;
+        }
         state.focusedKey = k;
-        renderCommandBar();
-        renderWorkspace();
-        renderStatus();
-        const nextScroll = document.getElementById('file-table-scroll');
-        if (nextScroll) nextScroll.scrollTop = savedTop;
+        rerenderKeepingScroll();
       });
     });
 
@@ -2461,31 +2797,63 @@
       const idx = Number(rowEl.dataset.rowIdx);
       const r = rows[idx];
       if (!r) return;
-      const key = r.kind === 'folder' ? r.fullPath : r.entry.path;
+      const key = rowKey(r);
 
-      rowEl.addEventListener('click', () => {
+      rowEl.addEventListener('mousedown', (ev) => {
+        if (!state.supportsDragOut || ev.button !== 0 || ev.target.closest('button')) return;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const onMove = (mv) => {
+          const dx = mv.clientX - startX;
+          const dy = mv.clientY - startY;
+          if (Math.hypot(dx, dy) < 7) return;
+          cleanup();
+          const dragPaths = state.selected.has(key) && state.selected.size > 0
+            ? Array.from(state.selected)
+            : [key];
+          rowEl.classList.add('dragging-out');
+          doDragOutRows(dragPaths).finally(() => {
+            rowEl.classList.remove('dragging-out');
+          });
+        };
+        const cleanup = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', cleanup);
+          window.removeEventListener('blur', cleanup);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', cleanup);
+        window.addEventListener('blur', cleanup);
+      });
+
+      rowEl.addEventListener('click', (ev) => {
+        if (ev.shiftKey) {
+          selectRangeTo(idx, ev.ctrlKey || ev.metaKey);
+          state.focusedKey = key;
+          rerenderKeepingScroll();
+          return;
+        }
+        if (ev.ctrlKey || ev.metaKey) {
+          if (state.selected.has(key)) state.selected.delete(key);
+          else state.selected.add(key);
+          state.focusedKey = key;
+          state.selectionAnchorKey = key;
+          rerenderKeepingScroll();
+          return;
+        }
         state.focusedKey = key;
+        state.selectionAnchorKey = key;
         ws.querySelectorAll('.file-row').forEach((x) => {
           const xk = x.dataset.key;
           x.classList.toggle('selected', xk === key || state.selected.has(xk));
+          x.classList.toggle('focused', xk === key);
         });
         refreshInspector();
         renderStatus();
       });
 
       rowEl.addEventListener('dblclick', () => {
-        if (r.kind === 'folder') {
-          enterDir(r.fullPath);
-          return;
-        }
-        const e = r.entry;
-        if (['word', 'excel', 'ppt', 'pdf', 'doc', 'image'].includes(e.file_kind)) {
-          doOpenNative(e.path);
-        } else if (e.is_text) {
-          doPreviewText(e.path, null);
-        } else {
-          doExtractSingle(e.path);
-        }
+        activateRow(r);
       });
 
       rowEl.addEventListener('contextmenu', (ev) => {
@@ -2582,32 +2950,39 @@
     const arc = state.archive;
     const isRemote = !!(arc && arc.is_remote);
     const isSplit = !!arc && (arc.volume_count || 1) > 1;
-    showMenuAt(
-      r.left,
-      r.bottom + 4,
-      [
-        {
-          label: t('ctx.splitArchive'),
-          icon: IC.split(14),
-          disabled: isRemote || isSplit,
-          action: () => openSplitModal(),
-        },
-        {
-          label: isSplit ? t('ctx.mergeCurrent') : t('ctx.mergePick'),
-          icon: IC.convert(14),
-          action: () => doMergeVolumes(isSplit ? arc.path : null),
-        },
-        {
-          label: t('ctx.mountPick'),
-          icon: IC.drive(14),
-          action: () => openMountPickModal(),
-        },
-        { sep: true },
-        { label: t('ctx.verify'), icon: IC.shield(14), action: () => doVerify() },
-        { label: t('ctx.properties'), icon: IC.info(14), action: () => openInfoModal() },
-      ],
-      'tools'
+    const toolItems = [
+      {
+        label: t('ctx.convertFormat'),
+        icon: IC.convert(14),
+        disabled: isRemote,
+        action: () => openConvertCurrentArchive(),
+      },
+      { sep: true },
+      {
+        label: t('ctx.splitArchive'),
+        icon: IC.split(14),
+        disabled: isRemote || isSplit,
+        action: () => openSplitModal(),
+      },
+      {
+        label: isSplit ? t('ctx.mergeCurrent') : t('ctx.mergePick'),
+        icon: IC.convert(14),
+        action: () => doMergeVolumes(isSplit ? arc.path : null),
+      },
+    ];
+    if (state.supportsVirtualMount) {
+      toolItems.push({
+        label: t('ctx.mountPick'),
+        icon: IC.drive(14),
+        action: () => openMountPickModal(),
+      });
+    }
+    toolItems.push(
+      { sep: true },
+      { label: t('ctx.verify'), icon: IC.shield(14), action: () => doVerify() },
+      { label: t('ctx.properties'), icon: IC.info(14), action: () => openInfoModal() }
     );
+    showMenuAt(r.left, r.bottom + 4, toolItems, 'tools');
   }
 
   function showLangMenu(anchorBtn) {
@@ -2770,6 +3145,9 @@
     backdrop.classList.remove('hidden');
     const m = state.modal;
     if (m.type === 'pack') renderPackModal(backdrop, m);
+    else if (m.type === 'pack_to') renderPackToModal(backdrop, m);
+    else if (m.type === 'extract_to') renderExtractToModal(backdrop, m);
+    else if (m.type === 'convert_to') renderConvertToModal(backdrop, m);
     else if (m.type === 'remote') renderRemoteModal(backdrop, m);
     else if (m.type === 'password') renderPasswordModal(backdrop, m);
     else if (m.type === 'text_preview') renderTextPreviewModal(backdrop, m);
@@ -2825,7 +3203,12 @@
 
     const dismissOnly = () => {
       state.modal = null;
-      renderModal();
+      if (state.compactMode) {
+        applyCompactMode(false);
+        renderAll();
+      } else {
+        renderModal();
+      }
     };
     const dismissPrimary = () => {
       if (m.autoCloseOnDismiss) {
@@ -3392,7 +3775,7 @@
       </div>
     `;
     const close = () => {
-      if (m.mode === 'quick_extract' && m.autoClose && !state.archive) {
+      if ((m.mode === 'quick_extract' || m.mode === 'convert_to' || m.mode === 'quick_convert') && m.autoClose && !state.archive) {
         invoke('close_app_window').catch(() => {});
         return;
       }
@@ -3403,7 +3786,11 @@
       if (!m.password) { m.errorMsg = t('pw.errEmpty'); renderModal(); return; }
       const pw = m.password;
       if (m.mode === 'quick_extract') {
-        doQuickExtract(m.targetPath, m.toSubfolder, pw, !!m.autoClose);
+        doQuickExtract(m.targetPath, m.toSubfolder, pw, !!m.autoClose, m.destDir, !!m.overwrite);
+      } else if (m.mode === 'convert_to') {
+        doConvertArchiveTo(m.targetPath, m.outputPath, m.targetFormat, pw, !!m.overwrite, !!m.autoClose, m.preservePassword !== false);
+      } else if (m.mode === 'quick_convert') {
+        doConvertLegacy(m.targetFormat || 'balanced', m.targetPath || null, !!m.autoClose, pw);
       } else if (m.mode === 'open_remote') {
         doOpenRemote({ url: m.targetPath, password: pw, reuseSessionAuth: true });
       } else {
@@ -3422,6 +3809,499 @@
     inp?.addEventListener('input', (ev) => { m.password = ev.target.value; });
     inp?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
     backdrop.querySelector('#pw-submit')?.addEventListener('click', submit);
+  }
+
+  function joinWinPath(dir, name) {
+    const d = (dir || '').trim().replace(/[\\/]+$/, '');
+    const sep = (d.includes('/') || state.platform !== 'windows') && !d.includes('\\') ? '/' : '\\';
+    if (!d) return name || '';
+    if (!name) return d;
+    return `${d}${sep}${name}`;
+  }
+
+  function packFormatExt(fmt) {
+    if (fmt === 'fast') return '.mzf';
+    if (fmt === 'balanced') return '.mzb';
+    if (fmt === 'extreme') return '.mzx';
+    if (fmt === 'zip') return '.zip';
+    if (fmt === '7z') return '.7z';
+    if (fmt === 'targz') return '.tar.gz';
+    return '.mzb';
+  }
+
+  function buildPackToOutputPath(destDir, rawName, fmt) {
+    const ext = packFormatExt(fmt);
+    let clean = (rawName || '').trim();
+    const low = clean.toLowerCase();
+    for (const suf of ['.tar.gz', '.tgz', '.mzf', '.mzb', '.mzx', '.zip', '.7z', '.tar']) {
+      if (low.endsWith(suf) && clean.length > suf.length) {
+        clean = clean.slice(0, clean.length - suf.length);
+        break;
+      }
+    }
+    return joinWinPath(destDir, clean ? `${clean}${ext}` : '');
+  }
+
+  function renderExtractToModal(backdrop, m) {
+    const arcName = m.archive.split(/[\\/]/).pop() || m.archive;
+    const previewPath = m.toSubfolder
+      ? joinWinPath(m.destDir, m.folderName)
+      : (m.destDir || '').trim();
+
+    backdrop.innerHTML = `
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="modal-title">${esc(t('extractTo.title'))}</div>
+          <button class="btn-ghost btn-icon" id="m-close">✕</button>
+        </div>
+        <div class="modal-body" style="gap:12px">
+          <div style="font-size:12.5px;color:var(--text-secondary)">
+            ${esc(t('pw.targetArchive'))} <span class="mono" style="color:var(--text-primary)" title="${esc(m.archive)}">${esc(arcName)}</span>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('extractTo.destLabel'))}</label>
+            <div class="field-row">
+              <div class="fluent-input" style="flex:1">
+                <input type="text" id="et-dest" value="${esc(m.destDir)}" placeholder="${esc(t('extractTo.destPh'))}" />
+              </div>
+              <button class="btn-std" id="et-browse">${esc(t('common.browse'))}</button>
+            </div>
+          </div>
+          <div class="field-box" style="gap:8px">
+            <label class="check-line">
+              <input type="radio" name="et-mode" id="et-mode-sub" ${m.toSubfolder ? 'checked' : ''} />
+              <span>${esc(t('extractTo.modeSubfolder', { folder: m.folderName }))}</span>
+            </label>
+            <label class="check-line">
+              <input type="radio" name="et-mode" id="et-mode-cur" ${!m.toSubfolder ? 'checked' : ''} />
+              <span>${esc(t('extractTo.modeCurrent'))}</span>
+            </label>
+            <label class="check-line" style="margin-top:2px;color:var(--text-secondary)">
+              <input type="checkbox" id="et-overwrite" ${m.overwrite ? 'checked' : ''} />
+              <span>${esc(t('extractTo.overwrite'))}</span>
+            </label>
+          </div>
+          <div>
+            <div class="field-label" style="margin-bottom:4px">${esc(t('extractTo.previewLabel'))}</div>
+            <div class="path-preview-box mono" id="et-preview" title="${esc(previewPath)}">${esc(previewPath || '—')}</div>
+          </div>
+          ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
+        </div>
+        <div class="modal-footer">
+          <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn-primary" id="et-submit">${IC.extract(14)}<span>${esc(t('extractTo.submit'))}</span></button>
+        </div>
+      </div>
+    `;
+
+    const close = () => {
+      if (state.compactMode && !state.archive) {
+        invoke('close_app_window').catch(() => {});
+        return;
+      }
+      state.modal = null;
+      renderModal();
+    };
+    const updatePreview = () => {
+      const p = m.toSubfolder ? joinWinPath(m.destDir, m.folderName) : (m.destDir || '').trim();
+      const box = backdrop.querySelector('#et-preview');
+      if (box) {
+        box.textContent = p || '—';
+        box.title = p || '';
+      }
+    };
+    const submit = () => {
+      const dest = (m.destDir || '').trim();
+      if (!dest) {
+        m.errorMsg = t('extractTo.errNoDest');
+        renderModal();
+        return;
+      }
+      m.errorMsg = null;
+      doQuickExtract(m.archive, !!m.toSubfolder, null, true, dest, !!m.overwrite);
+    };
+
+    backdrop.querySelector('#m-close')?.addEventListener('click', close);
+    backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
+    backdrop.querySelector('#et-dest')?.addEventListener('input', (ev) => {
+      m.destDir = ev.target.value;
+      updatePreview();
+    });
+    backdrop.querySelector('#et-dest')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submit();
+    });
+    backdrop.querySelector('#et-browse')?.addEventListener('click', async () => {
+      const dir = await invoke('pick_folder_in', {
+        initialDir: m.destDir || null,
+        purpose: 'extract',
+      });
+      if (dir) {
+        m.destDir = dir;
+        renderModal();
+      }
+    });
+    backdrop.querySelector('#et-mode-sub')?.addEventListener('change', () => {
+      m.toSubfolder = true;
+      updatePreview();
+    });
+    backdrop.querySelector('#et-mode-cur')?.addEventListener('change', () => {
+      m.toSubfolder = false;
+      updatePreview();
+    });
+    backdrop.querySelector('#et-overwrite')?.addEventListener('change', (ev) => {
+      m.overwrite = ev.target.checked;
+    });
+    backdrop.querySelector('#et-submit')?.addEventListener('click', submit);
+  }
+
+  function renderPackToModal(backdrop, m) {
+    const firstName = m.paths.length > 0 ? (m.paths[0].split(/[\\/]/).pop() || m.paths[0]) : '';
+    const srcSummary = m.paths.length > 1
+      ? t('packTo.sourceMulti', { name: firstName, count: m.paths.length })
+      : firstName;
+    const ext = packFormatExt(m.format);
+    const outPreview = buildPackToOutputPath(m.destDir, m.fileName, m.format);
+    const formats = [
+      { id: 'balanced', label: t('packTo.fmtBalanced'), ext: '.mzb' },
+      { id: 'fast', label: t('packTo.fmtFast'), ext: '.mzf' },
+      { id: 'extreme', label: t('packTo.fmtExtreme'), ext: '.mzx' },
+      { id: 'zip', label: 'ZIP', ext: '.zip' },
+      { id: '7z', label: '7-Zip', ext: '.7z' },
+      { id: 'targz', label: 'TAR.GZ', ext: '.tar.gz' },
+    ];
+
+    backdrop.innerHTML = `
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="modal-title">${esc(t('packTo.title'))}</div>
+          <button class="btn-ghost btn-icon" id="m-close">✕</button>
+        </div>
+        <div class="modal-body" style="gap:11px">
+          <div style="font-size:12.5px;color:var(--text-secondary)">
+            ${esc(t('packTo.sourceLabel'))} <span class="mono" style="color:var(--text-primary)" title="${esc(m.paths.join('\n'))}">${esc(srcSummary)}</span>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('packTo.destLabel'))}</label>
+            <div class="field-row">
+              <div class="fluent-input" style="flex:1">
+                <input type="text" id="pt-dest" value="${esc(m.destDir)}" placeholder="${esc(t('packTo.destPh'))}" />
+              </div>
+              <button class="btn-std" id="pt-browse">${esc(t('common.browse'))}</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('packTo.nameLabel'))}</label>
+            <div class="field-row">
+              <div class="fluent-input" style="flex:1">
+                <input type="text" id="pt-name" value="${esc(m.fileName)}" placeholder="${esc(t('packTo.namePh'))}" />
+                <span class="ext-badge mono">${esc(ext)}</span>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('packTo.formatLabel'))}</label>
+            <div class="fmt-pill-grid">
+              ${formats.map((f) => `
+                <button type="button" class="fmt-pill ${m.format === f.id ? 'selected' : ''}" data-pt-fmt="${f.id}">
+                  <span>${esc(f.label)}</span>
+                  <span class="fmt-ext mono">${esc(f.ext)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div>
+            <div class="field-label" style="margin-bottom:4px">${esc(t('packTo.previewLabel'))}</div>
+            <div class="path-preview-box mono" id="pt-preview" title="${esc(outPreview)}">${esc(outPreview || '—')}</div>
+          </div>
+          ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
+        </div>
+        <div class="modal-footer split-footer">
+          <button type="button" class="footer-link-btn" id="pt-advanced">${esc(t('packTo.advancedBtn'))}</button>
+          <div class="field-row">
+            <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+            <button class="btn-primary" id="pt-submit">${IC.newPack(14)}<span>${esc(t('pack.submit'))}</span></button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const close = () => {
+      if (state.compactMode && !state.archive) {
+        invoke('close_app_window').catch(() => {});
+        return;
+      }
+      state.modal = null;
+      renderModal();
+    };
+    const updatePreview = () => {
+      const p = buildPackToOutputPath(m.destDir, m.fileName, m.format);
+      const box = backdrop.querySelector('#pt-preview');
+      if (box) {
+        box.textContent = p || '—';
+        box.title = p || '';
+      }
+    };
+    const submit = async () => {
+      const dir = (m.destDir || '').trim();
+      const rawName = (m.fileName || '').trim();
+      if (!dir) { m.errorMsg = t('packTo.errNoDest'); renderModal(); return; }
+      if (!rawName) { m.errorMsg = t('packTo.errNoName'); renderModal(); return; }
+      if (/[\\/:*?"<>|]/.test(rawName)) { m.errorMsg = t('packTo.errBadName'); renderModal(); return; }
+      const outPath = buildPackToOutputPath(dir, rawName, m.format);
+      const isMizarFmt = m.format === 'fast' || m.format === 'balanced' || m.format === 'extreme';
+      m.errorMsg = null;
+      state.modal = null;
+      state.busy = true;
+      showProgressModal(
+        isMizarFmt
+          ? t('prog.quickPack', { tier: m.format })
+          : t('prog.quickPackLegacy', { format: m.format.toUpperCase() })
+      );
+      let shouldAutoClose = false;
+      try {
+        if (isMizarFmt) {
+          await invoke('pack_archive', {
+            req: {
+              inputs: m.paths,
+              output_path: outPath,
+              tier: m.format,
+              enable_encrypt: false,
+              stealth_mode: true,
+              multi_scope: false,
+              password: '',
+              scope_keys: [],
+              kdf_high: false,
+              build_index: true,
+              split_size: null,
+            },
+          });
+        } else {
+          await invoke('pack_legacy_custom', {
+            inputs: m.paths,
+            outputPath: outPath,
+            format: m.format,
+          });
+        }
+        shouldAutoClose = true;
+        await closeAppAfterQuickAction();
+      } catch (e) {
+        const err = parseErr(e);
+        setStatus(t('status.packFailed', { msg: err.message }), 'error');
+        openSecurityAlertModal(err, {
+          targetPath: outPath,
+          autoCloseOnDismiss: !state.archive,
+        });
+      } finally {
+        state.busy = false;
+        if (!shouldAutoClose) {
+          hideProgressModal();
+          renderAll();
+        }
+      }
+    };
+
+    backdrop.querySelector('#m-close')?.addEventListener('click', close);
+    backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
+    backdrop.querySelector('#pt-dest')?.addEventListener('input', (ev) => {
+      m.destDir = ev.target.value;
+      updatePreview();
+    });
+    backdrop.querySelector('#pt-name')?.addEventListener('input', (ev) => {
+      m.fileName = ev.target.value;
+      updatePreview();
+    });
+    backdrop.querySelector('#pt-dest')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+    backdrop.querySelector('#pt-name')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+    backdrop.querySelector('#pt-browse')?.addEventListener('click', async () => {
+      const dir = await invoke('pick_folder_in', {
+        initialDir: m.destDir || null,
+        purpose: 'pack',
+      });
+      if (dir) {
+        m.destDir = dir;
+        renderModal();
+      }
+    });
+    backdrop.querySelectorAll('[data-pt-fmt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        m.format = btn.dataset.ptFmt;
+        renderModal();
+      });
+    });
+    backdrop.querySelector('#pt-advanced')?.addEventListener('click', async () => {
+      const tier = (m.format === 'fast' || m.format === 'balanced' || m.format === 'extreme') ? m.format : 'balanced';
+      const outPath = buildPackToOutputPath(m.destDir, m.fileName, tier);
+      if (state.compactMode) {
+        applyCompactMode(false);
+      }
+      await openPackModal(m.paths, { autoCloseOnSuccess: true });
+      if (state.modal && state.modal.type === 'pack') {
+        state.modal.tier = tier;
+        if (outPath) state.modal.outputPath = outPath;
+        renderAll();
+      }
+    });
+    backdrop.querySelector('#pt-submit')?.addEventListener('click', submit);
+  }
+
+  function renderConvertToModal(backdrop, m) {
+    const arcName = m.archive.split(/[\\/]/).pop() || m.archive;
+    const ext = packFormatExt(m.format);
+    const outPreview = buildPackToOutputPath(m.destDir, m.fileName, m.format);
+    const formats = [
+      { id: 'balanced', label: t('packTo.fmtBalanced'), ext: '.mzb' },
+      { id: 'fast', label: t('packTo.fmtFast'), ext: '.mzf' },
+      { id: 'extreme', label: t('packTo.fmtExtreme'), ext: '.mzx' },
+      { id: 'zip', label: 'ZIP', ext: '.zip' },
+      { id: '7z', label: '7-Zip', ext: '.7z' },
+      { id: 'targz', label: 'TAR.GZ', ext: '.tar.gz' },
+    ];
+
+    backdrop.innerHTML = `
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="modal-title">${esc(t('convertTo.title'))}</div>
+          <button class="btn-ghost btn-icon" id="m-close">✕</button>
+        </div>
+        <div class="modal-body" style="gap:11px">
+          <div style="font-size:12.5px;color:var(--text-secondary)">
+            ${esc(t('convertTo.sourceLabel'))} <span class="mono" style="color:var(--text-primary)" title="${esc(m.archive)}">${esc(arcName)}</span>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('convertTo.formatLabel'))}</label>
+            <div class="fmt-pill-grid">
+              ${formats.map((f) => {
+                const isCur = m.sourceFormat && m.sourceFormat === f.id;
+                const labelTxt = isCur ? `${f.label} · ${t('convertTo.currentTag')}` : f.label;
+                return `
+                  <button type="button" class="fmt-pill ${m.format === f.id ? 'selected' : ''}" data-ct-fmt="${f.id}">
+                    <span>${esc(labelTxt)}</span>
+                    <span class="fmt-ext mono">${esc(f.ext)}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('convertTo.destLabel'))}</label>
+            <div class="field-row">
+              <div class="fluent-input" style="flex:1">
+                <input type="text" id="ct-dest" value="${esc(m.destDir)}" placeholder="${esc(t('convertTo.destPh'))}" />
+              </div>
+              <button class="btn-std" id="ct-browse">${esc(t('common.browse'))}</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label">${esc(t('convertTo.nameLabel'))}</label>
+            <div class="field-row">
+              <div class="fluent-input" style="flex:1">
+                <input type="text" id="ct-name" value="${esc(m.fileName)}" placeholder="${esc(t('convertTo.namePh'))}" />
+                <span class="ext-badge mono">${esc(ext)}</span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <label class="check-line" style="color:var(--text-secondary)">
+              <input type="checkbox" id="ct-overwrite" ${m.overwrite ? 'checked' : ''} />
+              <span>${esc(t('convertTo.overwrite'))}</span>
+            </label>
+            ${m.sourceEncrypted ? `
+              <label class="check-line" style="color:var(--text-primary)">
+                <input type="checkbox" id="ct-keep-pw" ${m.preservePassword ? 'checked' : ''} />
+                <span>${esc(t('convertTo.preservePw'))}</span>
+              </label>
+            ` : ''}
+          </div>
+          ${m.sourceEncrypted && m.preservePassword && m.format === 'targz'
+            ? `<div class="alert-err">${esc(t('convertTo.targzNoPwHint'))}</div>`
+            : ''}
+          <div>
+            <div class="field-label" style="margin-bottom:4px">${esc(t('convertTo.previewLabel'))}</div>
+            <div class="path-preview-box mono" id="ct-preview" title="${esc(outPreview)}">${esc(outPreview || '—')}</div>
+          </div>
+          ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
+        </div>
+        <div class="modal-footer">
+          <button class="btn-std" id="m-cancel">${esc(t('common.cancel'))}</button>
+          <button class="btn-primary" id="ct-submit">${IC.convert(14)}<span>${esc(t('convertTo.submit'))}</span></button>
+        </div>
+      </div>
+    `;
+
+    const close = () => {
+      if (state.compactMode && !state.archive) {
+        invoke('close_app_window').catch(() => {});
+        return;
+      }
+      state.modal = null;
+      renderModal();
+    };
+    const updatePreview = () => {
+      const p = buildPackToOutputPath(m.destDir, m.fileName, m.format);
+      const box = backdrop.querySelector('#ct-preview');
+      if (box) {
+        box.textContent = p || '—';
+        box.title = p || '';
+      }
+    };
+    const submit = () => {
+      const dir = (m.destDir || '').trim();
+      const rawName = (m.fileName || '').trim();
+      if (!dir) { m.errorMsg = t('packTo.errNoDest'); renderModal(); return; }
+      if (!rawName) { m.errorMsg = t('packTo.errNoName'); renderModal(); return; }
+      if (/[\\/:*?"<>|]/.test(rawName)) { m.errorMsg = t('packTo.errBadName'); renderModal(); return; }
+      const outPath = buildPackToOutputPath(dir, rawName, m.format);
+      if (outPath.replace(/\//g, '\\').toLowerCase() === (m.archive || '').trim().replace(/\//g, '\\').toLowerCase()) {
+        m.errorMsg = t('convertTo.sameFileErr');
+        renderModal();
+        return;
+      }
+      if (m.sourceEncrypted && m.preservePassword && m.format === 'targz') {
+        m.errorMsg = t('convertTo.targzNoPwHint');
+        renderModal();
+        return;
+      }
+      m.errorMsg = null;
+      doConvertArchiveTo(m.archive, outPath, m.format, null, !!m.overwrite, !!m.autoClose, !!m.preservePassword);
+    };
+
+    backdrop.querySelector('#m-close')?.addEventListener('click', close);
+    backdrop.querySelector('#m-cancel')?.addEventListener('click', close);
+    backdrop.querySelector('#ct-dest')?.addEventListener('input', (ev) => {
+      m.destDir = ev.target.value;
+      updatePreview();
+    });
+    backdrop.querySelector('#ct-name')?.addEventListener('input', (ev) => {
+      m.fileName = ev.target.value;
+      updatePreview();
+    });
+    backdrop.querySelector('#ct-dest')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+    backdrop.querySelector('#ct-name')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+    backdrop.querySelector('#ct-overwrite')?.addEventListener('change', (ev) => {
+      m.overwrite = ev.target.checked;
+    });
+    backdrop.querySelector('#ct-keep-pw')?.addEventListener('change', (ev) => {
+      m.preservePassword = ev.target.checked;
+      m.errorMsg = null;
+      renderModal();
+    });
+    backdrop.querySelector('#ct-browse')?.addEventListener('click', async () => {
+      const dir = await invoke('pick_folder_in', {
+        initialDir: m.destDir || null,
+        purpose: 'convert',
+      });
+      if (dir) {
+        m.destDir = dir;
+        renderModal();
+      }
+    });
+    backdrop.querySelectorAll('[data-ct-fmt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        m.format = btn.dataset.ctFmt;
+        renderModal();
+      });
+    });
+    backdrop.querySelector('#ct-submit')?.addEventListener('click', submit);
   }
 
   function renderTextPreviewModal(backdrop, m) {
@@ -4386,7 +5266,8 @@
       if (state.modal && !state.progress) {
         if (
           (state.modal.type === 'security_alert' && state.modal.autoCloseOnDismiss) ||
-          (state.modal.type === 'password' && state.modal.mode === 'quick_extract' && state.modal.autoClose && !state.archive)
+          (state.modal.type === 'password' && (state.modal.mode === 'quick_extract' || state.modal.mode === 'convert_to' || state.modal.mode === 'quick_convert') && state.modal.autoClose && !state.archive) ||
+          ((state.modal.type === 'extract_to' || state.modal.type === 'pack_to' || state.modal.type === 'convert_to') && state.compactMode && !state.archive)
         ) {
           invoke('close_app_window').catch(() => {});
           return;
@@ -4409,7 +5290,8 @@
       return;
     }
 
-    if (ev.ctrlKey && !ev.altKey) {
+    const modKey = state.platform === 'macos' ? (ev.metaKey && !ev.ctrlKey) : (ev.ctrlKey && !ev.metaKey);
+    if (modKey && !ev.altKey) {
       const k = ev.key.toLowerCase();
       if (k === 'o') { ev.preventDefault(); doPickAndOpen(); }
       else if (k === 'n') { ev.preventDefault(); openPackModal([]); }
@@ -4417,79 +5299,179 @@
         ev.preventDefault();
         const s = document.getElementById('search-input');
         if (s) { s.focus(); s.select(); }
+      } else if (k === 'a' && !typing && !state.modal && state.archive && !(state.searchContent && state.searchReport)) {
+        ev.preventDefault();
+        const rows = computeVisibleRows();
+        state.selected.clear();
+        for (const r of rows) state.selected.add(rowKey(r));
+        const scrollEl = document.getElementById('file-table-scroll');
+        const savedTop = scrollEl ? scrollEl.scrollTop : 0;
+        renderCommandBar();
+        renderWorkspace();
+        renderStatus();
+        const nextScroll = document.getElementById('file-table-scroll');
+        if (nextScroll) nextScroll.scrollTop = savedTop;
       }
-    } else if (ev.key === 'Backspace' && !typing && !state.modal && state.curDir) {
-      ev.preventDefault();
-      goUpDir();
+    } else if (!typing && !state.modal && state.archive && !(state.searchContent && state.searchReport)) {
+      if (ev.key === 'Backspace' && state.curDir) {
+        ev.preventDefault();
+        goUpDir();
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        const rows = computeVisibleRows();
+        if (rows.length === 0) return;
+        ev.preventDefault();
+        const curIdx = rows.findIndex((r) => rowKey(r) === state.focusedKey);
+        const delta = ev.key === 'ArrowDown' ? 1 : -1;
+        let nextIdx = curIdx < 0 ? (delta > 0 ? 0 : rows.length - 1) : curIdx + delta;
+        nextIdx = Math.max(0, Math.min(rows.length - 1, nextIdx));
+        const nextKey = rowKey(rows[nextIdx]);
+        if (ev.shiftKey) {
+          const anchorKey = state.selectionAnchorKey || state.focusedKey || nextKey;
+          const anchorIdx = Math.max(0, rows.findIndex((r) => rowKey(r) === anchorKey));
+          state.selected.clear();
+          const lo = Math.min(anchorIdx, nextIdx);
+          const hi = Math.max(anchorIdx, nextIdx);
+          for (let i = lo; i <= hi; i++) state.selected.add(rowKey(rows[i]));
+        } else {
+          state.selectionAnchorKey = nextKey;
+        }
+        state.focusedKey = nextKey;
+        const scrollEl = document.getElementById('file-table-scroll');
+        const savedTop = scrollEl ? scrollEl.scrollTop : 0;
+        if (ev.shiftKey) {
+          renderCommandBar();
+          renderWorkspace();
+          renderStatus();
+          const nextScroll = document.getElementById('file-table-scroll');
+          if (nextScroll) nextScroll.scrollTop = savedTop;
+        } else {
+          const ws = document.getElementById('workspace');
+          ws?.querySelectorAll('.file-row').forEach((x) => {
+            const xk = x.dataset.key;
+            x.classList.toggle('selected', xk === nextKey || state.selected.has(xk));
+            x.classList.toggle('focused', xk === nextKey);
+          });
+          refreshInspector();
+          renderStatus();
+        }
+        const targetEl = document.querySelector(`.file-row[data-row-idx="${nextIdx}"]`);
+        targetEl?.scrollIntoView({ block: 'nearest' });
+      } else if (ev.key === ' ' && state.focusedKey) {
+        ev.preventDefault();
+        const k = state.focusedKey;
+        if (state.selected.has(k)) state.selected.delete(k);
+        else state.selected.add(k);
+        state.selectionAnchorKey = k;
+        const scrollEl = document.getElementById('file-table-scroll');
+        const savedTop = scrollEl ? scrollEl.scrollTop : 0;
+        renderCommandBar();
+        renderWorkspace();
+        renderStatus();
+        const nextScroll = document.getElementById('file-table-scroll');
+        if (nextScroll) nextScroll.scrollTop = savedTop;
+      } else if (ev.key === 'Enter' && state.focusedKey) {
+        const rows = computeVisibleRows();
+        const hit = rows.find((r) => rowKey(r) === state.focusedKey);
+        if (hit) {
+          ev.preventDefault();
+          activateRow(hit);
+        }
+      }
     }
   });
 
   async function boot() {
-    document.getElementById('drop-icon').innerHTML = IC.open(36);
-    await i18n.init(invoke);
-    setStatus(t('status.ready'), 'normal', true);
-    syncWindowTitle();
-    i18n.onChange(() => {
-      if (state.statusIsReady) {
-        state.statusText = t('status.ready');
-      }
+    try {
+      document.getElementById('drop-icon').innerHTML = IC.open(36);
+      const [init] = await Promise.all([
+        invoke('get_init_state'),
+        i18n.init(invoke),
+      ]);
+      state.previewPaneEnabled = !!init.preview_pane_enabled;
+      state.version = init.version || '0.2.3';
+      state.compactMode = !!init.compact_mode;
+      state.platform = init.platform || 'windows';
+      state.supportsShellIntegration = init.supports_shell_integration !== false;
+      state.supportsVirtualMount = init.supports_virtual_mount !== false;
+      state.supportsDragOut = init.supports_drag_out !== false;
+      document.body.classList.toggle('compact-mode', state.compactMode);
+
+      invoke('set_ui_lang', { lang: i18n.currentLocale() }).catch(() => {});
+      setStatus(t('status.ready'), 'normal', true);
       syncWindowTitle();
-      renderAll();
-    });
-    await applyTheme(state.theme);
+      i18n.onChange(() => {
+        invoke('set_ui_lang', { lang: i18n.currentLocale() }).catch(() => {});
+        if (state.statusIsReady) {
+          state.statusText = t('status.ready');
+        }
+        syncWindowTitle();
+        renderAll();
+      });
 
-    await listen('mizar-progress', (ev) => {
-      if (state.progress && ev.payload) {
-        state.progress = {
-          ...ev.payload,
-          title: state.progress.title || ev.payload.title,
-        };
-        renderModal();
-      }
-    });
+      await listen('mizar-progress', (ev) => {
+        if (state.progress && ev.payload) {
+          state.progress = {
+            ...ev.payload,
+            title: state.progress.title || ev.payload.title,
+          };
+          renderModal();
+        }
+      });
 
-    const dropOverlay = document.getElementById('drop-overlay');
-    await listen('mizar-drag-drop', async (ev) => {
-      const p = ev.payload;
-      if (!p) return;
-      if (p.kind === 'over') {
-        dropOverlay.classList.remove('hidden');
-      } else if (p.kind === 'leave') {
-        dropOverlay.classList.add('hidden');
-      } else if (p.kind === 'drop') {
-        dropOverlay.classList.add('hidden');
-        if (state.busy || !p.paths || p.paths.length === 0) return;
-        const packOpen = state.modal && state.modal.type === 'pack';
-        if (!packOpen && p.paths.length === 1) {
-          const isArc = await invoke('is_supported_archive_path', { path: p.paths[0] });
+      await listen('mizar-open-files', async (ev) => {
+        const paths = Array.isArray(ev.payload) ? ev.payload : [];
+        if (state.busy || paths.length === 0) return;
+        if (state.compactMode) applyCompactMode(false);
+        if (paths.length === 1) {
+          const isArc = await invoke('is_supported_archive_path', { path: paths[0] });
           if (isArc) {
-            await doOpenArchive(p.paths[0], null);
+            await doOpenArchive(paths[0], null);
             return;
           }
         }
-        if (packOpen) {
-          for (const item of p.paths) {
-            if (!state.modal.inputs.includes(item)) state.modal.inputs.push(item);
-          }
-          if (!state.modal.outputPath && state.modal.inputs.length > 0) {
-            state.modal.outputPath = await invoke('default_pack_output', {
-              firstInput: state.modal.inputs[0],
-              tier: state.modal.tier,
-            });
-          }
-          await refreshPackScopeCandidates(state.modal);
-          renderModal();
-        } else {
-          await openPackModal(p.paths);
-        }
-      }
-    });
+        await openPackModal(paths);
+      });
 
-    try {
-      const init = await invoke('get_init_state');
-      state.previewPaneEnabled = !!init.preview_pane_enabled;
-      state.version = init.version || '0.2.2';
-      renderAll();
+      const dropOverlay = document.getElementById('drop-overlay');
+      await listen('mizar-drag-drop', async (ev) => {
+        const p = ev.payload;
+        if (!p || state.compactMode || state.draggingOut) return;
+        if (p.kind === 'over') {
+          dropOverlay.classList.remove('hidden');
+        } else if (p.kind === 'leave') {
+          dropOverlay.classList.add('hidden');
+        } else if (p.kind === 'drop') {
+          dropOverlay.classList.add('hidden');
+          if (state.busy || !p.paths || p.paths.length === 0) return;
+          const packOpen = state.modal && state.modal.type === 'pack';
+          if (!packOpen && p.paths.length === 1) {
+            const isArc = await invoke('is_supported_archive_path', { path: p.paths[0] });
+            if (isArc) {
+              await doOpenArchive(p.paths[0], null);
+              return;
+            }
+          }
+          if (packOpen) {
+            for (const item of p.paths) {
+              if (!state.modal.inputs.includes(item)) state.modal.inputs.push(item);
+            }
+            if (!state.modal.outputPath && state.modal.inputs.length > 0) {
+              state.modal.outputPath = await invoke('default_pack_output', {
+                firstInput: state.modal.inputs[0],
+                tier: state.modal.tier,
+              });
+            }
+            await refreshPackScopeCandidates(state.modal);
+            renderModal();
+          } else {
+            await openPackModal(p.paths);
+          }
+        }
+      });
+
+      // Keep theme in exact sync with Rust window_state.json (fallback to localStorage only if needed)
+      const desiredTheme = typeof init.dark === 'boolean' ? (init.dark ? 'dark' : 'light') : state.theme;
+      await applyTheme(desiredTheme);
 
       const st = init.startup;
       if (st && st.kind === 'open') {
@@ -4503,6 +5485,15 @@
         state.contextMenuSession = fromCtx;
         const list = Array.isArray(st.paths) ? st.paths : (st.path ? [st.path] : []);
         await openPackModal(list, { autoCloseOnSuccess: fromCtx });
+      } else if (st && st.kind === 'pack_to_dialog') {
+        state.contextMenuSession = true;
+        openPackToModal(st.paths || [], st.default_dir || '', st.default_name || 'archive');
+      } else if (st && st.kind === 'extract_to_dialog') {
+        state.contextMenuSession = true;
+        openExtractToModal(st.archive || '', st.default_dir || '', st.folder_name || 'extracted');
+      } else if (st && st.kind === 'convert_to_dialog') {
+        state.contextMenuSession = true;
+        openConvertToModal(st.archive || '', st.default_dir || '', st.default_name || 'archive', st.source_format || '', !!st.source_encrypted);
       } else if (st && st.kind === 'quick_pack') {
         state.contextMenuSession = true;
         await doQuickPack(st.tier, st.target, true);

@@ -1,14 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod i18n_backend;
+mod win_ux;
+
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use base64::Engine as _;
+use i18n_backend::{classify_mizar_error, UiLang};
 use mizar_core::legacy::{
-    convert_legacy_to_mizar_with_progress, detect_legacy_format, extract_legacy_with_progress,
-    list_legacy, pack_legacy_with_progress, read_legacy_file, read_legacy_file_prefix,
-    LegacyFileEntry, LegacyFormat,
+    convert_legacy_to_mizar_with_progress, detect_legacy_format,
+    extract_legacy_selected_with_progress, extract_legacy_with_progress,
+    is_legacy_archive_encrypted, list_legacy, pack_legacy_with_password_and_progress,
+    pack_legacy_with_progress, read_legacy_file, read_legacy_file_prefix, LegacyFileEntry,
+    LegacyFormat,
 };
 use mizar_core::{
     add_multi_scope_key, add_multi_scope_key_by_domains, append_paths_with_progress,
@@ -16,6 +23,7 @@ use mizar_core::{
     compact_archive_with_progress, detect_rich_doc, is_http_url, is_image_file,
     is_native_office_or_pdf, is_split_volume_path, list_free_drive_letters, list_multi_scope_keys,
     merge_archive_volumes_with_progress, mount_archive_drive, pack_paths_with_progress,
+    pack_virtual_entries_with_progress,
     parse_split_volume_path, parse_volume_size, remove_paths_with_progress,
     reset_multi_scope_key_password,
     revoke_multi_scope_key, search_multiple_archives, split_archive_volumes_with_progress,
@@ -24,10 +32,46 @@ use mizar_core::{
     RichDocKind, ScopeKeySpec, SearchOptions,
 };
 use mizar_crypto::KdfPreset;
+use mizar_format::path_safety::{normalize_archive_path, safe_join_extract_path};
 use mizar_format::{EncryptionMode, FormatError, Tier};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, Theme, Window, WindowEvent};
+use tauri::{
+    AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, WebviewWindow, Window, WindowEvent,
+};
+use win_ux::{
+    apply_compact_window_layout, apply_full_window_layout, apply_native_window_theme,
+    load_window_prefs, save_window_prefs, start_windows_file_drag, WindowPrefs,
+};
 use zeroize::Zeroizing;
+
+static ACTIVE_UI_LANG: AtomicU8 = AtomicU8::new(0);
+
+fn encode_ui_lang(lang: UiLang) -> u8 {
+    match lang {
+        UiLang::ZhCn => 0,
+        UiLang::ZhTw => 1,
+        UiLang::En => 2,
+        UiLang::Ja => 3,
+    }
+}
+
+fn current_ui_lang() -> UiLang {
+    match ACTIVE_UI_LANG.load(Ordering::Relaxed) {
+        0 => UiLang::ZhCn,
+        1 => UiLang::ZhTw,
+        2 => UiLang::En,
+        3 => UiLang::Ja,
+        _ => UiLang::En,
+    }
+}
+
+fn set_active_ui_lang(lang: UiLang) {
+    ACTIVE_UI_LANG.store(encode_ui_lang(lang), Ordering::Relaxed);
+}
+
+fn tr_ui(zh_cn: &str, zh_tw: &str, en: &str, ja: &str) -> String {
+    current_ui_lang().tr(zh_cn, zh_tw, en, ja).to_string()
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -35,6 +79,23 @@ enum StartupPayload {
     None,
     Open { path: String },
     PackDialog { paths: Vec<String>, from_context_menu: bool },
+    PackToDialog {
+        paths: Vec<String>,
+        default_dir: String,
+        default_name: String,
+    },
+    ExtractToDialog {
+        archive: String,
+        default_dir: String,
+        folder_name: String,
+    },
+    ConvertToDialog {
+        archive: String,
+        default_dir: String,
+        default_name: String,
+        source_format: String,
+        source_encrypted: bool,
+    },
     QuickPack { tier: String, target: String },
     QuickPackLegacy { format: String, target: String },
     QuickExtract { archive: String, to_subfolder: bool },
@@ -59,6 +120,59 @@ fn parse_startup_payload() -> StartupPayload {
             paths: args[1..].to_vec(),
             from_context_menu: true,
         },
+        "--pack-to" if args.len() >= 2 => {
+            let paths = args[1..].to_vec();
+            let first = Path::new(&paths[0]);
+            let default_dir = first
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let default_name = if first.is_dir() {
+                first.file_name()
+            } else {
+                first.file_stem().or_else(|| first.file_name())
+            }
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string();
+            StartupPayload::PackToDialog {
+                paths,
+                default_dir,
+                default_name,
+            }
+        }
+        "--extract-to" if args.len() >= 2 => {
+            let archive = args[1].clone();
+            let arc_pb = Path::new(&archive);
+            let default_dir = arc_pb
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let folder_name = strip_archive_stem(arc_pb);
+            StartupPayload::ExtractToDialog {
+                archive,
+                default_dir,
+                folder_name,
+            }
+        }
+        "--convert-to" if args.len() >= 2 => {
+            let archive = args[1].clone();
+            let arc_pb = Path::new(&archive);
+            let default_dir = arc_pb
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let default_name = strip_archive_stem(arc_pb);
+            let source_format = detect_source_format_code(arc_pb);
+            let source_encrypted = detect_archive_encrypted(arc_pb);
+            StartupPayload::ConvertToDialog {
+                archive,
+                default_dir,
+                default_name,
+                source_format,
+                source_encrypted,
+            }
+        }
         "--quick-extract-here" if args.len() >= 2 => StartupPayload::QuickExtract {
             archive: args[1].clone(),
             to_subfolder: false,
@@ -160,13 +274,21 @@ impl SessionState {
 struct AppState {
     session: Mutex<SessionState>,
     startup: Mutex<StartupPayload>,
+    prefs: Mutex<WindowPrefs>,
+    compact_mode: AtomicBool,
+    is_dragging_out: AtomicBool,
+    frontend_ready: AtomicBool,
 }
 
 impl AppState {
-    fn new(startup: StartupPayload) -> Self {
+    fn new(startup: StartupPayload, prefs: WindowPrefs, compact: bool) -> Self {
         Self {
             session: Mutex::new(SessionState::new()),
             startup: Mutex::new(startup),
+            prefs: Mutex::new(prefs),
+            compact_mode: AtomicBool::new(compact),
+            is_dragging_out: AtomicBool::new(false),
+            frontend_ready: AtomicBool::new(false),
         }
     }
 
@@ -191,68 +313,13 @@ impl CmdError {
         }
     }
 
+    fn loc(zh_cn: &str, zh_tw: &str, en: &str, ja: &str) -> Self {
+        Self::plain(tr_ui(zh_cn, zh_tw, en, ja))
+    }
+
     fn from_mizar(e: MizarError) -> Self {
-        match e {
-            MizarError::PasswordRequired => Self {
-                code: "PASSWORD_REQUIRED",
-                message: "此压缩包已加密，请输入密码解锁".to_string(),
-            },
-            MizarError::Crypto(_) => Self {
-                code: "WRONG_PASSWORD",
-                message: "密码错误或压缩包数据校验未通过，请重新输入".to_string(),
-            },
-            MizarError::ZipBombDetected(detail) => Self {
-                code: "ZIP_BOMB",
-                message: detail,
-            },
-            MizarError::InvalidArchive(detail) => Self {
-                code: "INVALID_ARCHIVE",
-                message: detail,
-            },
-            MizarError::IntegrityFailed(detail) => Self {
-                code: "INTEGRITY_FAILED",
-                message: detail,
-            },
-            MizarError::Format(fe) => match fe {
-                FormatError::UnsafePath(pe) => Self {
-                    code: "SECURITY_BLOCK",
-                    message: pe.to_string(),
-                },
-                FormatError::SectionTooLarge(_, _) | FormatError::ChunkTooLarge(_, _) => Self {
-                    code: "ZIP_BOMB",
-                    message: fe.to_string(),
-                },
-                FormatError::HeaderCrcMismatch | FormatError::FooterCrcMismatch => Self {
-                    code: "INTEGRITY_FAILED",
-                    message: fe.to_string(),
-                },
-                FormatError::Io(io_e) => Self {
-                    code: "ERROR",
-                    message: io_e.to_string(),
-                },
-                other => Self {
-                    code: "INVALID_ARCHIVE",
-                    message: other.to_string(),
-                },
-            },
-            MizarError::Chunk(ce) => {
-                let msg = ce.to_string();
-                let low = msg.to_ascii_lowercase();
-                let code = if low.contains("zip-bomb")
-                    || low.contains("size mismatch")
-                    || low.contains("exceed")
-                {
-                    "ZIP_BOMB"
-                } else {
-                    "INVALID_ARCHIVE"
-                };
-                Self { code, message: msg }
-            }
-            other => Self {
-                code: "ERROR",
-                message: other.to_string(),
-            },
-        }
+        let (code, message) = classify_mizar_error(current_ui_lang(), e);
+        Self { code, message }
     }
 }
 
@@ -261,6 +328,12 @@ struct InitResponse {
     startup: StartupPayload,
     preview_pane_enabled: bool,
     version: &'static str,
+    dark: bool,
+    compact_mode: bool,
+    platform: &'static str,
+    supports_shell_integration: bool,
+    supports_virtual_mount: bool,
+    supports_drag_out: bool,
 }
 
 #[derive(Serialize)]
@@ -525,6 +598,8 @@ struct ExtractRequest {
     quick_archive: Option<String>,
     quick_to_subfolder: Option<bool>,
     password: Option<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -702,6 +777,7 @@ fn legacy_tier_code(fmt: LegacyFormat) -> &'static str {
         LegacyFormat::SevenZ => "7z",
         LegacyFormat::Tar => "tar",
         LegacyFormat::TarGz => "tar.gz",
+        LegacyFormat::Rar => "rar",
     }
 }
 
@@ -856,6 +932,8 @@ fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
     let raw_total: u64 = files.iter().map(|f| f.size).sum();
     let archive_size = std::fs::metadata(&view.path).map(|m| m.len()).unwrap_or(0);
 
+    let enc_detected = view.password.is_some() || is_legacy_archive_encrypted(&view.path);
+
     ArchivePayload {
         kind: "legacy",
         path: view.path.to_string_lossy().into_owned(),
@@ -863,17 +941,17 @@ fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
         tier: format!("传统 {}", view.format.display_name()),
         tier_code: legacy_tier_code(view.format),
         tier_ext: view.format.display_name().to_string(),
-        encryption: if view.password.is_some() {
-            "已解锁".to_string()
+        encryption: if enc_detected {
+            "已加密".to_string()
         } else {
-            "传统格式".to_string()
+            "标准".to_string()
         },
-        encryption_mode: if view.password.is_some() {
+        encryption_mode: if enc_detected {
             "legacy_unlocked"
         } else {
             "legacy"
         },
-        is_encrypted: view.password.is_some(),
+        is_encrypted: enc_detected,
         is_remote: false,
         remote_stats: None,
         volume_count: 1,
@@ -929,15 +1007,31 @@ fn emit_progress_factory(
 
 #[tauri::command]
 fn get_init_state(state: State<'_, AppState>) -> InitResponse {
+    state.frontend_ready.store(true, Ordering::Relaxed);
     let startup = state
         .startup
         .lock()
         .map(|mut g| std::mem::replace(&mut *g, StartupPayload::None))
         .unwrap_or(StartupPayload::None);
+    let dark = state.prefs.lock().map(|g| g.dark).unwrap_or(false);
+    let compact_mode = state.compact_mode.load(Ordering::Relaxed);
+    let platform = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
     InitResponse {
         startup,
         preview_pane_enabled: is_preview_pane_registered(),
         version: env!("CARGO_PKG_VERSION"),
+        dark,
+        compact_mode,
+        platform,
+        supports_shell_integration: cfg!(windows),
+        supports_virtual_mount: cfg!(windows),
+        supports_drag_out: cfg!(windows),
     }
 }
 
@@ -956,7 +1050,12 @@ fn build_docs_url(subpath: Option<&str>) -> Result<String, String> {
             c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '#' | '%')
         })
     {
-        return Err("无效的文档路径".to_string());
+        return Err(tr_ui(
+            "无效的文档路径",
+            "無效的文件路徑",
+            "Invalid documentation path",
+            "無効なドキュメントパスです",
+        ));
     }
     let clean = raw.trim_start_matches('/');
     if clean.is_empty() {
@@ -974,11 +1073,174 @@ fn open_docs_url(subpath: Option<String>) -> Result<String, CmdError> {
 }
 
 #[tauri::command]
-fn set_window_theme(window: Window, dark: bool) -> Result<(), CmdError> {
-    let theme = if dark { Theme::Dark } else { Theme::Light };
-    window
-        .set_theme(Some(theme))
-        .map_err(|e| CmdError::plain(e.to_string()))
+fn set_window_theme(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    dark: bool,
+) -> Result<(), CmdError> {
+    apply_native_window_theme(&window, dark);
+    if let Ok(mut prefs) = state.prefs.lock() {
+        if prefs.dark != dark {
+            prefs.dark = dark;
+            save_window_prefs(&prefs);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_ui_lang(state: State<'_, AppState>, lang: String) {
+    let parsed = UiLang::from_code(Some(&lang));
+    set_active_ui_lang(parsed);
+    if let Ok(mut prefs) = state.prefs.lock() {
+        if prefs.lang.as_deref() != Some(lang.as_str()) {
+            prefs.lang = Some(lang);
+            save_window_prefs(&prefs);
+        }
+    }
+}
+
+#[tauri::command]
+fn set_window_mode(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    mode: String,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(), CmdError> {
+    if mode == "compact" {
+        state.compact_mode.store(true, Ordering::Relaxed);
+        apply_compact_window_layout(&window, width.unwrap_or(460), height.unwrap_or(210));
+    } else {
+        state.compact_mode.store(false, Ordering::Relaxed);
+        let prefs = state
+            .prefs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        apply_full_window_layout(&window, &prefs);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_drag_out(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    base_dir: Option<String>,
+) -> Result<bool, CmdError> {
+    let clean_paths: Vec<String> = paths
+        .into_iter()
+        .map(|s| s.trim().trim_matches('/').trim_matches('\\').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_paths.is_empty() {
+        return Ok(false);
+    }
+
+    let (arc_opt, leg_opt, sandbox_root, seq) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ephemeral_seq = guard.ephemeral_seq.wrapping_add(1);
+        (
+            guard.archive.clone(),
+            guard.legacy.clone(),
+            guard.ephemeral_root.clone(),
+            guard.ephemeral_seq,
+        )
+    };
+    if arc_opt.is_none() && leg_opt.is_none() {
+        return Err(CmdError::loc(
+            "当前尚未打开压缩包",
+            "目前尚未開啟壓縮包",
+            "No archive is currently open",
+            "アーカイブが開かれていません",
+        ));
+    }
+
+    let stage_dir = sandbox_root.join(format!("drag-{seq}"));
+    let paths_for_ext = clean_paths.clone();
+    let stage_for_ext = stage_dir.clone();
+    let base_clean = base_dir
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('/')
+        .trim_matches('\\')
+        .to_string();
+
+    let (parent_dir, child_paths) = tauri::async_runtime::spawn_blocking(move || {
+        create_private_dir_all(&sandbox_root).map_err(|e| CmdError::plain(e.to_string()))?;
+        create_private_dir_all(&stage_for_ext).map_err(|e| CmdError::plain(e.to_string()))?;
+        let opts = ExtractOptions {
+            overwrite: true,
+            ..Default::default()
+        };
+        if let Some(leg) = leg_opt {
+            extract_legacy_selected_with_progress(
+                &leg.path,
+                &paths_for_ext,
+                &stage_for_ext,
+                &opts,
+                leg.password.as_deref().map(|s| s.as_str()),
+                None,
+            )
+            .map_err(CmdError::from_mizar)?;
+        } else if let Some(arc) = arc_opt {
+            arc.extract_selected_with_progress(&paths_for_ext, &stage_for_ext, &opts, None)
+                .map_err(CmdError::from_mizar)?;
+        }
+
+        let parent = if base_clean.is_empty() {
+            stage_for_ext.clone()
+        } else {
+            let norm_base = normalize_archive_path(&base_clean)
+                .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?;
+            safe_join_extract_path(&stage_for_ext, &norm_base)
+                .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?
+        };
+
+        let mut children = Vec::new();
+        for rel in &paths_for_ext {
+            let norm_rel = normalize_archive_path(rel)
+                .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?;
+            let full = safe_join_extract_path(&stage_for_ext, &norm_rel)
+                .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?;
+            if full.exists() {
+                children.push(full);
+            }
+        }
+        Ok::<_, CmdError>((parent, children))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))??;
+
+    if child_paths.is_empty() || !parent_dir.exists() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Ok(false);
+    }
+
+    state.is_dragging_out.store(true, Ordering::SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
+    let p_clone = parent_dir.clone();
+    let c_clone = child_paths.clone();
+    let dispatch_res = app.run_on_main_thread(move || {
+        let res = start_windows_file_drag(&p_clone, &c_clone);
+        let _ = tx.send(res);
+    });
+    let drag_result = match dispatch_res {
+        Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+            rx.recv().unwrap_or_else(|e| Err(e.to_string()))
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?,
+        Err(e) => Err(e.to_string()),
+    };
+    state.is_dragging_out.store(false, Ordering::SeqCst);
+
+    match drag_result {
+        Ok(dropped) => Ok(dropped),
+        Err(msg) => Err(CmdError::plain(msg)),
+    }
 }
 
 #[tauri::command]
@@ -993,7 +1255,17 @@ fn user_locales_dir() -> Option<PathBuf> {
     {
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Mizar").join("locales"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("Mizar")
+                .join("locales")
+        })
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -1130,7 +1402,12 @@ fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
             unregister_current_user().map_err(CmdError::plain)?;
             Ok(ToggleShellResponse {
                 enabled: false,
-                message: "已关闭 Windows 资源管理器预览窗格与右键菜单集成".to_string(),
+                message: tr_ui(
+                    "已关闭 Windows 资源管理器预览窗格与右键菜单集成",
+                    "已關閉 Windows 檔案總管預覽窗格與右鍵選單整合",
+                    "Disabled Windows Explorer Preview Pane and context menu integration",
+                    "エクスプローラーのプレビューと右クリックメニューを無効にしました",
+                ),
             })
         } else {
             let exe = std::env::current_exe().unwrap_or_default();
@@ -1139,32 +1416,58 @@ fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
             register_current_user(&dll, Some(&exe)).map_err(CmdError::plain)?;
             Ok(ToggleShellResponse {
                 enabled: true,
-                message: "已开启系统集成（资源管理器右侧预览窗格 + 右键菜单 + 三挡文件图标）"
-                    .to_string(),
+                message: tr_ui(
+                    "已开启系统集成（资源管理器右侧预览窗格 + 右键菜单 + 文件图标）",
+                    "已開啟系統整合（檔案總管右側預覽窗格 + 右鍵選單 + 檔案圖示）",
+                    "Enabled Windows Explorer Preview Pane, context menu, and file icons",
+                    "エクスプローラーのプレビュー、右クリックメニュー、アイコンを有効にしました",
+                ),
             })
         }
     }
     #[cfg(not(windows))]
     {
-        Err(CmdError::plain("系统预览窗格集成仅支持 Windows"))
+        Err(CmdError::loc(
+            "系统预览窗格集成仅支持 Windows",
+            "系統預覽窗格整合僅支援 Windows",
+            "Explorer shell integration is only supported on Windows",
+            "シェル統合は Windows のみ対応しています",
+        ))
     }
 }
 
 #[tauri::command]
 async fn pick_open_archive() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    let title = tr_ui("打开压缩包", "開啟壓縮包", "Open Archive", "アーカイブを開く");
+    let f_all = tr_ui(
+        "所有支持的压缩包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
+        "所有支援的壓縮包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
+        "Supported Archives (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
+        "対応アーカイブ (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
+    );
+    let f_mizar = tr_ui(
+        "Mizar 压缩包与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
+        "Mizar 壓縮包與分卷 (*.mzf, *.mzb, *.mzx, *.001)",
+        "Mizar Archives & Volumes (*.mzf, *.mzb, *.mzx, *.001)",
+        "Mizar アーカイブ (*.mzf, *.mzb, *.mzx, *.001)",
+    );
+    let f_legacy = tr_ui(
+        "传统压缩包 (*.zip, *.7z, *.rar, *.tar.gz)",
+        "傳統壓縮包 (*.zip, *.7z, *.rar, *.tar.gz)",
+        "Legacy Archives (*.zip, *.7z, *.rar, *.tar.gz)",
+        "従来形式 (*.zip, *.7z, *.rar, *.tar.gz)",
+    );
+    let f_any = tr_ui("所有文件", "所有檔案", "All Files", "すべてのファイル");
+    tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("打开压缩包")
+            .set_title(&title)
             .add_filter(
-                "所有支持的压缩包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.tar.gz)",
-                &["mzf", "mzb", "mzx", "001", "zip", "7z", "tar", "gz", "tgz"],
+                &f_all,
+                &["mzf", "mzb", "mzx", "001", "zip", "7z", "rar", "tar", "gz", "tgz"],
             )
-            .add_filter(
-                "Mizar 压缩包与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
-                &["mzf", "mzb", "mzx", "001"],
-            )
-            .add_filter("传统压缩包 (*.zip, *.7z, *.tar.gz)", &["zip", "7z", "tar", "gz", "tgz"])
-            .add_filter("所有文件", &["*"])
+            .add_filter(&f_mizar, &["mzf", "mzb", "mzx", "001"])
+            .add_filter(&f_legacy, &["zip", "7z", "rar", "tar", "gz", "tgz"])
+            .add_filter(&f_any, &["*"])
             .pick_file()
             .map(|p| p.to_string_lossy().into_owned())
     })
@@ -1175,9 +1478,15 @@ async fn pick_open_archive() -> Option<String> {
 
 #[tauri::command]
 async fn pick_pack_files() -> Vec<String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    let title = tr_ui(
+        "选择要添加的文件",
+        "選擇要加入的檔案",
+        "Select Files to Add",
+        "追加するファイルを選択",
+    );
+    tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("选择要添加的文件")
+            .set_title(&title)
             .pick_files()
             .unwrap_or_default()
             .into_iter()
@@ -1190,9 +1499,15 @@ async fn pick_pack_files() -> Vec<String> {
 
 #[tauri::command]
 async fn pick_pack_folder() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(|| {
+    let title = tr_ui(
+        "选择要添加的文件夹",
+        "選擇要加入的資料夾",
+        "Select Folder to Add",
+        "追加するフォルダを選択",
+    );
+    tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("选择要添加的文件夹")
+            .set_title(&title)
             .pick_folder()
             .map(|p| p.to_string_lossy().into_owned())
     })
@@ -1205,10 +1520,17 @@ async fn pick_pack_folder() -> Option<String> {
 async fn pick_save_archive(tier: String, suggested: Option<String>) -> Option<String> {
     let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
     let ext = parsed_tier.extension().to_string();
+    let title = tr_ui(
+        "选择输出压缩包路径",
+        "選擇輸出壓縮包路徑",
+        "Save Archive As",
+        "アーカイブの保存先",
+    );
+    let filter_name = tr_ui("Mizar 压缩包", "Mizar 壓縮包", "Mizar Archive", "Mizar アーカイブ");
     tauri::async_runtime::spawn_blocking(move || {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("选择输出压缩包路径")
-            .add_filter("Mizar 压缩包", &[ext.as_str()]);
+            .set_title(&title)
+            .add_filter(&filter_name, &[ext.as_str()]);
         if let Some(ref s) = suggested {
             let p = Path::new(s);
             if let Some(dir) = p.parent() {
@@ -1230,10 +1552,40 @@ async fn pick_save_archive(tier: String, suggested: Option<String>) -> Option<St
 
 #[tauri::command]
 async fn pick_extract_dir() -> Option<String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        rfd::FileDialog::new()
-            .set_title("选择解压目标文件夹")
-            .pick_folder()
+    pick_folder_in(None, Some("extract".to_string())).await
+}
+
+#[tauri::command]
+async fn pick_folder_in(initial_dir: Option<String>, purpose: Option<String>) -> Option<String> {
+    let title = match purpose.as_deref() {
+        Some("pack") => tr_ui(
+            "选择压缩包保存文件夹",
+            "選擇壓縮包儲存資料夾",
+            "Select Output Folder",
+            "保存先フォルダを選択",
+        ),
+        Some("convert") => tr_ui(
+            "选择转换输出文件夹",
+            "選擇轉換輸出資料夾",
+            "Select Output Folder",
+            "変換先のフォルダを選択",
+        ),
+        _ => tr_ui(
+            "选择解压目标文件夹",
+            "選擇解壓目標資料夾",
+            "Select Extraction Folder",
+            "展開先フォルダを選択",
+        ),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new().set_title(&title);
+        if let Some(ref d) = initial_dir {
+            let p = Path::new(d.trim());
+            if p.is_dir() {
+                dlg = dlg.set_directory(p);
+            }
+        }
+        dlg.pick_folder()
             .map(|p| p.to_string_lossy().into_owned())
     })
     .await
@@ -1350,8 +1702,11 @@ async fn pick_scope_targets(
         .filter(|p| p.exists())
         .collect();
     if input_paths.is_empty() {
-        return Err(CmdError::plain(
+        return Err(CmdError::loc(
             "请先在上方添加至少一个待压缩的文件夹或文件，再通过资源管理器选择授权范围",
+            "請先在上方新增至少一個待壓縮的資料夾或檔案，再透過檔案總管選擇授權範圍",
+            "Add at least one source folder or file above before picking authorized scopes",
+            "先に上のリストへ対象フォルダまたはファイルを追加してください",
         ));
     }
 
@@ -1376,11 +1731,21 @@ async fn pick_scope_targets(
             }
         }
         if pick_folders {
-            dlg.set_title("选择授权给该钥匙的文件夹（可按 Ctrl 多选）")
-                .pick_folders()
+            dlg.set_title(&tr_ui(
+                "选择授权给该钥匙的文件夹（可按 Ctrl 多选）",
+                "選擇授權給該金鑰的資料夾（可按 Ctrl 多選）",
+                "Select Authorized Folders for This Key",
+                "このキーに許可するフォルダを選択",
+            ))
+            .pick_folders()
         } else {
-            dlg.set_title("选择授权给该钥匙的文件（可按 Ctrl 多选）")
-                .pick_files()
+            dlg.set_title(&tr_ui(
+                "选择授权给该钥匙的文件（可按 Ctrl 多选）",
+                "選擇授權給該金鑰的檔案（可按 Ctrl 多選）",
+                "Select Authorized Files for This Key",
+                "このキーに許可するファイルを選択",
+            ))
+            .pick_files()
         }
     })
     .await
@@ -1688,7 +2053,12 @@ async fn reload_archive(state: State<'_, AppState>) -> Result<ArchivePayload, Cm
     let (path_buf, pw_zero) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("当前尚未打开压缩包"));
+            return Err(CmdError::loc(
+                "当前尚未打开压缩包",
+                "目前尚未開啟壓縮包",
+                "No archive is currently open",
+                "アーカイブが開かれていません",
+            ));
         };
         (p, guard.archive_password.clone())
     };
@@ -1798,17 +2168,32 @@ fn get_archive_info(state: State<'_, AppState>) -> Result<ArchiveInfoDto, CmdErr
             active_version: 1,
         })
     } else {
-        Err(CmdError::plain("当前尚未打开任何压缩包"))
+        Err(CmdError::loc(
+            "当前尚未打开任何压缩包",
+            "目前尚未開啟任何壓縮包",
+            "No archive is currently open",
+            "アーカイブが開かれていません",
+        ))
     }
 }
 
 #[tauri::command]
 async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto, CmdError> {
     if req.inputs.is_empty() {
-        return Err(CmdError::plain("请先添加至少一个文件或文件夹"));
+        return Err(CmdError::loc(
+            "请先添加至少一个文件或文件夹",
+            "請先新增至少一個檔案或資料夾",
+            "Add at least one file or folder",
+            "ファイルまたはフォルダを1つ以上追加してください",
+        ));
     }
     if req.output_path.trim().is_empty() {
-        return Err(CmdError::plain("请指定输出压缩包路径"));
+        return Err(CmdError::loc(
+            "请指定输出压缩包路径",
+            "請指定輸出壓縮包路徑",
+            "Specify an output archive path",
+            "出力先アーカイブのパスを指定してください",
+        ));
     }
     let tier = req.tier.parse::<Tier>().unwrap_or(Tier::Balanced);
     let encryption = if req.enable_encrypt {
@@ -1880,7 +2265,11 @@ async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto,
 
     let final_output = if let Some(part_sz) = split_bytes {
         let src_arc = stats.output_path.clone();
-        let sp_prog = emit_progress_factory(app, "切分分卷".to_string(), Instant::now());
+        let sp_prog = emit_progress_factory(
+            app,
+            tr_ui("切分分卷", "分割分卷", "Splitting volumes", "ボリューム分割中"),
+            Instant::now(),
+        );
         let sp = tauri::async_runtime::spawn_blocking(move || {
             split_archive_volumes_with_progress(&src_arc, part_sz, true, Some(&sp_prog))
         })
@@ -1957,8 +2346,17 @@ async fn quick_pack_legacy(
     format: String,
     target: String,
 ) -> Result<PackResultDto, CmdError> {
-    let fmt = LegacyFormat::parse(&format)
-        .ok_or_else(|| CmdError::plain(format!("不支持的传统压缩包格式：{format}")))?;
+    let fmt = LegacyFormat::parse(&format).ok_or_else(|| {
+        CmdError::plain(format!(
+            "{}{format}",
+            tr_ui(
+                "不支持的传统压缩包格式：",
+                "不支援的傳統壓縮包格式：",
+                "Unsupported legacy archive format: ",
+                "未対応のアーカイブ形式: ",
+            )
+        ))
+    })?;
     let target_pb = PathBuf::from(target.trim());
     let parent = target_pb.parent().unwrap_or_else(|| Path::new("."));
     let stem = if target_pb.is_dir() {
@@ -1992,36 +2390,118 @@ async fn quick_pack_legacy(
 }
 
 #[tauri::command]
+async fn pack_legacy_custom(
+    app: AppHandle,
+    inputs: Vec<String>,
+    output_path: String,
+    format: String,
+) -> Result<PackResultDto, CmdError> {
+    if inputs.is_empty() {
+        return Err(CmdError::loc(
+            "请先添加至少一个文件或文件夹",
+            "請先新增至少一個檔案或資料夾",
+            "Add at least one file or folder",
+            "ファイルまたはフォルダを1つ以上追加してください",
+        ));
+    }
+    if output_path.trim().is_empty() {
+        return Err(CmdError::loc(
+            "请指定输出压缩包路径",
+            "請指定輸出壓縮包路徑",
+            "Specify an output archive path",
+            "出力先アーカイブのパスを指定してください",
+        ));
+    }
+    let fmt = LegacyFormat::parse(&format).ok_or_else(|| {
+        CmdError::plain(format!(
+            "{}{format}",
+            tr_ui(
+                "不支持的传统压缩包格式：",
+                "不支援的傳統壓縮包格式：",
+                "Unsupported legacy archive format: ",
+                "未対応のアーカイブ形式: ",
+            )
+        ))
+    })?;
+    let input_pbs: Vec<PathBuf> = inputs.into_iter().map(|s| PathBuf::from(s.trim())).collect();
+    let out_pb = PathBuf::from(output_path.trim());
+    let title = tr_ui(
+        &format!("压缩 — {}", fmt.display_name()),
+        &format!("壓縮 — {}", fmt.display_name()),
+        &format!("Compressing ({})", fmt.display_name()),
+        &format!("圧縮中 ({})", fmt.display_name()),
+    );
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+
+    let stats = tauri::async_runtime::spawn_blocking(move || {
+        pack_legacy_with_progress(&input_pbs, &out_pb, fmt, Some(&on_prog))
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(PackResultDto {
+        output_path: stats.output_path.to_string_lossy().into_owned(),
+        files_packed: stats.file_count,
+        raw_bytes: stats.raw_bytes,
+        archive_bytes: stats.archive_bytes,
+        deduplicated_refs: 0,
+        elapsed_ms: stats.elapsed_ms as u64,
+    })
+}
+
+#[tauri::command]
 async fn convert_legacy(
     app: AppHandle,
     state: State<'_, AppState>,
     tier: String,
     input_path: Option<String>,
+    password: Option<String>,
 ) -> Result<PackResultDto, CmdError> {
     let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
+    let supplied_pw = password.filter(|s| !s.is_empty()).map(Zeroizing::new);
     let (src_path, legacy_pw) = if let Some(p) = input_path {
-        (PathBuf::from(p), None)
+        (PathBuf::from(p), supplied_pw)
     } else {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref leg) = guard.legacy else {
-            return Err(CmdError::plain("当前未打开传统格式压缩包"));
+            return Err(CmdError::loc(
+                "当前未打开传统格式压缩包",
+                "目前未開啟傳統格式壓縮包",
+                "No legacy archive is currently open",
+                "従来形式のアーカイブが開かれていません",
+            ));
         };
-        (leg.path.clone(), leg.password.clone())
+        (leg.path.clone(), supplied_pw.or_else(|| leg.password.clone()))
     };
 
     let stem = strip_archive_stem(&src_path);
     let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
     let desired = parent.join(format!("{stem}.{}", parsed_tier.extension()));
     let out_path = unique_output_path(&desired);
+    let src_encrypted = legacy_pw.is_some() || is_legacy_archive_encrypted(&src_path);
+    let (encryption, pack_pw) = if src_encrypted {
+        match legacy_pw.clone() {
+            Some(pw) => (EncryptionMode::FullStealth, Some(pw)),
+            None => (EncryptionMode::None, None),
+        }
+    } else {
+        (EncryptionMode::None, None)
+    };
     let opts = PackOptions {
         tier: parsed_tier,
-        encryption: EncryptionMode::None,
-        password: None,
+        encryption,
+        password: pack_pw,
         build_index: true,
         ..Default::default()
     };
 
-    let title = format!("转换为 {}", parsed_tier.display_name());
+    let title = tr_ui(
+        &format!("转换为 .{}", parsed_tier.extension()),
+        &format!("轉換為 .{}", parsed_tier.extension()),
+        &format!("Converting to .{}", parsed_tier.extension()),
+        &format!(".{} へ変換中", parsed_tier.extension()),
+    );
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
@@ -2047,32 +2527,421 @@ async fn convert_legacy(
     })
 }
 
+fn detect_archive_encrypted(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if is_mizar_file(path) {
+        return match MizarArchive::open(path, None) {
+            Ok(arc) => arc.header().encryption_mode.is_encrypted(),
+            Err(MizarError::PasswordRequired)
+            | Err(MizarError::Crypto(mizar_crypto::CryptoError::DecryptionFailed)) => true,
+            Err(_) => false,
+        };
+    }
+    is_legacy_archive_encrypted(path)
+}
+
+fn detect_source_format_code(path: &Path) -> String {
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".mzf") || lower.contains(".mzf.part") {
+        return "fast".to_string();
+    }
+    if lower.ends_with(".mzb") || lower.contains(".mzb.part") {
+        return "balanced".to_string();
+    }
+    if lower.ends_with(".mzx") || lower.contains(".mzx.part") {
+        return "extreme".to_string();
+    }
+    match detect_legacy_format(path) {
+        Some(LegacyFormat::Zip) => "zip".to_string(),
+        Some(LegacyFormat::SevenZ) => "7z".to_string(),
+        Some(LegacyFormat::TarGz) => "targz".to_string(),
+        Some(LegacyFormat::Rar) => "rar".to_string(),
+        Some(LegacyFormat::Tar) => "tar".to_string(),
+        None => String::new(),
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        #[cfg(windows)]
+        {
+            s.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            s
+        }
+    };
+    norm(a) == norm(b)
+}
+
+#[derive(Deserialize)]
+struct ConvertArchiveRequest {
+    input_path: String,
+    output_path: String,
+    target_format: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    preserve_password: Option<bool>,
+}
+
+#[tauri::command]
+async fn convert_archive_to(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: ConvertArchiveRequest,
+) -> Result<PackResultDto, CmdError> {
+    let src_str = req.input_path.trim();
+    let out_str = req.output_path.trim();
+    if src_str.is_empty() {
+        return Err(CmdError::loc(
+            "源压缩包路径不能为空",
+            "來源壓縮包路徑不能為空",
+            "Source archive path is empty",
+            "変換元アーカイブのパスが空です",
+        ));
+    }
+    if out_str.is_empty() {
+        return Err(CmdError::loc(
+            "请指定输出文件路径",
+            "請指定輸出檔案路徑",
+            "Specify an output file path",
+            "出力先ファイルパスを指定してください",
+        ));
+    }
+
+    let src_pb = PathBuf::from(src_str);
+    if !src_pb.is_file() {
+        return Err(CmdError::loc(
+            "源压缩包文件不存在",
+            "來源壓縮包檔案不存在",
+            "Source archive file does not exist",
+            "変換元アーカイブが見つかりません",
+        ));
+    }
+    let out_pb = PathBuf::from(out_str);
+    if paths_refer_to_same_file(&src_pb, &out_pb) {
+        return Err(CmdError::loc(
+            "输出路径不能与源压缩包相同，请更换格式、文件名或保存目录",
+            "輸出路徑不能與來源壓縮包相同，請更換格式、檔名或儲存資料夾",
+            "Output file cannot be the same as the source archive",
+            "出力先は変換元アーカイブと同じファイルにできません",
+        ));
+    }
+    let overwrite = req.overwrite.unwrap_or(false);
+    if out_pb.exists() && !overwrite {
+        return Err(CmdError::loc(
+            "目标文件已存在，请更改文件名或勾选「覆盖已存在的同名文件」",
+            "目標檔案已存在，請更改檔名或勾選「覆蓋已存在的同名檔案」",
+            "Target file already exists. Rename it or enable overwrite.",
+            "出力先ファイルが既に存在します。名前を変更するか上書きを有効にしてください。",
+        ));
+    }
+
+    enum TargetFmt {
+        Mizar(Tier),
+        Legacy(LegacyFormat),
+    }
+
+    let target_fmt = match req.target_format.trim().to_ascii_lowercase().as_str() {
+        "fast" | "mzf" => TargetFmt::Mizar(Tier::Fast),
+        "balanced" | "mzb" => TargetFmt::Mizar(Tier::Balanced),
+        "extreme" | "mzx" => TargetFmt::Mizar(Tier::Extreme),
+        "zip" => TargetFmt::Legacy(LegacyFormat::Zip),
+        "7z" => TargetFmt::Legacy(LegacyFormat::SevenZ),
+        "targz" | "tar.gz" | "tgz" => TargetFmt::Legacy(LegacyFormat::TarGz),
+        other => {
+            return Err(CmdError::plain(format!(
+                "{}{other}",
+                tr_ui(
+                    "不支持的目标转换格式：",
+                    "不支援的目標轉換格式：",
+                    "Unsupported target format: ",
+                    "未対応の変換先形式: ",
+                )
+            )));
+        }
+    };
+
+    let session_pw = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let same_open = guard
+            .archive_path
+            .as_ref()
+            .map(|p| paths_refer_to_same_file(p, &src_pb))
+            .unwrap_or(false);
+        if same_open {
+            guard
+                .archive_password
+                .clone()
+                .or_else(|| guard.legacy.as_ref().and_then(|l| l.password.clone()))
+        } else {
+            None
+        }
+    };
+    let pw_zero = req
+        .password
+        .filter(|s| !s.is_empty())
+        .map(Zeroizing::new)
+        .or(session_pw);
+    let preserve_password = req.preserve_password.unwrap_or(true);
+    let src_detected_encrypted = detect_archive_encrypted(&src_pb);
+    if preserve_password
+        && src_detected_encrypted
+        && matches!(target_fmt, TargetFmt::Legacy(LegacyFormat::Tar | LegacyFormat::TarGz))
+    {
+        return Err(CmdError::loc(
+            "TAR.GZ 格式不支持密码加密。如需保留密码，请选择 .mzf / .mzb / .mzx / .zip / .7z；若确认转为无密码的 .tar.gz，请取消勾选「保留原密码」。",
+            "TAR.GZ 格式不支援密碼加密。如需保留密碼，請選擇 .mzf / .mzb / .mzx / .zip / .7z；若確認轉為無密碼的 .tar.gz，請取消勾選「保留原密碼」。",
+            "TAR.GZ does not support password encryption. Choose .mzf / .mzb / .mzx / .zip / .7z to keep the password, or uncheck \"Keep original password\" to output unencrypted TAR.GZ.",
+            "TAR.GZ 形式はパスワード暗号化に対応していません。パスワードを維持するには .mzf / .mzb / .mzx / .zip / .7z を選択するか、「元のパスワードを維持」のチェックを外してください。",
+        ));
+    }
+
+    let title = match &target_fmt {
+        TargetFmt::Mizar(t) => tr_ui(
+            &format!("转换为 .{}", t.extension()),
+            &format!("轉換為 .{}", t.extension()),
+            &format!("Converting to .{}", t.extension()),
+            &format!(".{} へ変換中", t.extension()),
+        ),
+        TargetFmt::Legacy(f) => tr_ui(
+            &format!("转换为 {}", f.display_name()),
+            &format!("轉換為 {}", f.display_name()),
+            &format!("Converting to {}", f.display_name()),
+            &format!("{} へ変換中", f.display_name()),
+        ),
+    };
+    let on_prog = emit_progress_factory(app, title, Instant::now());
+
+    let res = tauri::async_runtime::spawn_blocking(move || -> Result<PackResultDto, MizarError> {
+        let src_is_mizar = is_mizar_file(&src_pb);
+        let pw_ref = pw_zero.as_deref().map(|s| s.as_str());
+        if preserve_password && src_detected_encrypted && pw_ref.is_none() {
+            return Err(MizarError::PasswordRequired);
+        }
+
+        // Fast streaming path: legacy archive -> Mizar archive (zero-temp in RAM up to 512 MiB)
+        if !src_is_mizar {
+            if let TargetFmt::Mizar(tier) = target_fmt {
+                let (out_enc, out_pw) = if preserve_password && src_detected_encrypted {
+                    match pw_zero.clone() {
+                        Some(pw) => (EncryptionMode::FullStealth, Some(pw)),
+                        None => (EncryptionMode::None, None),
+                    }
+                } else {
+                    (EncryptionMode::None, None)
+                };
+                let pack_opts = PackOptions {
+                    tier,
+                    encryption: out_enc,
+                    password: out_pw,
+                    build_index: true,
+                    ..Default::default()
+                };
+                let stats = convert_legacy_to_mizar_with_progress(
+                    &src_pb,
+                    &out_pb,
+                    pw_ref,
+                    &pack_opts,
+                    Some(&on_prog),
+                )?;
+                return Ok(PackResultDto {
+                    output_path: stats.output_path.to_string_lossy().into_owned(),
+                    files_packed: stats.file_count,
+                    raw_bytes: stats.raw_bytes,
+                    archive_bytes: stats.archive_bytes,
+                    deduplicated_refs: stats.deduplicated_refs,
+                    elapsed_ms: stats.elapsed_ms as u64,
+                });
+            }
+        }
+
+        // General path: Mizar -> Mizar, Mizar -> Legacy, or Legacy -> Legacy via private temp stage
+        let salt = mizar_crypto::generate_salt();
+        let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+        let stage_dir = std::env::temp_dir().join(format!(
+            "mizar-conv-{}-{:016x}",
+            std::process::id(),
+            nonce
+        ));
+        create_private_dir_all(&stage_dir)?;
+        struct StageGuard(PathBuf);
+        impl Drop for StageGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _stage_guard = StageGuard(stage_dir.clone());
+
+        let guard_opts = ExtractOptions {
+            overwrite: true,
+            ..Default::default()
+        };
+        let ext_cb = |ev: ProgressEvent| {
+            on_prog(ProgressEvent {
+                phase: ev.phase,
+                fraction: 0.45 * ev.fraction.clamp(0.0, 1.0),
+                done_bytes: ev.done_bytes,
+                total_bytes: ev.total_bytes,
+                detail: ev.detail,
+            });
+        };
+        let (src_was_encrypted, src_mizar_enc_mode) = if src_is_mizar {
+            let arc = MizarArchive::open(&src_pb, pw_ref)?;
+            let mode = arc.header().encryption_mode;
+            if mode.is_encrypted() && preserve_password && pw_ref.is_none() {
+                return Err(MizarError::PasswordRequired);
+            }
+            arc.extract_all_with_progress(&stage_dir, &guard_opts, Some(&ext_cb))?;
+            (mode.is_encrypted(), mode)
+        } else {
+            extract_legacy_with_progress(&src_pb, &stage_dir, &guard_opts, pw_ref, Some(&ext_cb))?;
+            (src_detected_encrypted, EncryptionMode::FullStealth)
+        };
+
+        let transfer_pw: Option<Zeroizing<String>> = if preserve_password && src_was_encrypted {
+            pw_zero.clone()
+        } else {
+            None
+        };
+
+        let pack_cb = |ev: ProgressEvent| {
+            on_prog(ProgressEvent {
+                phase: ev.phase,
+                fraction: 0.45 + 0.55 * ev.fraction.clamp(0.0, 1.0),
+                done_bytes: ev.done_bytes,
+                total_bytes: ev.total_bytes,
+                detail: ev.detail,
+            });
+        };
+        let is_empty = std::fs::read_dir(&stage_dir)?
+            .next()
+            .is_none();
+
+        match target_fmt {
+            TargetFmt::Mizar(tier) => {
+                let target_enc = if transfer_pw.is_some() {
+                    match src_mizar_enc_mode {
+                        EncryptionMode::ContentOnly => EncryptionMode::ContentOnly,
+                        _ => EncryptionMode::FullStealth,
+                    }
+                } else {
+                    EncryptionMode::None
+                };
+                let pack_opts = PackOptions {
+                    tier,
+                    encryption: target_enc,
+                    password: transfer_pw,
+                    build_index: true,
+                    ..Default::default()
+                };
+                let stats = if is_empty {
+                    pack_virtual_entries_with_progress(
+                        Vec::new(),
+                        &out_pb,
+                        &pack_opts,
+                        Some(&pack_cb),
+                    )?
+                } else {
+                    pack_paths_with_progress(
+                        std::slice::from_ref(&stage_dir),
+                        &out_pb,
+                        &pack_opts,
+                        Some(&pack_cb),
+                    )?
+                };
+                Ok(PackResultDto {
+                    output_path: stats.output_path.to_string_lossy().into_owned(),
+                    files_packed: stats.file_count,
+                    raw_bytes: stats.raw_bytes,
+                    archive_bytes: stats.archive_bytes,
+                    deduplicated_refs: stats.deduplicated_refs,
+                    elapsed_ms: stats.elapsed_ms as u64,
+                })
+            }
+            TargetFmt::Legacy(fmt) => {
+                let stats = pack_legacy_with_password_and_progress(
+                    std::slice::from_ref(&stage_dir),
+                    &out_pb,
+                    fmt,
+                    transfer_pw.as_deref().map(|s| s.as_str()),
+                    Some(&pack_cb),
+                )?;
+                Ok(PackResultDto {
+                    output_path: stats.output_path.to_string_lossy().into_owned(),
+                    files_packed: stats.file_count,
+                    raw_bytes: stats.raw_bytes,
+                    archive_bytes: stats.archive_bytes,
+                    deduplicated_refs: 0,
+                    elapsed_ms: stats.elapsed_ms as u64,
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
+
+    Ok(res)
+}
+
 #[tauri::command]
 async fn extract_archive(
     app: AppHandle,
     state: State<'_, AppState>,
     req: ExtractRequest,
 ) -> Result<ExtractResultDto, CmdError> {
-    // Mode 1: Quick extract launched from Explorer context menu
+    // Mode 1: Quick extract (or "Extract To...") launched from Explorer context menu
     if let Some(qpath) = req.quick_archive {
         let arc_pb = PathBuf::from(qpath);
         let to_sub = req.quick_to_subfolder.unwrap_or(true);
-        let parent = arc_pb.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let overwrite = req.overwrite.unwrap_or(false);
+        let base_dir = req
+            .dest_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| arc_pb.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
         let dest = if to_sub {
-            unique_output_path(&parent.join(strip_archive_stem(&arc_pb)))
+            let sub = base_dir.join(strip_archive_stem(&arc_pb));
+            if overwrite {
+                sub
+            } else {
+                unique_output_path(&sub)
+            }
         } else {
-            parent
+            base_dir
         };
         let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
         let title = if to_sub {
-            "解压到文件夹".to_string()
+            tr_ui("解压到文件夹", "解壓至資料夾", "Extracting to folder", "フォルダへ展開中")
         } else {
-            "解压到当前位置".to_string()
+            tr_ui("解压到选定文件夹", "解壓至選定資料夾", "Extracting to folder", "指定フォルダへ展開中")
         };
         let on_prog = emit_progress_factory(app, title, Instant::now());
 
         let (stats, final_dest) = tauri::async_runtime::spawn_blocking(move || {
-            let opts = ExtractOptions::default();
+            let opts = ExtractOptions {
+                overwrite,
+                ..Default::default()
+            };
             if is_mizar_file(&arc_pb) {
                 let arc = MizarArchive::open(&arc_pb, pw_zero.as_deref().map(|s| s.as_str()))?;
                 let st = arc.extract_all_with_progress(&dest, &opts, Some(&on_prog))?;
@@ -2108,7 +2977,7 @@ async fn extract_archive(
             let Some(d) = picked else {
                 return Err(CmdError {
                     code: "CANCELLED",
-                    message: "已取消解压".to_string(),
+                    message: tr_ui("已取消解压", "已取消解壓", "Extraction cancelled", "展開をキャンセルしました"),
                 });
             };
             PathBuf::from(d)
@@ -2121,17 +2990,39 @@ async fn extract_archive(
     };
 
     if let Some(leg) = leg_opt {
-        let title = format!("解压 {}", leg.format.display_name());
+        let selected = req.selected_paths;
+        let title = if !selected.is_empty() {
+            tr_ui(
+                &format!("提取 {} 项", selected.len()),
+                &format!("擷取 {} 項", selected.len()),
+                &format!("Extracting {} item(s)", selected.len()),
+                &format!("{} 項目を展開中", selected.len()),
+            )
+        } else {
+            tr_ui(
+                &format!("解压 {}", leg.format.display_name()),
+                &format!("解壓 {}", leg.format.display_name()),
+                &format!("Extracting {}", leg.format.display_name()),
+                &format!("{} を展開中", leg.format.display_name()),
+            )
+        };
         let on_prog = emit_progress_factory(app, title, Instant::now());
         let dest_clone = dest_dir.clone();
         let stats = tauri::async_runtime::spawn_blocking(move || {
-            extract_legacy_with_progress(
-                &leg.path,
-                &dest_clone,
-                &ExtractOptions::default(),
-                leg.password.as_deref().map(|s| s.as_str()),
-                Some(&on_prog),
-            )
+            let opts = ExtractOptions::default();
+            let pw = leg.password.as_deref().map(|s| s.as_str());
+            if selected.is_empty() {
+                extract_legacy_with_progress(&leg.path, &dest_clone, &opts, pw, Some(&on_prog))
+            } else {
+                extract_legacy_selected_with_progress(
+                    &leg.path,
+                    &selected,
+                    &dest_clone,
+                    &opts,
+                    pw,
+                    Some(&on_prog),
+                )
+            }
         })
         .await
         .map_err(|e| CmdError::plain(e.to_string()))?
@@ -2146,14 +3037,25 @@ async fn extract_archive(
     }
 
     let Some(arc) = arc_opt else {
-        return Err(CmdError::plain("请先打开一个压缩包"));
+        return Err(CmdError::loc(
+            "请先打开一个压缩包",
+            "請先開啟一個壓縮包",
+            "Open an archive first",
+            "先にアーカイブを開いてください",
+        ));
     };
 
     let selected = req.selected_paths;
     let title = if !selected.is_empty() {
-        format!("提取 {} 项", selected.len())
+        let n = selected.len();
+        tr_ui(
+            &format!("提取 {n} 项"),
+            &format!("擷取 {n} 項"),
+            &format!("Extracting {n} items"),
+            &format!("{n} 件を展開中"),
+        )
     } else {
-        "解压全部文件".to_string()
+        tr_ui("解压全部文件", "解壓全部檔案", "Extracting all files", "すべて展開中")
     };
     let on_prog = emit_progress_factory(app, title, Instant::now());
     let dest_clone = dest_dir.clone();
@@ -2189,9 +3091,10 @@ async fn extract_single_file(
         .unwrap_or("extracted.bin")
         .to_string();
 
+    let dlg_title = tr_ui("提取文件", "擷取檔案", "Extract file", "ファイルを展開");
     let save_to = tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("提取文件")
+            .set_title(&dlg_title)
             .set_file_name(&default_name)
             .save_file()
     })
@@ -2201,7 +3104,7 @@ async fn extract_single_file(
     let Some(save_to) = save_to else {
         return Err(CmdError {
             code: "CANCELLED",
-            message: "已取消保存".to_string(),
+            message: tr_ui("已取消保存", "已取消儲存", "Save cancelled", "保存をキャンセルしました"),
         });
     };
 
@@ -2221,7 +3124,12 @@ async fn extract_single_file(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&archive_path)?
         } else {
-            return Err(MizarError::InvalidInput("当前未打开压缩包".to_string()));
+            return Err(MizarError::InvalidInput(tr_ui(
+                "当前未打开压缩包",
+                "目前未開啟壓縮包",
+                "No archive is currently open",
+                "アーカイブが開かれていません",
+            )));
         };
         std::fs::write(&out_path, data)?;
         Ok::<_, MizarError>(())
@@ -2240,27 +3148,56 @@ async fn append_files(
     inputs: Vec<String>,
 ) -> Result<AppendResultDto, CmdError> {
     if inputs.is_empty() {
-        return Err(CmdError::plain("未选择任何待追加的文件或文件夹"));
+        return Err(CmdError::loc(
+            "未选择任何待追加的文件或文件夹",
+            "未選擇任何待加入的檔案或資料夾",
+            "No files or folders selected to add",
+            "追加するファイルまたはフォルダが選択されていません",
+        ));
     }
     let (arc_path, pw) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持尾部增量追加"));
+            return Err(CmdError::loc(
+                "网络直读压缩包为只读视图，不支持尾部增量追加",
+                "網路直讀壓縮包為唯讀檢視，不支援增量加入",
+                "Remote archives are read-only and cannot be modified",
+                "リモートアーカイブは読み取り専用です",
+            ));
         }
         let Some(ref p) = guard.archive_path else {
-            return Err(CmdError::plain("请先打开 Mizar 压缩包"));
+            return Err(CmdError::loc(
+                "请先打开 Mizar 压缩包",
+                "請先開啟 Mizar 壓縮包",
+                "Open a Mizar archive first",
+                "先に Mizar アーカイブを開いてください",
+            ));
         };
         if guard.archive.is_none() {
-            return Err(CmdError::plain("仅 Mizar 格式支持增量追加"));
+            return Err(CmdError::loc(
+                "仅 Mizar 格式支持增量追加",
+                "僅 Mizar 格式支援增量加入",
+                "Only native Mizar archives support incremental append",
+                "増分追加は Mizar 形式のみ対応しています",
+            ));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷压缩包暂不支持增量追加，请先合并为单包"));
+            return Err(CmdError::loc(
+                "分卷压缩包暂不支持增量追加，请先合并为单包",
+                "分卷壓縮包暫不支援增量加入，請先合併為單檔",
+                "Merge split volumes before adding files",
+                "ファイルを追加する前に分割ボリュームを結合してください",
+            ));
         }
         (p.clone(), guard.archive_password.clone())
     };
 
     let file_paths: Vec<PathBuf> = inputs.into_iter().map(PathBuf::from).collect();
-    let on_prog = emit_progress_factory(app, "添加文件".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("添加文件", "加入檔案", "Adding files", "ファイルを追加中"),
+        Instant::now(),
+    );
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
         append_paths_with_progress(
@@ -2292,26 +3229,55 @@ async fn remove_selected(
     targets: Vec<String>,
 ) -> Result<RemoveResultDto, CmdError> {
     if targets.is_empty() {
-        return Err(CmdError::plain("请先勾选要移除的文件或文件夹"));
+        return Err(CmdError::loc(
+            "请先勾选要移除的文件或文件夹",
+            "請先勾選要移除的檔案或資料夾",
+            "Select files or folders to remove first",
+            "削除するファイルまたはフォルダを選択してください",
+        ));
     }
     let (arc_path, pw) = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持增量移除"));
+            return Err(CmdError::loc(
+                "网络直读压缩包为只读视图，不支持增量移除",
+                "網路直讀壓縮包為唯讀檢視，不支援增量移除",
+                "Remote archives are read-only and cannot be modified",
+                "リモートアーカイブは読み取り専用です",
+            ));
         }
         let Some(ref p) = guard.archive_path else {
-            return Err(CmdError::plain("请先打开 Mizar 压缩包"));
+            return Err(CmdError::loc(
+                "请先打开 Mizar 压缩包",
+                "請先開啟 Mizar 壓縮包",
+                "Open a Mizar archive first",
+                "先に Mizar アーカイブを開いてください",
+            ));
         };
         if guard.archive.is_none() {
-            return Err(CmdError::plain("仅 Mizar 格式支持增量移除"));
+            return Err(CmdError::loc(
+                "仅 Mizar 格式支持增量移除",
+                "僅 Mizar 格式支援增量移除",
+                "Only native Mizar archives support removing entries",
+                "項目の削除は Mizar 形式のみ対応しています",
+            ));
         }
         if is_split_volume_path(p) {
-            return Err(CmdError::plain("分卷压缩包暂不支持增量移除，请先合并为单包"));
+            return Err(CmdError::loc(
+                "分卷压缩包暂不支持增量移除，请先合并为单包",
+                "分卷壓縮包暫不支援增量移除，請先合併為單檔",
+                "Merge split volumes before removing entries",
+                "項目を削除する前に分割ボリュームを結合してください",
+            ));
         }
         (p.clone(), guard.archive_password.clone())
     };
 
-    let on_prog = emit_progress_factory(app, "移除条目".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("移除条目", "移除項目", "Removing items", "項目を削除中"),
+        Instant::now(),
+    );
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
         remove_paths_with_progress(
@@ -2338,7 +3304,12 @@ async fn remove_selected(
 fn list_snapshots(state: State<'_, AppState>) -> Result<SnapshotListDto, CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
+        return Err(CmdError::loc(
+            "当前未打开 Mizar 压缩包",
+            "目前未開啟 Mizar 壓縮包",
+            "No Mizar archive is currently open",
+            "Mizar アーカイブが開かれていません",
+        ));
     };
     let snaps = arc
         .list_snapshots()
@@ -2365,7 +3336,12 @@ fn diff_snapshots(
 ) -> Result<Vec<DiffEntryDto>, CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
+        return Err(CmdError::loc(
+            "当前未打开 Mizar 压缩包",
+            "目前未開啟 Mizar 壓縮包",
+            "No Mizar archive is currently open",
+            "Mizar アーカイブが開かれていません",
+        ));
     };
     let diffs = arc
         .diff_snapshots(from_ver, to_ver)
@@ -2392,7 +3368,12 @@ fn switch_snapshot(
 ) -> Result<ArchivePayload, CmdError> {
     let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     let Some(latest) = guard.latest_archive.clone() else {
-        return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
+        return Err(CmdError::loc(
+            "当前未打开 Mizar 压缩包",
+            "目前未開啟 Mizar 壓縮包",
+            "No Mizar archive is currently open",
+            "Mizar アーカイブが開かれていません",
+        ));
     };
     let (display_path, display_name) = if let Some(ref url) = guard.remote_url {
         (url.clone(), remote_display_name(url))
@@ -2446,13 +3427,28 @@ async fn compact_archive(
     let (arc_path, pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读压缩包为只读视图，不支持整理瘦身"));
+            return Err(CmdError::loc(
+                "网络直读压缩包为只读视图，不支持整理瘦身",
+                "網路直讀壓縮包為唯讀檢視，不支援整理瘦身",
+                "Remote archives are read-only and cannot be compacted",
+                "リモートアーカイブは読み取り専用のため最適化できません",
+            ));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("当前未打开 Mizar 压缩包"));
+            return Err(CmdError::loc(
+                "当前未打开 Mizar 压缩包",
+                "目前未開啟 Mizar 壓縮包",
+                "No Mizar archive is currently open",
+                "Mizar アーカイブが開かれていません",
+            ));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("分卷压缩包请先合并为单包后再整理瘦身"));
+            return Err(CmdError::loc(
+                "分卷压缩包请先合并为单包后再整理瘦身",
+                "分卷壓縮包請先合併為單檔後再整理瘦身",
+                "Merge split volumes before compacting",
+                "最適化する前に分割ボリュームを結合してください",
+            ));
         }
         guard.unmount_if_active();
         guard.archive = None;
@@ -2462,7 +3458,11 @@ async fn compact_archive(
 
     let p_clone = arc_path.clone();
     let pw_clone = pw.clone();
-    let on_prog = emit_progress_factory(app, "整理压缩包".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("整理压缩包", "整理壓縮包", "Compacting archive", "アーカイブを最適化中"),
+        Instant::now(),
+    );
 
     let compact_res = tauri::async_runtime::spawn_blocking(move || {
         compact_archive_with_progress(&p_clone, pw_clone.as_deref().map(|s| s.as_str()), Some(&on_prog))
@@ -2512,7 +3512,12 @@ async fn verify_archive(state: State<'_, AppState>) -> Result<VerifyResultDto, C
         guard.archive.clone()
     };
     let Some(arc) = arc else {
-        return Err(CmdError::plain("请先打开 Mizar 压缩包"));
+        return Err(CmdError::loc(
+            "请先打开 Mizar 压缩包",
+            "請先開啟 Mizar 壓縮包",
+            "Open a Mizar archive first",
+            "先に Mizar アーカイブを開いてください",
+        ));
     };
     let report = tauri::async_runtime::spawn_blocking(move || arc.verify())
         .await
@@ -2542,7 +3547,12 @@ async fn search_archive(
         guard.archive.clone()
     };
     let Some(arc) = arc else {
-        return Err(CmdError::plain("仅 Mizar 压缩包支持免解压全文检索"));
+        return Err(CmdError::loc(
+            "仅 Mizar 压缩包支持免解压全文检索",
+            "僅 Mizar 壓縮包支援免解壓全文搜尋",
+            "Zero-extract full-text search is only supported for Mizar archives",
+            "展開なしの全文検索は Mizar アーカイブのみ対応しています",
+        ));
     };
     let q_clone = query.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
@@ -2659,23 +3669,36 @@ async fn preview_image(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&ap).map_err(CmdError::from_mizar)?
         } else {
-            return Err(CmdError::plain("当前未打开压缩包"));
+            return Err(CmdError::loc(
+                "当前未打开压缩包",
+                "目前未開啟壓縮包",
+                "No archive is currently open",
+                "アーカイブが開かれていません",
+            ));
         };
         if bytes.len() > MAX_IMG_BYTES {
-            return Err(CmdError::plain(
-                "图片超过 32 MiB 内存无痕看图上限，请双击调用本机看图软件或单独提取",
+            return Err(CmdError::loc(
+                "图片超过 32 MiB 内存预览上限，请双击调用本机看图软件或单独提取",
+                "圖片超過 32 MiB 記憶體預覽上限，請雙擊使用預設程式開啟或單獨擷取",
+                "Image exceeds 32 MiB in-memory preview limit; double-click to open with the default app or extract it",
+                "画像が 32 MiB のメモリプレビュー上限を超えています。外部アプリで開くか展開してください",
             ));
         }
         // Header-only format & dimension verification (immune to multi-GB PNG/GIF pixel bombs!)
         let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
             .with_guessed_format()
-            .map_err(|e| CmdError::plain(format!("图片格式识别失败：{e}")))?;
-        let guessed_fmt = reader
-            .format()
-            .ok_or_else(|| CmdError::plain("不支持的图片格式或文件已损坏"))?;
+            .map_err(|e| CmdError::plain(format!("{}: {e}", tr_ui("图片格式识别失败", "圖片格式識別失敗", "Failed to detect image format", "画像形式の判別に失敗"))))?;
+        let guessed_fmt = reader.format().ok_or_else(|| {
+            CmdError::loc(
+                "不支持的图片格式或文件已损坏",
+                "不支援的圖片格式或檔案已損壞",
+                "Unsupported or corrupted image file",
+                "未対応または破損した画像ファイルです",
+            )
+        })?;
         let (w, h) = reader
             .into_dimensions()
-            .map_err(|e| CmdError::plain(format!("图片头解析失败：{e}")))?;
+            .map_err(|e| CmdError::plain(format!("{}: {e}", tr_ui("图片头解析失败", "圖片標頭解析失敗", "Failed to read image dimensions", "画像サイズの解析に失敗"))))?;
         if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
             return Err(CmdError {
                 code: "ZIP_BOMB",
@@ -2781,16 +3804,22 @@ async fn open_native(
         if let Some(ref leg) = leg_opt {
             if let Some(ent) = leg.entries.iter().find(|e| e.path == ap) {
                 if ent.size > MAX_NATIVE_OPEN_BYTES {
-                    return Err(CmdError::plain(
-                        "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+                    return Err(CmdError::loc(
+                        "该文件超过 256 MiB 临时打开上限，请先提取到本地目录后再打开",
+                        "該檔案超過 256 MiB 暫時開啟上限，請先擷取至本機資料夾後再開啟",
+                        "File exceeds the 256 MiB ephemeral open limit; extract it locally first",
+                        "ファイルが 256 MiB の一時展開上限を超えています。先に展開してから開いてください",
                     ));
                 }
             }
         } else if let Some(ref arc) = arc_opt {
             if let Some(ent) = arc.files().iter().find(|e| e.path == ap) {
                 if ent.size > MAX_NATIVE_OPEN_BYTES {
-                    return Err(CmdError::plain(
-                        "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+                    return Err(CmdError::loc(
+                        "该文件超过 256 MiB 临时打开上限，请先提取到本地目录后再打开",
+                        "該檔案超過 256 MiB 暫時開啟上限，請先擷取至本機資料夾後再開啟",
+                        "File exceeds the 256 MiB ephemeral open limit; extract it locally first",
+                        "ファイルが 256 MiB の一時展開上限を超えています。先に展開してから開いてください",
                     ));
                 }
             }
@@ -2802,11 +3831,19 @@ async fn open_native(
         } else if let Some(arc) = arc_opt {
             arc.read_file(&ap).map_err(CmdError::from_mizar)?
         } else {
-            return Err(CmdError::plain("当前未打开压缩包"));
+            return Err(CmdError::loc(
+                "当前未打开压缩包",
+                "目前未開啟壓縮包",
+                "No archive is currently open",
+                "アーカイブが開かれていません",
+            ));
         };
         if (bytes.len() as u64) > MAX_NATIVE_OPEN_BYTES {
-            return Err(CmdError::plain(
-                "该文件超过 256 MiB 临时直开上限，请先提取到本地目录后再打开",
+            return Err(CmdError::loc(
+                "该文件超过 256 MiB 临时打开上限，请先提取到本地目录后再打开",
+                "該檔案超過 256 MiB 暫時開啟上限，請先擷取至本機資料夾後再開啟",
+                "File exceeds the 256 MiB ephemeral open limit; extract it locally first",
+                "ファイルが 256 MiB の一時展開上限を超えています。先に展開してから開いてください",
             ));
         }
         write_and_launch_ephemeral(&sandbox_root, seq, &ap, &bytes).map_err(CmdError::plain)
@@ -2818,6 +3855,22 @@ async fn open_native(
         guard.ephemeral_files.push(temp_file);
     }
     Ok(archive_path)
+}
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 fn write_and_launch_ephemeral(
@@ -2848,10 +3901,41 @@ fn write_and_launch_ephemeral(
             safe_name
         }
     };
+    create_private_dir_all(sandbox_root).map_err(|e| {
+        format!(
+            "{}{e}",
+            tr_ui(
+                "创建临时沙箱目录失败：",
+                "建立暫時沙箱資料夾失敗：",
+                "Failed to create temporary preview directory: ",
+                "一時プレビューディレクトリの作成に失敗しました: ",
+            )
+        )
+    })?;
     let slot_dir = sandbox_root.join(format!("{seq}"));
-    std::fs::create_dir_all(&slot_dir).map_err(|e| format!("创建临时沙箱目录失败：{e}"))?;
+    create_private_dir_all(&slot_dir).map_err(|e| {
+        format!(
+            "{}{e}",
+            tr_ui(
+                "创建临时沙箱目录失败：",
+                "建立暫時沙箱資料夾失敗：",
+                "Failed to create temporary preview directory: ",
+                "一時プレビューディレクトリの作成に失敗しました: ",
+            )
+        )
+    })?;
     let temp_file = slot_dir.join(final_name);
-    std::fs::write(&temp_file, bytes).map_err(|e| format!("写入临时查看文件失败：{e}"))?;
+    std::fs::write(&temp_file, bytes).map_err(|e| {
+        format!(
+            "{}{e}",
+            tr_ui(
+                "写入临时查看文件失败：",
+                "寫入暫時檢視檔案失敗：",
+                "Failed to write temporary preview file: ",
+                "一時プレビューファイルの書き込みに失敗しました: ",
+            )
+        )
+    })?;
     apply_mark_of_the_web(&temp_file);
     open_with_os_default(&temp_file)?;
     Ok(temp_file)
@@ -2910,7 +3994,12 @@ fn open_with_os_default(path: &Path) -> Result<(), String> {
     if rc > 32 {
         Ok(())
     } else {
-        Err(format!("系统未找到该文件类型的默认关联软件（错误码 {rc}）"))
+        Err(tr_ui(
+            &format!("系统未找到该文件类型的默认关联软件（错误码 {rc}）"),
+            &format!("系統未找到該檔案類型的預設關聯軟體（錯誤碼 {rc}）"),
+            &format!("No default application is associated with this file type (error {rc})"),
+            &format!("このファイル形式の既定アプリが見つかりません (エラー {rc})"),
+        ))
     }
 }
 
@@ -2923,7 +4012,17 @@ fn open_with_os_default(path: &Path) -> Result<(), String> {
     std::process::Command::new(cmd)
         .arg(path)
         .spawn()
-        .map_err(|e| format!("调用本机默认程序失败：{e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}{e}",
+                tr_ui(
+                    "调用系统默认程序失败：",
+                    "呼叫系統預設程式失敗：",
+                    "Failed to open with system default application: ",
+                    "システムの既定アプリ起動に失敗しました: ",
+                )
+            )
+        })?;
     Ok(())
 }
 
@@ -2949,7 +4048,32 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_process_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_process_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(p) = i32::try_from(pid) else {
+        return false;
+    };
+    if p <= 0 {
+        return false;
+    }
+    let rc = unsafe { kill(p, 0) };
+    if rc == 0 {
+        true
+    } else {
+        // EPERM (1) means the process exists but is owned by another user.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
+    }
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn is_process_alive(_pid: u32) -> bool {
     false
 }
@@ -3080,13 +4204,28 @@ async fn split_current_archive(
     let (arc_path, cached_pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读压缩包不支持本地切分分卷"));
+            return Err(CmdError::loc(
+                "远程压缩包不支持本地切分分卷",
+                "遠端壓縮包不支援本機切分分卷",
+                "Remote archives cannot be split locally",
+                "リモートアーカイブは分割できません",
+            ));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("请先打开一个本地 Mizar 压缩包"));
+            return Err(CmdError::loc(
+                "请先打开一个本地 Mizar 压缩包",
+                "請先開啟一個本機 Mizar 壓縮包",
+                "Open a local Mizar archive first",
+                "ローカルの Mizar アーカイブを開いてください",
+            ));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("当前压缩包已经是分卷格式"));
+            return Err(CmdError::loc(
+                "当前压缩包已经是分卷格式",
+                "目前壓縮包已經是分卷格式",
+                "This archive is already split into volumes",
+                "このアーカイブはすでに分割されています",
+            ));
         }
         if !keep_original {
             guard.unmount_if_active();
@@ -3095,7 +4234,11 @@ async fn split_current_archive(
         }
         (p, guard.archive_password.clone())
     };
-    let on_prog = emit_progress_factory(app, "切分分卷".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("切分分卷", "分割分卷", "Splitting volumes", "ボリューム分割中"),
+        Instant::now(),
+    );
     let p_split = arc_path.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         split_archive_volumes_with_progress(&p_split, part_sz, !keep_original, Some(&on_prog))
@@ -3157,14 +4300,24 @@ async fn merge_volume_archive(
             match open_part {
                 Some(p) => p,
                 None => {
-                    let picked = tauri::async_runtime::spawn_blocking(|| {
+                    let dlg_title = tr_ui(
+                        "选择任意分卷文件（如 *.part001.mzb 或 *.mzb.001）",
+                        "選擇任意分卷檔案（如 *.part001.mzb 或 *.mzb.001）",
+                        "Select any volume file (e.g. *.part001.mzb or *.mzb.001)",
+                        "分割ボリュームを選択 (*.part001.mzb / *.mzb.001)",
+                    );
+                    let f_vol = tr_ui(
+                        "Mizar 分卷文件 (*.part001.mzf/.mzb/.mzx, *.001)",
+                        "Mizar 分卷檔案 (*.part001.mzf/.mzb/.mzx, *.001)",
+                        "Mizar Split Volumes (*.part001.mzf/.mzb/.mzx, *.001)",
+                        "Mizar 分割ボリューム (*.part001.mzf/.mzb/.mzx, *.001)",
+                    );
+                    let f_all = tr_ui("所有文件", "所有檔案", "All Files", "すべてのファイル");
+                    let picked = tauri::async_runtime::spawn_blocking(move || {
                         rfd::FileDialog::new()
-                            .set_title("选择任意分卷文件（如 *.part001.mzb 或 *.mzb.001）")
-                            .add_filter(
-                                "Mizar 分卷文件 (*.part001.mzf/.mzb/.mzx, *.001)",
-                                &["mzf", "mzb", "mzx", "001", "002", "003"],
-                            )
-                            .add_filter("所有文件", &["*"])
+                            .set_title(&dlg_title)
+                            .add_filter(&f_vol, &["mzf", "mzb", "mzx", "001", "002", "003"])
+                            .add_filter(&f_all, &["*"])
                             .pick_file()
                     })
                     .await
@@ -3172,7 +4325,12 @@ async fn merge_volume_archive(
                     let Some(p) = picked else {
                         return Err(CmdError {
                             code: "CANCELLED",
-                            message: "已取消合卷".to_string(),
+                            message: tr_ui(
+                                "已取消合卷",
+                                "已取消合併分卷",
+                                "Volume merge cancelled",
+                                "ボリューム結合をキャンセルしました",
+                            ),
                         });
                     };
                     p
@@ -3181,7 +4339,11 @@ async fn merge_volume_archive(
         }
     };
 
-    let on_prog = emit_progress_factory(app, "合并分卷压缩包".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("合并分卷压缩包", "合併分卷壓縮包", "Merging volumes", "ボリュームを結合中"),
+        Instant::now(),
+    );
     let st = tauri::async_runtime::spawn_blocking(move || {
         merge_archive_volumes_with_progress(&target_part, None, Some(&on_prog))
     })
@@ -3207,19 +4369,41 @@ async fn change_archive_password(
     let (arc_path, old_pw, cached_pw) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
-            return Err(CmdError::plain("网络直读压缩包不支持远程改密"));
+            return Err(CmdError::loc(
+                "远程压缩包不支持修改密码",
+                "遠端壓縮包不支援修改密碼",
+                "Password cannot be changed on remote archives",
+                "リモートアーカイブのパスワードは変更できません",
+            ));
         }
         let Some(p) = guard.archive_path.clone() else {
-            return Err(CmdError::plain("请先打开一个本地加密压缩包"));
+            return Err(CmdError::loc(
+                "请先打开一个本地加密压缩包",
+                "請先開啟一個本機加密壓縮包",
+                "Open a local encrypted archive first",
+                "ローカルの暗号化アーカイブを開いてください",
+            ));
         };
         if is_split_volume_path(&p) {
-            return Err(CmdError::plain("分卷压缩包请先合卷后再修改密码"));
+            return Err(CmdError::loc(
+                "分卷压缩包请先合并后再修改密码",
+                "分卷壓縮包請先合併後再修改密碼",
+                "Merge split volumes before changing passwords",
+                "パスワードを変更する前に分割ボリュームを結合してください",
+            ));
         }
         let pw = old_password
             .filter(|s| !s.is_empty())
             .map(Zeroizing::new)
             .or_else(|| guard.archive_password.clone())
-            .ok_or_else(|| CmdError::plain("请输入原密码"))?;
+            .ok_or_else(|| {
+                CmdError::loc(
+                    "请输入原密码",
+                    "請輸入目前密碼",
+                    "Enter the current password",
+                    "現在のパスワードを入力してください",
+                )
+            })?;
         let cached = guard.archive_password.clone();
         guard.unmount_if_active();
         guard.archive = None;
@@ -3230,7 +4414,11 @@ async fn change_archive_password(
     let new_pw = Zeroizing::new(new_password);
     let p_clone = arc_path.clone();
     let new_pw_clone = new_pw.clone();
-    let on_prog = emit_progress_factory(app, "更改密码".to_string(), Instant::now());
+    let on_prog = emit_progress_factory(
+        app,
+        tr_ui("更改密码", "變更密碼", "Changing password", "パスワード変更中"),
+        Instant::now(),
+    );
 
     let res = tauri::async_runtime::spawn_blocking(move || {
         change_archive_password_with_progress(&p_clone, &old_pw, &new_pw_clone, Some(&on_prog))
@@ -3291,19 +4479,41 @@ fn resolve_local_master_pw(
 ) -> Result<(PathBuf, Zeroizing<String>), CmdError> {
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     if guard.remote_url.is_some() {
-        return Err(CmdError::plain("网络直读压缩包不支持远程修改钥匙环"));
+        return Err(CmdError::loc(
+            "网络直读压缩包不支持远程修改钥匙环",
+            "網路直讀壓縮包不支援遠端修改鑰匙圈",
+            "Remote archives do not support modifying key rings",
+            "リモートアーカイブのキーリングは変更できません",
+        ));
     }
     let Some(p) = guard.archive_path.clone() else {
-        return Err(CmdError::plain("请先打开一个本地多密码分权限压缩包"));
+        return Err(CmdError::loc(
+            "请先打开一个本地多密码分权限压缩包",
+            "請先開啟一個本機多密碼分權限壓縮包",
+            "Open a local multi-key archive first",
+            "ローカルのマルチキーアーカイブを開いてください",
+        ));
     };
     if is_split_volume_path(&p) {
-        return Err(CmdError::plain("分卷压缩包请先合卷后再管理钥匙环"));
+        return Err(CmdError::loc(
+            "分卷压缩包请先合卷后再管理钥匙环",
+            "分卷壓縮包請先合併後再管理鑰匙圈",
+            "Merge split volumes before managing keys",
+            "キーを管理する前に分割ボリュームを結合してください",
+        ));
     }
     let pw = explicit
         .filter(|s| !s.is_empty())
         .map(Zeroizing::new)
         .or_else(|| guard.archive_password.clone())
-        .ok_or_else(|| CmdError::plain("需要管理员主密码才能管理钥匙环"))?;
+        .ok_or_else(|| {
+            CmdError::loc(
+                "需要管理员主密码才能管理钥匙环",
+                "需要管理員主密碼才能管理鑰匙圈",
+                "Master password is required to manage keys",
+                "キーを管理するにはマスターパスワードが必要です",
+            )
+        })?;
     Ok((p, pw))
 }
 
@@ -3432,7 +4642,12 @@ async fn multi_search_archives(
         .filter(|p| p.exists())
         .collect();
     if paths.is_empty() {
-        return Err(CmdError::plain("请先选择至少一个包含 Mizar 压缩包的文件夹或文件"));
+        return Err(CmdError::loc(
+            "请先选择至少一个包含 Mizar 压缩包的文件夹或文件",
+            "請先選擇至少一個包含 Mizar 壓縮包的資料夾或檔案",
+            "Select at least one Mizar archive or folder first",
+            "Mizar アーカイブまたはフォルダを1つ以上選択してください",
+        ));
     }
     let q_clone = query.clone();
     let opts = MultiSearchOptions {
@@ -3497,7 +4712,12 @@ async fn mount_current_archive(
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.unmount_if_active();
         let Some(arc) = guard.archive.clone() else {
-            return Err(CmdError::plain("请先打开一个 Mizar 压缩包"));
+            return Err(CmdError::loc(
+                "请先打开一个 Mizar 压缩包",
+                "請先開啟一個 Mizar 壓縮包",
+                "Open a Mizar archive first",
+                "先に Mizar アーカイブを開いてください",
+            ));
         };
         let lbl = if let Some(ref url) = guard.remote_url {
             remote_display_name(url)
@@ -3573,7 +4793,14 @@ fn open_drive_in_explorer(state: State<'_, AppState>) -> Result<(), CmdError> {
             .mounted
             .as_ref()
             .map(|m| m.info().drive_root.clone())
-            .ok_or_else(|| CmdError::plain("当前没有已挂载的虚拟盘"))?
+            .ok_or_else(|| {
+                CmdError::loc(
+                    "当前没有已挂载的虚拟盘",
+                    "目前沒有已掛載的虛擬磁碟機",
+                    "No virtual drive is currently mounted",
+                    "マウント中の仮想ドライブはありません",
+                )
+            })?
     };
     open_with_os_default(Path::new(&drive_root)).map_err(CmdError::plain)
 }
@@ -3582,45 +4809,123 @@ fn main() {
     sweep_stale_ephemeral_roots();
     sweep_stale_mounts();
     let startup = parse_startup_payload();
+    let compact_dims: Option<(u32, u32)> = match startup {
+        StartupPayload::QuickExtract { .. }
+        | StartupPayload::QuickPack { .. }
+        | StartupPayload::QuickPackLegacy { .. }
+        | StartupPayload::QuickConvert { .. } => Some((460, 215)),
+        StartupPayload::ExtractToDialog { .. } => Some((510, 420)),
+        StartupPayload::PackToDialog { .. } => Some((530, 480)),
+        StartupPayload::ConvertToDialog { source_encrypted, .. } => {
+            Some((530, if source_encrypted { 548 } else { 515 }))
+        }
+        _ => None,
+    };
+    let is_compact = compact_dims.is_some();
+    let prefs = load_window_prefs();
+    set_active_ui_lang(UiLang::from_code(prefs.lang.as_deref()));
+    let initial_prefs = prefs.clone();
 
     let app = tauri::Builder::default()
-        .manage(AppState::new(startup))
-        .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(dd) = event {
-                match dd {
-                    DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
-                        let _ = window.emit(
-                            "mizar-drag-drop",
-                            DragDropPayload {
-                                kind: "over",
-                                paths: Vec::new(),
-                            },
-                        );
-                    }
-                    DragDropEvent::Leave => {
-                        let _ = window.emit(
-                            "mizar-drag-drop",
-                            DragDropPayload {
-                                kind: "leave",
-                                paths: Vec::new(),
-                            },
-                        );
-                    }
-                    DragDropEvent::Drop { paths, .. } => {
-                        let list = paths
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect();
-                        let _ = window.emit(
-                            "mizar-drag-drop",
-                            DragDropPayload {
-                                kind: "drop",
-                                paths: list,
-                            },
-                        );
-                    }
-                    _ => {}
+        .manage(AppState::new(startup, prefs, is_compact))
+        .setup(move |app| {
+            if let Some(win) = app.get_webview_window("main") {
+                apply_native_window_theme(&win, initial_prefs.dark);
+                if let Some((cw, ch)) = compact_dims {
+                    apply_compact_window_layout(&win, cw, ch);
+                } else {
+                    apply_full_window_layout(&win, &initial_prefs);
                 }
+                let _ = win.show();
+                // Re-apply DWM attributes once visible so Windows 11 commits the exact caption bar color
+                apply_native_window_theme(&win, initial_prefs.dark);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            match event {
+                WindowEvent::DragDrop(dd) => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if st.is_dragging_out.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    match dd {
+                        DragDropEvent::Enter { .. } | DragDropEvent::Over { .. } => {
+                            let _ = window.emit(
+                                "mizar-drag-drop",
+                                DragDropPayload {
+                                    kind: "over",
+                                    paths: Vec::new(),
+                                },
+                            );
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = window.emit(
+                                "mizar-drag-drop",
+                                DragDropPayload {
+                                    kind: "leave",
+                                    paths: Vec::new(),
+                                },
+                            );
+                        }
+                        DragDropEvent::Drop { paths, .. } => {
+                            let list = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            let _ = window.emit(
+                                "mizar-drag-drop",
+                                DragDropPayload {
+                                    kind: "drop",
+                                    paths: list,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if !st.compact_mode.load(Ordering::Relaxed) {
+                            let minimized = window.is_minimized().unwrap_or(false);
+                            if !minimized {
+                                let maximized = window.is_maximized().unwrap_or(false);
+                                if let Ok(mut prefs) = st.prefs.lock() {
+                                    prefs.maximized = maximized;
+                                    if !maximized {
+                                        if let Ok(sz) = window.inner_size() {
+                                            let scale = window.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
+                                            let lw = ((sz.width as f64) / scale).round() as u32;
+                                            let lh = ((sz.height as f64) / scale).round() as u32;
+                                            if lw >= 820 && lh >= 520 {
+                                                prefs.width = lw;
+                                                prefs.height = lh;
+                                                prefs.logical = true;
+                                            }
+                                        }
+                                        if let Ok(pos) = window.outer_position() {
+                                            if pos.x > -16000 && pos.y > -16000 {
+                                                prefs.x = Some(pos.x);
+                                                prefs.y = Some(pos.y);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if !st.compact_mode.load(Ordering::Relaxed) {
+                            if let Ok(prefs) = st.prefs.lock() {
+                                save_window_prefs(&prefs);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -3628,7 +4933,10 @@ fn main() {
             close_app_window,
             open_docs_url,
             set_window_theme,
+            set_ui_lang,
+            set_window_mode,
             set_window_title,
+            start_drag_out,
             list_external_locales,
             open_locales_dir,
             toggle_preview_pane,
@@ -3637,6 +4945,7 @@ fn main() {
             pick_pack_folder,
             pick_save_archive,
             pick_extract_dir,
+            pick_folder_in,
             default_pack_output,
             sync_output_tier_ext,
             is_supported_archive_path,
@@ -3650,7 +4959,9 @@ fn main() {
             pack_archive,
             quick_pack,
             quick_pack_legacy,
+            pack_legacy_custom,
             convert_legacy,
+            convert_archive_to,
             extract_archive,
             extract_single_file,
             append_files,
@@ -3680,12 +4991,53 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build Mizar Tauri application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.cleanup();
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        RunEvent::Opened { urls } => {
+            let paths: Vec<String> = urls
+                .into_iter()
+                .filter_map(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if !state.frontend_ready.load(Ordering::Relaxed) {
+                    if let Ok(mut startup) = state.startup.lock() {
+                        if matches!(*startup, StartupPayload::None) {
+                            if paths.len() == 1 {
+                                let p = Path::new(&paths[0]);
+                                if p.is_file()
+                                    && (is_mizar_file(p) || detect_legacy_format(p).is_some())
+                                {
+                                    *startup = StartupPayload::Open {
+                                        path: paths[0].clone(),
+                                    };
+                                    return;
+                                }
+                            }
+                            *startup = StartupPayload::PackDialog {
+                                paths,
+                                from_context_menu: false,
+                            };
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+                let _ = win.emit("mizar-open-files", paths);
+            }
+        }
+        _ => {}
     });
 }
 
@@ -3861,6 +5213,74 @@ mod locale_tests {
                 super::build_docs_url(Some(bad)).is_err(),
                 "expected docs url builder to reject: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn frontend_i18n_and_tauri_invokes_match_exports() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let app_js = std::fs::read_to_string(manifest_dir.join("ui").join("app.js"))
+            .expect("ui/app.js must exist");
+        let i18n_js = std::fs::read_to_string(manifest_dir.join("ui").join("i18n.js"))
+            .expect("ui/i18n.js must exist");
+        let main_rs = std::fs::read_to_string(manifest_dir.join("src").join("main.rs"))
+            .expect("src/main.rs must exist");
+
+        // 1. Every `i18n.<method>` referenced in app.js must exist in window.MizarI18n exports
+        let export_block = i18n_js
+            .split("window.MizarI18n = {")
+            .nth(1)
+            .expect("MizarI18n export block missing");
+        let mut exported_i18n = BTreeSet::new();
+        for line in export_block.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("};") {
+                break;
+            }
+            if let Some(ident) = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .filter(|s| !s.is_empty())
+            {
+                exported_i18n.insert(ident.to_string());
+            }
+        }
+        let mut rest = app_js.as_str();
+        while let Some(pos) = rest.find("i18n.") {
+            rest = &rest[pos + 5..];
+            let method: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !method.is_empty() {
+                assert!(
+                    exported_i18n.contains(&method),
+                    "ui/app.js calls undefined i18n.{method} (exports: {exported_i18n:?})"
+                );
+            }
+        }
+
+        // 2. Every `invoke('<cmd>'` in app.js must be registered in generate_handler!
+        let handler_block = main_rs
+            .split("tauri::generate_handler![")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .expect("generate_handler! block missing");
+        let registered: BTreeSet<String> = handler_block
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut r2 = app_js.as_str();
+        while let Some(pos) = r2.find("invoke('") {
+            r2 = &r2[pos + 8..];
+            if let Some(end) = r2.find('\'') {
+                let cmd = &r2[..end];
+                assert!(
+                    registered.contains(cmd),
+                    "ui/app.js invokes unregistered Tauri command '{cmd}'"
+                );
+            }
         }
     }
 }

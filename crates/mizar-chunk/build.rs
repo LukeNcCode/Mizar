@@ -218,7 +218,7 @@ fn main() {
 
     build.compile("mizar_7z_kernel");
 
-    if target_os != "windows" {
+    if target_os != "windows" && target_env != "musl" {
         println!("cargo:rustc-link-lib=pthread");
     }
 }

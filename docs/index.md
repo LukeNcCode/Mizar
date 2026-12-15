@@ -1,6 +1,6 @@
 # Mizar 使用文档
 
-Mizar 是面向桌面与命令行的压缩包工具，支持原生 `.mzf / .mzb / .mzx` 格式以及 `.zip / .7z / .tar / .tar.gz`。
+Mizar 是面向桌面与命令行的压缩包工具，支持原生 `.mzf / .mzb / .mzx` 格式以及 `.zip / .7z / .rar / .tar / .tar.gz`。
 
 ## 目录索引
 

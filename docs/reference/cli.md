@@ -29,7 +29,7 @@ mizar pack ./videos -o media --split 100M
 
 ### `mizar convert` — 流式转换传统压缩包
 
-零临时文件将 `.zip` / `.7z` / `.tar` / `.tar.gz` 转为 Mizar 格式：
+零临时文件将 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` 转为 Mizar 格式：
 
 ```bash
 mizar convert legacy.zip -o converted --tier balanced

@@ -2,7 +2,7 @@
 ; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user default, with optional all-users & CLI PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.2"
+  #define MyAppVersion "0.2.3"
 #endif
 
 #ifndef MyBuildDir
@@ -32,8 +32,8 @@ DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\mizar.ico
 UninstallDisplayIcon={app}\mizar-gui.exe
 UninstallDisplayName=Mizar {#MyAppVersion}
@@ -48,12 +48,32 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+english.GroupAdditionalIcons=Additional icons:
+english.GroupWindowsIntegration=Windows Integration:
+english.TaskDesktopIcon=Create a desktop shortcut
+english.TaskShellIntegration=Register Explorer Preview Pane, Context Menu, and .mzf / .mzb / .mzx file icons
+english.TaskAddToPath=Add 'mizar' CLI to user PATH
+english.StatusRegisteringShell=Registering Windows Explorer Preview Pane and file associations...
+english.LaunchMizar=Launch Mizar
+english.UninstallMizar=Uninstall Mizar
+
+chinesesimplified.GroupAdditionalIcons=附加图标：
+chinesesimplified.GroupWindowsIntegration=Windows 系统集成：
+chinesesimplified.TaskDesktopIcon=创建桌面快捷方式
+chinesesimplified.TaskShellIntegration=注册资源管理器预览窗格、右键菜单与文件图标 (.mzf / .mzb / .mzx)
+chinesesimplified.TaskAddToPath=将 mizar 命令行工具加入用户 PATH 环境变量
+chinesesimplified.StatusRegisteringShell=正在注册 Windows 资源管理器预览窗格与文件关联...
+chinesesimplified.LaunchMizar=启动 Mizar
+chinesesimplified.UninstallMizar=卸载 Mizar
+
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut (创建桌面快捷方式)"; GroupDescription: "Additional icons:"; Flags: checkedonce
-Name: "shellintegration"; Description: "Register Explorer Preview Pane, Context Menu & .mzf/.mzb/.mzx icons (注册资源管理器预览窗格、右键菜单与三挡文件图标)"; GroupDescription: "Windows Integration:"; Flags: checkedonce
-Name: "addtopath"; Description: "Add 'mizar' CLI to user PATH (将 mizar 命令行工具加入 PATH 环境变量)"; GroupDescription: "Windows Integration:"; Flags: checkedonce
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:GroupAdditionalIcons}"; Flags: checkedonce
+Name: "shellintegration"; Description: "{cm:TaskShellIntegration}"; GroupDescription: "{cm:GroupWindowsIntegration}"; Flags: checkedonce
+Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:GroupWindowsIntegration}"; Flags: checkedonce
 
 [Files]
 Source: "{#MyBuildDir}\mizar-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -67,12 +87,12 @@ Source: "..\COPYING"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0
-Name: "{group}\Uninstall Mizar"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallMizar}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "Registering Windows Explorer Preview Pane and file associations..."; Flags: runhidden waituntilterminated; Tasks: shellintegration
-Filename: "{app}\mizar-gui.exe"; Description: "Launch Mizar"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "{cm:StatusRegisteringShell}"; Flags: runhidden waituntilterminated; Tasks: shellintegration
+Filename: "{app}\mizar-gui.exe"; Description: "{cm:LaunchMizar}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "MizarUnregisterShell"; Flags: runhidden waituntilterminated

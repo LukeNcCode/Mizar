@@ -24,7 +24,7 @@ Enabling **High-Security Argon2id (256 MiB RAM)** slightly increases unlock time
 
 ## Zip-Bomb & Malformed Archive Protection
 
-When opening or extracting untrusted archives (`.zip`, `.7z`, `.tar`, `.tar.gz`, and native Mizar formats), Mizar enforces multiple safeguards and displays a prominent alert modal while cleaning up partial files on abort:
+When opening or extracting untrusted archives (`.zip`, `.7z`, `.rar`, `.tar`, `.tar.gz`, and native Mizar formats), Mizar enforces multiple safeguards, automatically rolls back any newly created files and folders on abort, and displays a prominent alert modal:
 
 1. **Declared Size & Ratio Caps**: Rejects archives exceeding `100 GiB` total output or `1000x` expansion ratio by default.
 2. **Streaming Byte Caps**: Even when headers omit uncompressed sizes (such as GZIP/TAR streams), streaming decompression enforces a real-time byte cap derived from archive size and safety ratio.

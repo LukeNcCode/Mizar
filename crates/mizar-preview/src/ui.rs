@@ -62,6 +62,75 @@ const IDC_PREVIEW_EDIT: isize = 111;
 
 const EM_LINESCROLL: u32 = 0x00B6;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewLang {
+    ZhCn,
+    ZhTw,
+    En,
+    Ja,
+}
+
+impl PreviewLang {
+    fn detect() -> Self {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let p = PathBuf::from(appdata).join("Mizar").join("window_state.json");
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Some(pos) = raw.find("\"lang\"") {
+                    let rest = &raw[pos + 6..];
+                    if let Some(colon) = rest.find(':') {
+                        let after = rest[colon + 1..].trim_start();
+                        if let Some(stripped) = after.strip_prefix('"') {
+                            if let Some(end) = stripped.find('"') {
+                                let code = stripped[..end].to_ascii_lowercase();
+                                if code.starts_with("zh-tw")
+                                    || code.starts_with("zh-hk")
+                                    || code.starts_with("zh-mo")
+                                    || code.starts_with("zh-hant")
+                                {
+                                    return Self::ZhTw;
+                                } else if code.starts_with("zh") {
+                                    return Self::ZhCn;
+                                } else if code.starts_with("ja") {
+                                    return Self::Ja;
+                                } else if !code.is_empty() {
+                                    return Self::En;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        let primary = lang_id & 0x03ff;
+        let sub = (lang_id >> 10) & 0x3f;
+        match primary {
+            0x04 => {
+                if matches!(sub, 0x01 | 0x03 | 0x05) {
+                    Self::ZhTw
+                } else {
+                    Self::ZhCn
+                }
+            }
+            0x11 => Self::Ja,
+            _ => Self::En,
+        }
+    }
+
+    fn tr<'a>(self, zh_cn: &'a str, zh_tw: &'a str, en: &'a str, ja: &'a str) -> &'a str {
+        match self {
+            Self::ZhCn => zh_cn,
+            Self::ZhTw => zh_tw,
+            Self::En => en,
+            Self::Ja => ja,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ThemeColors {
     dark: bool,
@@ -207,6 +276,7 @@ struct PreviewUiState {
 
     font_ui: HFONT,
     font_mono: HFONT,
+    lang: PreviewLang,
     theme: ThemeColors,
     brush_host: HBRUSH,
     brush_surface: HBRUSH,
@@ -338,7 +408,12 @@ pub unsafe fn create_preview_window(
     };
     let dpi_scale = dpi_y as f32 / 96.0;
 
-    let font_ui = create_dpi_font("Microsoft YaHei UI", 9, dpi_y);
+    let lang = PreviewLang::detect();
+    let font_ui = create_dpi_font(
+        lang.tr("Microsoft YaHei UI", "Microsoft JhengHei UI", "Segoe UI", "Yu Gothic UI"),
+        9,
+        dpi_y,
+    );
     let font_mono = create_dpi_font("Consolas", 9, dpi_y);
     let theme = ThemeColors::detect();
     let brush_host = CreateSolidBrush(COLORREF(theme.bg_host));
@@ -412,7 +487,7 @@ pub unsafe fn create_preview_window(
     )?;
     let hwnd_pw_btn = mk_child(
         PCWSTR(button_cls.as_ptr()),
-        "解锁",
+        lang.tr("解锁", "解鎖", "Unlock", "解除"),
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         IDC_PW_BTN,
     )?;
@@ -423,14 +498,24 @@ pub unsafe fn create_preview_window(
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         IDC_SEARCH_EDIT,
     )?;
-    let cue = to_wide("搜索正文内容（回车搜索）...");
+    let cue = to_wide(lang.tr(
+        "搜索正文内容（回车搜索）...",
+        "搜尋內文（Enter 搜尋）...",
+        "Search contents (Enter)...",
+        "内容を検索 (Enter)...",
+    ));
     SendMessageW(
         hwnd_search_edit,
         EM_SETCUEBANNER,
         WPARAM(1),
         LPARAM(cue.as_ptr() as isize),
     );
-    let pw_cue = to_wide("输入密码解锁（回车确认）...");
+    let pw_cue = to_wide(lang.tr(
+        "输入密码解锁（回车确认）...",
+        "輸入密碼解鎖（Enter 確認）...",
+        "Enter password to unlock...",
+        "パスワードを入力して解除...",
+    ));
     SendMessageW(
         hwnd_pw_edit,
         EM_SETCUEBANNER,
@@ -440,19 +525,19 @@ pub unsafe fn create_preview_window(
 
     let hwnd_regex_chk = mk_child(
         PCWSTR(button_cls.as_ptr()),
-        "正则",
+        lang.tr("正则", "正規", "Regex", "正規"),
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
         IDC_REGEX_CHK,
     )?;
     let hwnd_search_btn = mk_child(
         PCWSTR(button_cls.as_ptr()),
-        "搜索",
+        lang.tr("搜索", "搜尋", "Search", "検索"),
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         IDC_SEARCH_BTN,
     )?;
     let hwnd_clear_btn = mk_child(
         PCWSTR(button_cls.as_ptr()),
-        "清除",
+        lang.tr("清除", "清除", "Clear", "クリア"),
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         IDC_CLEAR_BTN,
     )?;
@@ -547,6 +632,7 @@ pub unsafe fn create_preview_window(
         hwnd_preview,
         font_ui,
         font_mono,
+        lang,
         theme,
         brush_host,
         brush_surface,
@@ -934,18 +1020,35 @@ impl PreviewUiState {
                 self.needs_password = true;
                 self.show_preview_box = false;
                 self.clear_listview();
-                self.set_status("隐身加密压缩包，输入密码后查看", false);
+                self.set_status(
+                    self.lang.tr(
+                        "隐身加密压缩包，输入密码后查看",
+                        "全加密壓縮包，輸入密碼後檢視",
+                        "Encrypted archive. Enter password to view.",
+                        "暗号化アーカイブです。パスワードを入力してください。",
+                    ),
+                    false,
+                );
             }
             Err(MizarError::Crypto(_)) => {
                 self.needs_password = true;
-                self.set_status("密码错误，请重新输入", true);
+                self.set_status(
+                    self.lang.tr(
+                        "密码错误，请重新输入",
+                        "密碼錯誤，請重新輸入",
+                        "Incorrect password. Try again.",
+                        "パスワードが正しくありません。",
+                    ),
+                    true,
+                );
             }
             Err(e) => {
                 self.archive = None;
                 self.needs_password = false;
                 self.show_preview_box = false;
                 self.clear_listview();
-                self.set_status(&format!("无法读取压缩包：{e}"), true);
+                let prefix = self.lang.tr("无法读取压缩包：", "無法讀取壓縮包：", "Failed to read archive: ", "アーカイブ読み込みエラー: ");
+                self.set_status(&format!("{prefix}{e}"), true);
             }
         }
         self.update_control_visibility();
@@ -955,10 +1058,16 @@ impl PreviewUiState {
     fn handle_unlock(&mut self) {
         let pw = Zeroizing::new(get_text(self.hwnd_pw_edit));
         if pw.is_empty() {
-            self.set_status("请输入密码", true);
+            self.set_status(
+                self.lang.tr("请输入密码", "請輸入密碼", "Enter a password", "パスワードを入力してください"),
+                true,
+            );
             return;
         }
-        self.set_status("正在验证密码...", false);
+        self.set_status(
+            self.lang.tr("正在验证密码...", "正在驗證密碼...", "Verifying password...", "パスワードを確認中..."),
+            false,
+        );
         self.try_open_archive(Some(pw.as_str()), false);
         if !self.needs_password {
             set_text(self.hwnd_pw_edit, "");
@@ -970,7 +1079,10 @@ impl PreviewUiState {
             return;
         };
         if self.needs_password {
-            self.set_status("请先解锁后再搜索", true);
+            self.set_status(
+                self.lang.tr("请先解锁后再搜索", "請先解鎖後再搜尋", "Unlock archive before searching", "検索前にロック解除してください"),
+                true,
+            );
             return;
         }
         let query = get_text(self.hwnd_search_edit);
@@ -990,22 +1102,44 @@ impl PreviewUiState {
         match arc.search(query, &opts) {
             Ok(report) => {
                 let ms = report.elapsed_us as f64 / 1000.0;
-                self.set_status(
-                    &format!(
+                let msg = match self.lang {
+                    PreviewLang::ZhCn => format!(
                         "命中 {} 处 · 扫描 {}/{} 块 · {:.2} ms",
                         report.hits.len(),
                         report.candidate_chunks,
                         report.total_chunks,
                         ms
                     ),
-                    false,
-                );
+                    PreviewLang::ZhTw => format!(
+                        "找到 {} 處 · 掃描 {}/{} 塊 · {:.2} ms",
+                        report.hits.len(),
+                        report.candidate_chunks,
+                        report.total_chunks,
+                        ms
+                    ),
+                    PreviewLang::En => format!(
+                        "{} matches · {}/{} chunks · {:.2} ms",
+                        report.hits.len(),
+                        report.candidate_chunks,
+                        report.total_chunks,
+                        ms
+                    ),
+                    PreviewLang::Ja => format!(
+                        "{} 件一致 · {}/{} チャンク · {:.2} ms",
+                        report.hits.len(),
+                        report.candidate_chunks,
+                        report.total_chunks,
+                        ms
+                    ),
+                };
+                self.set_status(&msg, false);
                 self.populate_search_results(report.hits);
                 self.update_control_visibility();
                 self.layout();
             }
             Err(e) => {
-                self.set_status(&format!("搜索失败：{e}"), true);
+                let prefix = self.lang.tr("搜索失败：", "搜尋失敗：", "Search failed: ", "検索エラー: ");
+                self.set_status(&format!("{prefix}{e}"), true);
             }
         }
     }
@@ -1105,9 +1239,9 @@ impl PreviewUiState {
         self.clear_listview();
         self.showing_search = false;
         self.set_columns(&[
-            ("文件路径", 260, LVCFMT_LEFT.0),
-            ("大小", 78, LVCFMT_RIGHT.0),
-            ("类型", 52, LVCFMT_LEFT.0),
+            (self.lang.tr("文件路径", "檔案路徑", "Path", "パス"), 260, LVCFMT_LEFT.0),
+            (self.lang.tr("大小", "大小", "Size", "サイズ"), 78, LVCFMT_RIGHT.0),
+            (self.lang.tr("类型", "類型", "Type", "種類"), 52, LVCFMT_LEFT.0),
         ]);
 
         let Some(ref arc) = self.archive else {
@@ -1130,7 +1264,7 @@ impl PreviewUiState {
         let mut paths = Vec::with_capacity(cap);
         for (i, entry) in files.iter().take(cap).enumerate() {
             let size_s = format_bytes(entry.size);
-            let kind = preview_file_type_label(&entry.path, entry.is_text);
+            let kind = preview_file_type_label(&entry.path, entry.is_text, self.lang);
             self.insert_row(i as i32, &entry.path, &size_s, kind);
             paths.push(entry.path.clone());
         }
@@ -1140,14 +1274,18 @@ impl PreviewUiState {
         }
         self.displayed_files = paths;
         let lock_hint = if self.needs_password {
-            " · 已加密".to_string()
+            self.lang.tr(" · 已加密", " · 已加密", " · Encrypted", " · 暗号化").to_string()
         } else if let Some(scope) = arc.access_scope() {
-            format!(" · 钥匙:{}", scope.label)
+            format!(
+                "{}{}",
+                self.lang.tr(" · 钥匙:", " · 金鑰:", " · Key: ", " · キー: "),
+                scope.label
+            )
         } else {
             String::new()
         };
-        self.set_status(
-            &format!(
+        let summary = match self.lang {
+            PreviewLang::ZhCn => format!(
                 "{} 个文件 · {} → {} ({:.1}%){}",
                 files.len(),
                 format_bytes(raw_total),
@@ -1155,8 +1293,32 @@ impl PreviewUiState {
                 ratio,
                 lock_hint
             ),
-            false,
-        );
+            PreviewLang::ZhTw => format!(
+                "{} 個檔案 · {} → {} ({:.1}%){}",
+                files.len(),
+                format_bytes(raw_total),
+                format_bytes(arc.archive_size()),
+                ratio,
+                lock_hint
+            ),
+            PreviewLang::En => format!(
+                "{} files · {} → {} ({:.1}%){}",
+                files.len(),
+                format_bytes(raw_total),
+                format_bytes(arc.archive_size()),
+                ratio,
+                lock_hint
+            ),
+            PreviewLang::Ja => format!(
+                "{} ファイル · {} → {} ({:.1}%){}",
+                files.len(),
+                format_bytes(raw_total),
+                format_bytes(arc.archive_size()),
+                ratio,
+                lock_hint
+            ),
+        };
+        self.set_status(&summary, false);
     }
 
     fn populate_search_results(&mut self, hits: Vec<SearchHit>) {
@@ -1166,9 +1328,9 @@ impl PreviewUiState {
         self.clear_listview();
         self.showing_search = true;
         self.set_columns(&[
-            ("文件", 150, LVCFMT_LEFT.0),
-            ("行号", 50, LVCFMT_RIGHT.0),
-            ("内容", 220, LVCFMT_LEFT.0),
+            (self.lang.tr("文件", "檔案", "File", "ファイル"), 150, LVCFMT_LEFT.0),
+            (self.lang.tr("行号", "行號", "Line", "行"), 50, LVCFMT_RIGHT.0),
+            (self.lang.tr("内容", "內容", "Match", "一致行"), 220, LVCFMT_LEFT.0),
         ]);
         unsafe {
             SendMessageW(self.hwnd_list, LVM_SETITEMCOUNT, WPARAM(hits.len()), LPARAM(0));
@@ -1290,10 +1452,13 @@ impl PreviewUiState {
                 if is_native_office_or_pdf(&hit.path) {
                     self.show_preview_box = false;
                     let name = hit.path.rsplit('/').next().unwrap_or(&hit.path);
-                    self.set_status(
-                        &format!("「{name}」需用本机软件打开：请双击左侧压缩包进入 Mizar 主窗口"),
-                        false,
-                    );
+                    let msg = match self.lang {
+                        PreviewLang::ZhCn => format!("「{name}」需用本机软件打开：请双击左侧压缩包进入 Mizar 主窗口"),
+                        PreviewLang::ZhTw => format!("「{name}」需用本機軟體開啟：請雙擊左側壓縮包進入 Mizar 主視窗"),
+                        PreviewLang::En => format!("Double-click the archive to open \"{name}\" in Mizar"),
+                        PreviewLang::Ja => format!("「{name}」を開くにはアーカイブをダブルクリックして Mizar を起動してください"),
+                    };
+                    self.set_status(&msg, false);
                 } else {
                     self.show_preview_box = true;
                     self.load_text_preview(&hit.path, Some(hit.line_number));
@@ -1316,25 +1481,34 @@ impl PreviewUiState {
             } else if is_image_file(&path) {
                 if self.load_image_preview(&path) {
                     self.show_preview_box = true;
-                    self.set_status(
-                        &format!("内存无痕预览「{name}」· 用本机软件打开请双击左侧压缩包进 Mizar"),
-                        false,
-                    );
+                    let msg = match self.lang {
+                        PreviewLang::ZhCn => format!("内存预览「{name}」· 用本机软件打开请双击左侧压缩包进 Mizar"),
+                        PreviewLang::ZhTw => format!("記憶體預覽「{name}」· 用本機軟體開啟請雙擊左側壓縮包進 Mizar"),
+                        PreviewLang::En => format!("Previewing \"{name}\" in RAM · double-click archive to open in Mizar"),
+                        PreviewLang::Ja => format!("「{name}」をメモリ上でプレビュー中 · 開くには Mizar を起動してください"),
+                    };
+                    self.set_status(&msg, false);
                 } else {
                     self.preview_image = None;
                     self.show_preview_box = false;
-                    self.set_status(
-                        &format!("用本机软件查看「{name}」：请双击左侧压缩包进入 Mizar 主窗口"),
-                        false,
-                    );
+                    let msg = match self.lang {
+                        PreviewLang::ZhCn => format!("用本机软件查看「{name}」：请双击左侧压缩包进入 Mizar 主窗口"),
+                        PreviewLang::ZhTw => format!("用本機軟體檢視「{name}」：請雙擊左側壓縮包進入 Mizar 主視窗"),
+                        PreviewLang::En => format!("Double-click the archive to view \"{name}\" in Mizar"),
+                        PreviewLang::Ja => format!("「{name}」を表示するにはアーカイブをダブルクリックして Mizar を開いてください"),
+                    };
+                    self.set_status(&msg, false);
                 }
             } else if is_native_office_or_pdf(&path) {
                 self.preview_image = None;
                 self.show_preview_box = false;
-                self.set_status(
-                    &format!("「{name}」支持免解压搜正文 · 用本机软件打开请双击左侧压缩包进 Mizar"),
-                    false,
-                );
+                let msg = match self.lang {
+                    PreviewLang::ZhCn => format!("「{name}」支持免解压搜正文 · 用本机软件打开请双击左侧压缩包进 Mizar"),
+                    PreviewLang::ZhTw => format!("「{name}」支援免解壓搜內文 · 用本機軟體開啟請雙擊左側壓縮包進 Mizar"),
+                    PreviewLang::En => format!("\"{name}\" is text-searchable · double-click archive to open in Mizar"),
+                    PreviewLang::Ja => format!("「{name}」は本文検索に対応 · 開くには Mizar を起動してください"),
+                };
+                self.set_status(&msg, false);
             } else {
                 self.preview_image = None;
                 self.show_preview_box = false;
@@ -1349,7 +1523,15 @@ impl PreviewUiState {
 
     fn handle_row_activated(&mut self, row: usize) {
         if self.needs_password {
-            self.set_status("请先输入密码解锁后再浏览", true);
+            self.set_status(
+                self.lang.tr(
+                    "请先输入密码解锁后再浏览",
+                    "請先輸入密碼解鎖後再瀏覽",
+                    "Enter password to unlock first",
+                    "先にパスワードを入力して解除してください",
+                ),
+                true,
+            );
             return;
         }
         let path = if self.showing_search {
@@ -1364,12 +1546,13 @@ impl PreviewUiState {
         // Windows Explorer hosts preview panes inside Low-IL prevhost.exe (read-only sandbox),
         // where spawned desktop apps like Word/Excel cannot write temp/working files.
         // Keep the preview pane 100% zero-disk read-only and guide the user to Mizar GUI.
-        self.set_status(
-            &format!(
-                "预览窗格为只读沙箱：请双击左侧压缩包进入 Mizar 主窗口，再双击打开「{name}」"
-            ),
-            false,
-        );
+        let msg = match self.lang {
+            PreviewLang::ZhCn => format!("预览窗格为只读沙箱：请双击左侧压缩包进入 Mizar 主窗口，再双击打开「{name}」"),
+            PreviewLang::ZhTw => format!("預覽窗格為唯讀沙箱：請雙擊左側壓縮包進入 Mizar 主視窗，再雙擊開啟「{name}」"),
+            PreviewLang::En => format!("Preview pane is read-only: double-click the archive to open \"{name}\" in Mizar"),
+            PreviewLang::Ja => format!("プレビューは読み取り専用です。アーカイブをダブルクリックして Mizar から「{name}」を開いてください"),
+        };
+        self.set_status(&msg, false);
     }
 
     fn load_text_preview(&self, archive_path: &str, highlight_line: Option<usize>) {
@@ -1387,10 +1570,13 @@ impl PreviewUiState {
                     out.push_str(&format!("{marker}{ln:>4} | {line}\r\n"));
                 }
                 if total_sz > bytes.len() as u64 {
-                    out.push_str(&format!(
-                        "\r\n... [仅按需预览前 128 KiB / 完整大小 {}]",
-                        format_bytes(total_sz)
-                    ));
+                    let trunc = match self.lang {
+                        PreviewLang::ZhCn => format!("\r\n... [仅预览前 128 KiB / 完整大小 {}]", format_bytes(total_sz)),
+                        PreviewLang::ZhTw => format!("\r\n... [僅預覽前 128 KiB / 完整大小 {}]", format_bytes(total_sz)),
+                        PreviewLang::En => format!("\r\n... [previewing first 128 KiB / total {}]", format_bytes(total_sz)),
+                        PreviewLang::Ja => format!("\r\n... [先頭 128 KiB のみ表示 / 合計 {}]", format_bytes(total_sz)),
+                    };
+                    out.push_str(&trunc);
                 }
                 set_text(self.hwnd_preview, &out);
                 if let Some(ln) = highlight_line {
@@ -1401,7 +1587,8 @@ impl PreviewUiState {
                 }
             }
             Err(e) => {
-                set_text(self.hwnd_preview, &format!("预览失败：{e}"));
+                let prefix = self.lang.tr("预览失败：", "預覽失敗：", "Preview failed: ", "プレビュー失敗: ");
+                set_text(self.hwnd_preview, &format!("{prefix}{e}"));
             }
         }
     }
@@ -1533,7 +1720,7 @@ impl PreviewUiState {
     }
 }
 
-fn preview_file_type_label(path: &str, is_text: bool) -> &'static str {
+fn preview_file_type_label(path: &str, is_text: bool, lang: PreviewLang) -> &'static str {
     if let Some(kind) = detect_rich_doc(path) {
         return match kind {
             RichDocKind::WordDocx => "Word",
@@ -1548,16 +1735,16 @@ fn preview_file_type_label(path: &str, is_text: bool) -> &'static str {
             "doc" | "wps" | "rtf" | "odt" => "Word",
             "xls" | "et" | "ods" => "Excel",
             "ppt" | "dps" | "odp" => "PPT",
-            _ => "文档",
+            _ => lang.tr("文档", "文件", "Doc", "文書"),
         };
     }
     if is_image_file(path) {
-        return "图片";
+        return lang.tr("图片", "圖片", "Image", "画像");
     }
     if is_text {
-        "文本"
+        lang.tr("文本", "文字", "Text", "テキスト")
     } else {
-        "二进制"
+        lang.tr("二进制", "二進位", "Binary", "バイナリ")
     }
 }
 

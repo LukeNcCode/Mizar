@@ -1,12 +1,13 @@
 # Mizar
 
 [![Release](https://img.shields.io/github/v/release/LukeNcCode/Mizar)](https://github.com/LukeNcCode/Mizar/releases/latest)
+[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-0f4c81.svg)](https://lukenccode.github.io/Mizar/en/)
 [![License: LGPL-3.0](https://img.shields.io/badge/License-LGPL--3.0-blue.svg)](LICENSE)
 [![Format](https://img.shields.io/badge/Format-MZAR%20v1.1-lightgrey.svg)](docs/SPEC.md)
 
-[简体中文](README.md) | English
+[简体中文](README.md) | English | [Documentation](https://lukenccode.github.io/Mizar/en/)
 
-Mizar is an archive and compression tool written in Rust, with a CLI for Windows, Linux, and macOS plus a Windows desktop UI and Explorer integration. Alongside standard `.zip`, `.7z`, `.tar`, and `.tar.gz` archives, it implements an open archive format (`MZAR v1.1`, extensions `.mzf` / `.mzb` / `.mzx`) supporting zero-extract full-text search, HTTP `Range` remote access, per-directory multi-key encryption, append-only snapshots, and driver-free Windows read-only drive mounting.
+Mizar is an archive and compression tool written in Rust, providing a cross-platform desktop UI and CLI for Windows, macOS, and Linux, plus native Explorer Preview Pane, context menus, and read-only virtual drive mounting on Windows. Alongside standard `.zip`, `.7z`, `.rar` (read/extract), `.tar`, and `.tar.gz` archives, it implements an open archive format (`MZAR v1.1`, extensions `.mzf` / `.mzb` / `.mzx`) supporting zero-extract full-text search, HTTP `Range` remote access, per-directory multi-key encryption, and append-only snapshots.
 
 ![Mizar desktop interface](assets/demo/home-light.png)
 
@@ -28,7 +29,7 @@ Archives are identified by header magic bytes; extensions select the compression
 - **Windows read-only virtual drive**: Uses Windows 10/11's native Cloud Files API (`cldapi.dll`) with no administrator rights or third-party kernel drivers (no Dokany/WinFsp). Mounts local, split, encrypted, or remote archives as a read-only drive letter, decrypting requested chunks in RAM and unmounting automatically on close.
 - **Streaming I/O & split volumes**: Disk-to-disk bounded-memory streaming for packing, `.7z` writing, and 256 MiB windowed extraction. Split volumes default to `*.part001.<ext>` (with `.001` compatibility) and can be browsed, searched, extracted, or mounted directly without merging.
 - **Append-only snapshots**: Append new files at EOF (`append`), remove entries reversibly (`remove`), inspect revisions (`history` / `diff`), and reclaim deleted space (`compact`).
-- **Legacy formats & Explorer integration**: Browse, extract, pack, and stream-convert `.zip`, `.7z`, `.tar`, and `.tar.gz`. On Windows, per-user (`HKCU`) registration adds context menus, tier icons, and the Explorer Preview Pane (`Alt+P`, `mizar_preview.dll`) without admin privileges.
+- **Legacy formats, drag-out & Explorer integration**: Browse, extract, and stream-convert `.zip`, `.7z`, `.rar`, `.tar`, and `.tar.gz` (plus pack `.zip`, `.7z`, `.tar`, `.tar.gz`). Drag files or folders straight out of the desktop file table to Desktop or Explorer. On Windows, per-user (`HKCU`) registration adds context menus with a compact progress window, tier icons, and the Explorer Preview Pane (`Alt+P`, `mizar_preview.dll`) without admin privileges.
 - **Localization**: Built-in English, Simplified Chinese, Traditional Chinese, and Japanese, with external JSON locale loading ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
 
 ## Demos
@@ -57,9 +58,12 @@ Download release builds from [GitHub Releases](https://github.com/LukeNcCode/Miz
 
 - `Mizar-v*-windows-x86_64-setup.exe`: Per-user Windows installer with optional Explorer context menu, Preview Pane, file icons, and CLI `PATH`.
 - `Mizar-v*-windows-x86_64.zip`: Portable Windows archive. Run `mizar-gui.exe` and toggle Explorer integration from the bottom of the right sidebar if needed.
-- `mizar-v*-linux-x86_64.tar.gz` / `mizar-v*-macos-aarch64.tar.gz`: Standalone CLI binaries for Linux and macOS.
+- `Mizar-v*-macos-universal.dmg`: macOS desktop app (Universal binary for Apple Silicon & Intel).
+- `Mizar-v*-linux-x86_64.deb` / `Mizar-v*-linux-x86_64.AppImage`: Linux x86_64 desktop app (Debian/Ubuntu package and portable AppImage).
+- `mizar-v*-linux-x86_64.tar.gz`: Statically linked Linux x86_64 CLI binary (`musl` + `rustls`, no system glibc or OpenSSL dependency).
+- `mizar-v*-macos-aarch64.tar.gz`: Standalone macOS Apple Silicon CLI binary.
 
-Release binaries are currently unsigned, so Windows SmartScreen may warn on first launch. Verify downloads against the published `.sha256` files or build from source.
+Release binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may warn on first launch. Verify downloads against the published `.sha256` files or build from source.
 
 ## CLI Usage
 
@@ -148,6 +152,7 @@ crates/
 
 ## Documentation & License
 
+- Online documentation (English / 中文): [lukenccode.github.io/Mizar/en/](https://lukenccode.github.io/Mizar/en/)
 - Format specification: [docs/SPEC.md](docs/SPEC.md)
 - Security: [SECURITY.md](SECURITY.md)
 - Localization: [docs/LOCALIZATION.md](docs/LOCALIZATION.md)

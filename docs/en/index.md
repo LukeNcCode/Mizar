@@ -1,6 +1,6 @@
 # Mizar Documentation
 
-Mizar is a desktop and CLI archive manager supporting native `.mzf / .mzb / .mzx` formats as well as `.zip / .7z / .tar / .tar.gz`.
+Mizar is a desktop and CLI archive manager supporting native `.mzf / .mzb / .mzx` formats as well as `.zip / .7z / .rar / .tar / .tar.gz`.
 
 ## Contents
 

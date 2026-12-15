@@ -238,16 +238,20 @@ impl HttpArchiveReader {
             }
         }
 
-        let tls = native_tls::TlsConnector::new()
-            .map_err(|e| MizarError::InvalidInput(format!("初始化 TLS 引擎失败：{e}")))?;
         let timeout = Duration::from_secs(opts.timeout_secs.max(5));
         let mut builder = ureq::AgentBuilder::new()
-            .tls_connector(Arc::new(tls))
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(timeout)
             .timeout_write(timeout)
             .redirects(0)
-            .user_agent("Mizar/0.2.0");
+            .user_agent("Mizar/0.2.3");
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let tls = native_tls::TlsConnector::new()
+                .map_err(|e| MizarError::InvalidInput(format!("初始化 TLS 引擎失败：{e}")))?;
+            builder = builder.tls_connector(Arc::new(tls));
+        }
 
         if let Some(proxy_str) = resolve_proxy_url(&parsed, opts.proxy.as_deref()) {
             let proxy = ureq::Proxy::new(&proxy_str)

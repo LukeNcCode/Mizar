@@ -25,11 +25,18 @@ zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
 sevenz-rust.workspace = true
+unrar-rs.workspace = true
 lopdf.workspace = true
 ureq = { workspace = true, optional = true }
-native-tls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+ureq = { workspace = true, optional = true, features = ["native-tls"] }
+native-tls = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ureq = { workspace = true, optional = true, features = ["tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = { workspace = true, optional = true }

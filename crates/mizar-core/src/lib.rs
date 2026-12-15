@@ -341,6 +341,86 @@ impl<'a> ProgressThrottle<'a> {
     }
 }
 
+/// Tracks newly created files and directories during extraction and automatically
+/// removes all of them on drop unless [`commit`](Self::commit) is called.
+/// Never removes files or directories that already existed before extraction started.
+pub(crate) struct ExtractRollbackGuard {
+    inner: Mutex<ExtractRollbackInner>,
+}
+
+struct ExtractRollbackInner {
+    committed: bool,
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    seen_dirs: HashSet<PathBuf>,
+}
+
+impl ExtractRollbackGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(ExtractRollbackInner {
+                committed: false,
+                created_files: Vec::new(),
+                created_dirs: Vec::new(),
+                seen_dirs: HashSet::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() || p.exists() {
+                break;
+            }
+            missing.push(p.to_path_buf());
+            cur = p.parent();
+        }
+        missing.reverse(); // shallowest -> deepest
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for d in &missing {
+                if g.seen_dirs.insert(d.clone()) {
+                    g.created_dirs.push(d.clone());
+                }
+            }
+        }
+        fs::create_dir_all(dir)
+    }
+
+    pub(crate) fn track_file_if_new(&self, path: &Path) {
+        if !path.exists() {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.created_files.push(path.to_path_buf());
+        }
+    }
+
+    pub(crate) fn commit(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.committed = true;
+    }
+}
+
+impl Drop for ExtractRollbackGuard {
+    fn drop(&mut self) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.committed {
+            return;
+        }
+        for f in g.created_files.iter().rev() {
+            let _ = fs::remove_file(f);
+        }
+        // Remove deepest newly created directories first; `remove_dir` only removes empty dirs.
+        for d in g.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
 /// Transfer & caching statistics for remote HTTP/WebDAV Range archives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemoteStats {
@@ -3846,7 +3926,8 @@ impl MizarArchive {
             }
         }
 
-        fs::create_dir_all(dest_dir)?;
+        let rollback = ExtractRollbackGuard::new();
+        rollback.create_dir_all(dest_dir)?;
 
         // Pre-validate every output path against Zip Slip, symlink/junction escapes,
         // in-archive duplicate / case-colliding targets (parallel write race guard), & overwrite policy
@@ -3903,8 +3984,9 @@ impl MizarArchive {
                 let dest_path = &target_paths[idx];
                 verify_no_symlink_escape(dest_dir, dest_path).map_err(FormatError::from)?;
                 if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
+                    rollback.create_dir_all(parent)?;
                 }
+                rollback.track_file_if_new(dest_path);
                 let write_res = (|| -> Result<u64, MizarError> {
                     let mut out_file = BufWriter::with_capacity(4 * 1024 * 1024, File::create(dest_path)?);
                     let mut hasher = blake3::Hasher::new();
@@ -4065,9 +4147,10 @@ impl MizarArchive {
                 verify_no_symlink_escape(dest_dir, dest_path).map_err(FormatError::from)?;
                 if let Some(parent) = dest_path.parent() {
                     if created_parents.insert(parent) {
-                        fs::create_dir_all(parent)?;
+                        rollback.create_dir_all(parent)?;
                     }
                 }
+                rollback.track_file_if_new(dest_path);
             }
 
             // Write and BLAKE3-verify all files in this batch IN PARALLEL across CPU cores, then drop `decoded_map`!
@@ -4218,6 +4301,7 @@ impl MizarArchive {
             bytes_written += batch_sum;
         }
 
+        rollback.commit();
         emitter.emit(true, "解压完成", 1.0, bytes_written, declared_total, "完成");
         Ok(ExtractStats {
             files_extracted: entries.len(),

@@ -9,13 +9,27 @@ pub const IID_IPREVIEWHANDLER_STR: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f
 /// Legacy unified ProgID (kept for clean unregistration of older installs).
 pub const PROGID_MIZAR_ARCHIVE: &str = "Mizar.Archive";
 /// Per-tier ProgIDs: (extension, ProgID, Explorer display description, icon index inside mizar-gui.exe).
+/// All three extensions share the main Mizar application icon (index 0) since the file extension already distinguishes format.
 pub const MIZAR_TIER_TYPES: [(&str, &str, &str, u32); 3] = [
-    (".mzf", "Mizar.Archive.mzf", "Mizar 极速压缩包 (.mzf)", 1),
-    (".mzb", "Mizar.Archive.mzb", "Mizar 均衡压缩包 (.mzb)", 2),
-    (".mzx", "Mizar.Archive.mzx", "Mizar 极限压缩包 (.mzx)", 3),
+    (".mzf", "Mizar.Archive.mzf", "Mizar 快速压缩包 (.mzf)", 0),
+    (".mzb", "Mizar.Archive.mzb", "Mizar 均衡压缩包 (.mzb)", 0),
+    (".mzx", "Mizar.Archive.mzx", "Mizar 高压缩包 (.mzx)", 0),
 ];
 pub const MIZAR_EXTENSIONS: [&str; 3] = [".mzf", ".mzb", ".mzx"];
-pub const LEGACY_EXTENSIONS: [&str; 5] = [".zip", ".7z", ".tar", ".gz", ".tgz"];
+pub const LEGACY_EXTENSIONS: [&str; 6] = [".zip", ".7z", ".rar", ".tar", ".gz", ".tgz"];
+
+/// Windows Shell AQS `AppliesTo` expression for `*\shell\MizarPack`.
+/// Hides "用 Mizar 压缩" when right-clicking archive files that already have
+/// dedicated Mizar extract / convert context menus, while keeping it visible for
+/// regular files (including extensionless files) and folders.
+pub fn pack_menu_applies_to_aqs() -> String {
+    MIZAR_EXTENSIONS
+        .iter()
+        .chain(LEGACY_EXTENSIONS.iter())
+        .map(|ext| format!("NOT System.FileExtension:=\"{ext}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
 
 #[cfg(windows)]
 pub mod win {
@@ -242,7 +256,7 @@ pub mod win {
             "Mizar Archive Preview Handler",
         )?;
 
-        // 3. Register per-tier ProgIDs + distinct embedded file icons + ShellEx preview handler for `.mzf`, `.mzb`, `.mzx`
+        // 3. Register per-tier ProgIDs + unified Mizar app icon (index 0) + ShellEx preview handler for `.mzf`, `.mzb`, `.mzx`
         let gui_str_opt = gui_exe_path.and_then(|gui| {
             let abs_gui = std::fs::canonicalize(gui).unwrap_or_else(|_| gui.to_path_buf());
             let s = strip_verbatim_prefix(&abs_gui);
@@ -294,12 +308,16 @@ pub mod win {
         base_key: &str,
         title: &str,
         icon: &str,
+        applies_to: Option<&str>,
         items: &[(&str, &str, &str)],
     ) -> Result<(), String> {
         delete_hkcu_tree(base_key);
         set_hkcu_sz(base_key, Some("MUIVerb"), title)?;
         set_hkcu_sz(base_key, Some("Icon"), icon)?;
         set_hkcu_sz(base_key, Some("SubCommands"), "")?;
+        if let Some(filter) = applies_to {
+            set_hkcu_sz(base_key, Some("AppliesTo"), filter)?;
+        }
         for (id, label, cmd) in items {
             let item_key = format!("{base_key}\\shell\\{id}");
             set_hkcu_sz(&item_key, Some("MUIVerb"), label)?;
@@ -311,6 +329,7 @@ pub mod win {
 
     fn register_context_menus(gui_str: &str) -> Result<(), String> {
         let icon = format!("\"{gui_str}\",0");
+        let pack_to = format!("\"{gui_str}\" --pack-to \"%1\"");
         let pack_fast = format!("\"{gui_str}\" --quick-pack fast \"%1\"");
         let pack_bal = format!("\"{gui_str}\" --quick-pack balanced \"%1\"");
         let pack_ext = format!("\"{gui_str}\" --quick-pack extreme \"%1\"");
@@ -319,36 +338,50 @@ pub mod win {
         let pack_tgz = format!("\"{gui_str}\" --quick-pack-legacy targz \"%1\"");
         let pack_dlg = format!("\"{gui_str}\" --pack-dialog \"%1\"");
         let pack_items = [
-            ("01_fast", "压缩为极速档 (.mzf)", pack_fast.as_str()),
-            ("02_balanced", "压缩为均衡档 (.mzb · 推荐)", pack_bal.as_str()),
-            ("03_extreme", "压缩为极限档 (.mzx · 最小体积)", pack_ext.as_str()),
-            ("04_zip", "压缩为传统 ZIP (.zip)", pack_zip.as_str()),
-            ("05_7z", "压缩为传统 7z (.7z)", pack_7z.as_str()),
-            ("06_targz", "压缩为传统 TAR.GZ (.tar.gz)", pack_tgz.as_str()),
-            ("07_dialog", "添加到 Mizar 压缩包（加密 / 分权限 / 选项）...", pack_dlg.as_str()),
+            ("00_pack_to", "压缩到...", pack_to.as_str()),
+            ("01_fast", "压缩为 .mzf（最快）", pack_fast.as_str()),
+            ("02_balanced", "压缩为 .mzb（均衡）", pack_bal.as_str()),
+            ("03_extreme", "压缩为 .mzx（最小体积）", pack_ext.as_str()),
+            ("04_zip", "压缩为 .zip", pack_zip.as_str()),
+            ("05_7z", "压缩为 .7z", pack_7z.as_str()),
+            ("06_targz", "压缩为 .tar.gz", pack_tgz.as_str()),
+            ("07_dialog", "高级压缩选项（加密 / 分卷 / 多钥匙）...", pack_dlg.as_str()),
         ];
 
-        register_submenu("Software\\Classes\\*\\shell\\MizarPack", "用 Mizar 压缩", &icon, &pack_items)?;
+        let pack_applies_to = pack_menu_applies_to_aqs();
+        register_submenu(
+            "Software\\Classes\\*\\shell\\MizarPack",
+            "用 Mizar 压缩",
+            &icon,
+            Some(&pack_applies_to),
+            &pack_items,
+        )?;
         register_submenu(
             "Software\\Classes\\Directory\\shell\\MizarPack",
             "用 Mizar 压缩",
             &icon,
+            None,
             &pack_items,
         )?;
 
         let ext_here = format!("\"{gui_str}\" --quick-extract-here \"%1\"");
         let ext_dir = format!("\"{gui_str}\" --quick-extract-folder \"%1\"");
+        let ext_to = format!("\"{gui_str}\" --extract-to \"%1\"");
+        let conv_to = format!("\"{gui_str}\" --convert-to \"%1\"");
         let open_gui = format!("\"{gui_str}\" \"%1\"");
         let extract_items = [
             ("01_here", "解压到当前文件夹", ext_here.as_str()),
             ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
-            ("03_open", "用 Mizar 打开与免解压搜索", open_gui.as_str()),
+            ("03_extract_to", "解压到...", ext_to.as_str()),
+            ("04_convert_to", "转换格式...", conv_to.as_str()),
+            ("05_open", "用 Mizar 打开", open_gui.as_str()),
         ];
         for &(_, prog_id, _, _) in &MIZAR_TIER_TYPES {
             register_submenu(
                 &format!("Software\\Classes\\{prog_id}\\shell\\MizarExtract"),
-                "Mizar 解压",
+                "Mizar 解压 / 转换",
                 &icon,
+                None,
                 &extract_items,
             )?;
         }
@@ -358,15 +391,18 @@ pub mod win {
         let legacy_items = [
             ("01_here", "解压到当前文件夹", ext_here.as_str()),
             ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
-            ("03_open", "用 Mizar 打开浏览", open_gui.as_str()),
-            ("04_to_mzb", "转为 Mizar 均衡档 (.mzb · 带搜索)", conv_mzb.as_str()),
-            ("05_to_mzx", "转为 Mizar 极限档 (.mzx · 最小体积)", conv_mzx.as_str()),
+            ("03_extract_to", "解压到...", ext_to.as_str()),
+            ("04_convert_to", "转换格式...", conv_to.as_str()),
+            ("05_to_mzb", "转为 .mzb（均衡）", conv_mzb.as_str()),
+            ("06_to_mzx", "转为 .mzx（最小体积）", conv_mzx.as_str()),
+            ("07_open", "用 Mizar 打开", open_gui.as_str()),
         ];
         for ext in LEGACY_EXTENSIONS {
             register_submenu(
                 &format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\MizarLegacy"),
                 "Mizar 解压 / 转换",
                 &icon,
+                None,
                 &legacy_items,
             )?;
         }
@@ -428,6 +464,27 @@ pub mod win {
             stripped.to_string()
         } else {
             s.into_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_menu_applies_to_excludes_all_archive_extensions() {
+        let aqs = pack_menu_applies_to_aqs();
+        for ext in MIZAR_EXTENSIONS.iter().chain(LEGACY_EXTENSIONS.iter()) {
+            let clause = format!("NOT System.FileExtension:=\"{ext}\"");
+            assert!(aqs.contains(&clause), "missing AQS clause for {ext}: {aqs}");
+        }
+    }
+
+    #[test]
+    fn archive_file_types_reuse_main_app_icon() {
+        for &(ext, _, _, icon_idx) in &MIZAR_TIER_TYPES {
+            assert_eq!(icon_idx, 0, "{ext} should reuse main app icon index 0");
         }
     }
 }

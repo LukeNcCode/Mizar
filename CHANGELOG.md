@@ -2,6 +2,43 @@
 
 All notable changes to **Mizar** will be documented in this file.
 
+## [0.2.3] - 2026-12-15
+
+### Added
+- **Pure-Rust RAR4 / RAR5 Read, Extract & Convert (`mizar-core::legacy`, `mizar-cli`, `mizar-gui`, `mizar-preview`)**:
+  - Added read, in-RAM preview, selective/full extraction, and format conversion support for `.rar` archives (RAR4/RAR5, including encrypted archives) via `unrar-rs` with Zip-Slip, symlink/hardlink, and Zip-Bomb guards.
+- **Universal Format Conversion with Password Preservation (`mizar-core`, `mizar-gui`, `mizar-preview`)**:
+  - Added AES-256 encrypted `.zip` and `.7z` writing alongside WinZip AES / ZipCrypto decryption.
+  - Added **Convert Format...** (`转换格式...`) to both the Explorer context menu and the main window (toolbar, tools menu, and legacy inspector), supporting all-to-all conversion across `.mzf / .mzb / .mzx / .zip / .7z / .tar.gz` (and reading from `.rar`).
+  - Encrypted archives preserve their original password automatically across password-capable formats (`.mzf / .mzb / .mzx / .zip / .7z`) and warn before converting to plaintext `.tar.gz`.
+- **Compact Context-Menu Mini-UI & Custom Target Dialogs (`mizar-gui`, `mizar-preview`)**:
+  - Right-click quick actions now open in a compact progress dialog instead of launching the full main window.
+  - Added **Extract to...** (`解压到...`, with subfolder toggle and overwrite option) and **Compress to...** (`压缩到...`, with custom filename and format selector) to the Windows Explorer context menu.
+  - Added Windows Shell `AppliesTo` filtering so **Compress with Mizar** is hidden on existing archive files (`.mzf / .mzb / .mzx / .zip / .7z / .rar / .tar / .gz / .tgz`) while remaining available on normal files and folders.
+- **Desktop GUI Usability (`mizar-gui`)**:
+  - Added Windows OLE drag-out quick extraction from the file list directly onto Desktop or File Explorer.
+  - Added sortable file-table columns (Name / Size / Type) and full keyboard navigation (`Shift` range select, `Ctrl`/`Cmd+A` select all, `Space`, `Up`/`Down`, `Enter`).
+  - Added persistent window size, position, and maximized state across restarts (`window_state.json`).
+- **macOS & Linux Desktop GUI + Static Linux CLI (`mizar-gui`, `mizar-core`, CI/Release)**:
+  - Enabled Tauri 2 desktop bundles for macOS Universal (`.dmg`, arm64 + x86_64) and Linux x86_64 (`.deb` / `.AppImage`) with platform-adaptive UI, macOS `RunEvent::Opened` file-association handling, and native `Cmd` shortcuts.
+  - Switched Linux CLI release builds to fully static `x86_64-unknown-linux-musl` using `rustls` (zero OpenSSL/glibc runtime dependencies), verified automatically in CI.
+- **Bilingual Windows Installer & Unified File Icon (`installer/mizar.iss`, `mizar-preview`, `mizar-gui`)**:
+  - Added Simplified Chinese (`ChineseSimplified.isl`) + English Inno Setup 6 installer support, localized task descriptions, and updated `ArchitecturesAllowed=x64compatible`.
+  - Unified `.mzf / .mzb / .mzx` Explorer file association icons to reuse the main Mizar application icon directly (without text suffix badges).
+
+### Fixed & Hardened
+- **Atomic Extraction Rollback (`mizar-core`)**:
+  - Added `ExtractRollbackGuard` across Mizar and legacy (ZIP / 7z / RAR / TAR / TAR.GZ) extractors so failed, wrong-password, or security-blocked extractions remove all newly created files and empty folders without touching pre-existing files.
+- **Windows DWM Titlebar Sync & Linker Cleanup (`mizar-gui`)**:
+  - Applied explicit Windows 11 DWM caption/text colors before and after window reveal so the titlebar never mismatches the app's Light/Dark theme on startup.
+  - Eliminated the MinGW `.rsrc merge failure: multiple non-default manifests` linker warning in `crates/mizar-gui/build.rs`.
+- **Full Backend & Preview Pane Localization (`mizar-gui`, `mizar-preview`)**:
+  - Localized backend errors, dialogs, progress titles, and the Windows Explorer Preview Pane across all 4 built-in languages (`zh-CN`, `zh-TW`, `en`, `ja`), including POSIX locale detection on macOS/Linux.
+- **Code Audit Fixes**:
+  - Fixed wrong-password retry handling during format conversion (`WRONG_PASSWORD` error code alignment and distinct `.7z` missing-vs-wrong password classification).
+  - Fixed >512 MiB disk-staged legacy conversion preserving single top-level directory names.
+  - Restricted Unix temporary conversion/preview staging directories to mode `0o700` with random nonces, added path-safety validation to drag-out IPC paths, guarded empty encrypted `ContentOnly` conversions from losing encryption, and stored logical window dimensions for Retina/HiDPI displays.
+
 ## [0.2.2] - 2026-12-14
 
 ### Added

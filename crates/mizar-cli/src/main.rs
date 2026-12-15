@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
-use mizar_core::legacy::convert_legacy_to_mizar_with_progress;
+use mizar_core::legacy::{
+    convert_legacy_to_mizar_with_progress, detect_legacy_format,
+    extract_legacy_selected_with_progress, extract_legacy_with_progress, list_legacy,
+};
 use mizar_core::{
     add_multi_scope_key, append_paths, change_archive_password_with_progress, compact_archive,
     is_http_url, list_multi_scope_keys, merge_archive_volumes_with_progress, mount_archive_drive,
@@ -189,9 +192,9 @@ enum Commands {
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Stream-convert a legacy .zip / .7z / .tar / .tar.gz archive into .mzf / .mzb / .mzx (zero temp files!)
+    /// Stream-convert a legacy .zip / .7z / .rar / .tar / .tar.gz archive into .mzf / .mzb / .mzx (zero temp files)
     Convert {
-        /// Legacy input archive (.zip / .7z / .tar / .tar.gz / .tgz)
+        /// Legacy input archive (.zip / .7z / .rar / .tar / .tar.gz / .tgz)
         input: PathBuf,
         /// Output Mizar archive path (auto-appends .mzf / .mzb / .mzx)
         #[arg(short, long)]
@@ -513,6 +516,23 @@ fn main() -> Result<()> {
             password,
             remote,
         } => {
+            if !is_http_url(&archive) {
+                let p = Path::new(&archive);
+                if detect_legacy_format(p).is_some() {
+                    let entries = list_legacy(p, password.as_deref())?;
+                    println!("{:>12}  {:>4}  PATH", "SIZE", "TYPE");
+                    for f in &entries {
+                        println!(
+                            "{:>12}  {:>4}  {}",
+                            format_bytes(f.size),
+                            if f.is_text { "TEXT" } else { "BIN" },
+                            f.path
+                        );
+                    }
+                    println!("\nTotal: {} files", entries.len());
+                    return Ok(());
+                }
+            }
             let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
             println!("{:>12}  {:>4}  PATH", "SIZE", "TYPE");
             for f in arc.files() {
@@ -608,7 +628,6 @@ fn main() -> Result<()> {
             allow_high_ratio,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let mut opts = ExtractOptions {
                 overwrite,
                 allow_high_ratio,
@@ -617,6 +636,32 @@ fn main() -> Result<()> {
             if let Some(m) = max_size {
                 opts.max_total_bytes = m;
             }
+            if !is_http_url(&archive) {
+                let p = Path::new(&archive);
+                if detect_legacy_format(p).is_some() {
+                    let stats = if select.is_empty() {
+                        extract_legacy_with_progress(p, &dest, &opts, password.as_deref(), None)?
+                    } else {
+                        extract_legacy_selected_with_progress(
+                            p,
+                            &select,
+                            &dest,
+                            &opts,
+                            password.as_deref(),
+                            None,
+                        )?
+                    };
+                    println!(
+                        "Extracted {} files ({}) into '{}' in {} ms",
+                        stats.files_extracted,
+                        format_bytes(stats.bytes_extracted),
+                        dest.display(),
+                        stats.elapsed_ms
+                    );
+                    return Ok(());
+                }
+            }
+            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
             let stats = if select.is_empty() {
                 arc.extract_all(&dest, &opts)?
             } else {

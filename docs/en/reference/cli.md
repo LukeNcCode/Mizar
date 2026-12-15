@@ -29,7 +29,7 @@ Key flags: `--tier <fast|balanced|extreme>`, `--encrypt`, `--encrypt-mode <steal
 
 ### `mizar convert` — Stream-Convert Legacy Archives
 
-Convert `.zip`, `.7z`, `.tar`, or `.tar.gz` into Mizar format with zero temporary files:
+Convert `.zip`, `.7z`, `.rar`, `.tar`, or `.tar.gz` into Mizar format with zero temporary files:
 
 ```bash
 mizar convert legacy.zip -o converted --tier balanced
