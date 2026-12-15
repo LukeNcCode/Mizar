@@ -1,18 +1,25 @@
 # Default repository owner
 * @LukeNcCode
 
-# Core engine, security, and Windows shell integration
+# Core engine, security, shared UI, and CI/Release workflows
 /crates/mizar-format/ @LukeNcCode
 /crates/mizar-crypto/ @LukeNcCode
 /crates/mizar-chunk/ @LukeNcCode
 /crates/mizar-index/ @LukeNcCode
 /crates/mizar-core/ @LukeNcCode
+/crates/mizar-cli/ @LukeNcCode
+/crates/mizar-gui/ui/ @LukeNcCode
+/.github/workflows/ @LukeNcCode
+
+# Windows platform directory
 /crates/mizar-preview/ @LukeNcCode
 /crates/mizar-gui/src/platform/windows.rs @LukeNcCode
 /installer/ @LukeNcCode
 
-# macOS platform integration (open for co-maintainer — add handle here once onboarded)
+# macOS platform directory (add macOS co-maintainer handle here once onboarded)
 /crates/mizar-gui/src/platform/macos.rs @LukeNcCode
+/platform/macos/ @LukeNcCode
 
-# Linux platform integration (open for co-maintainer — add handle here once onboarded)
+# Linux platform directory (add Linux co-maintainer handle here once onboarded)
 /crates/mizar-gui/src/platform/linux.rs @LukeNcCode
+/platform/linux/ @LukeNcCode
