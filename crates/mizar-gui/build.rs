@@ -40,16 +40,13 @@ const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="y
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let assets_dir = manifest_dir.join("..").join("..").join("assets");
-    let ico_app = assets_dir.join("mizar.ico");
-    let png_app_128 = assets_dir.join("mizar-icon-128.png");
+    let icons_dir = manifest_dir.join("..").join("..").join("assets").join("icons");
+    let ico_app = icons_dir.join("icon.ico");
 
-    for p in [&ico_app, &png_app_128] {
-        println!("cargo:rerun-if-changed={}", p.display());
-    }
+    println!("cargo:rerun-if-changed={}", ico_app.display());
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=tauri.conf.json");
-    println!("cargo:rerun-if-changed={}", assets_dir.join("icons").display());
+    println!("cargo:rerun-if-changed={}", icons_dir.display());
 
     let mut windows = tauri_build::WindowsAttributes::new().app_manifest(APP_MANIFEST);
     if ico_app.exists() {

@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n_backend;
-mod win_ux;
+mod platform;
+mod window_state;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -38,9 +39,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, DragDropEvent, Emitter, Manager, RunEvent, State, WebviewWindow, Window, WindowEvent,
 };
-use win_ux::{
+use window_state::{
     apply_compact_window_layout, apply_full_window_layout, apply_native_window_theme,
-    load_window_prefs, save_window_prefs, start_windows_file_drag, WindowPrefs,
+    load_window_prefs, save_window_prefs, WindowPrefs,
 };
 use zeroize::Zeroizing;
 
@@ -259,7 +260,7 @@ impl SessionState {
         self.unmount_if_active();
         for p in self.ephemeral_files.drain(..) {
             if std::fs::remove_file(&p).is_err() && p.exists() {
-                schedule_delete_on_reboot(&p);
+                platform::schedule_delete_on_reboot(&p);
             }
             if let Some(parent) = p.parent() {
                 let _ = std::fs::remove_dir(parent);
@@ -1015,23 +1016,17 @@ fn get_init_state(state: State<'_, AppState>) -> InitResponse {
         .unwrap_or(StartupPayload::None);
     let dark = state.prefs.lock().map(|g| g.dark).unwrap_or(false);
     let compact_mode = state.compact_mode.load(Ordering::Relaxed);
-    let platform = if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
+    let caps = platform::capabilities();
     InitResponse {
         startup,
-        preview_pane_enabled: is_preview_pane_registered(),
+        preview_pane_enabled: platform::is_shell_integration_enabled(),
         version: env!("CARGO_PKG_VERSION"),
         dark,
         compact_mode,
-        platform,
-        supports_shell_integration: cfg!(windows),
-        supports_virtual_mount: cfg!(windows),
-        supports_drag_out: cfg!(windows),
+        platform: caps.platform,
+        supports_shell_integration: caps.supports_shell_integration,
+        supports_virtual_mount: caps.supports_virtual_mount,
+        supports_drag_out: caps.supports_drag_out,
     }
 }
 
@@ -1130,6 +1125,14 @@ async fn start_drag_out(
     paths: Vec<String>,
     base_dir: Option<String>,
 ) -> Result<bool, CmdError> {
+    if !platform::capabilities().supports_drag_out {
+        return Err(CmdError::loc(
+            "当前系统暂不支持列表拖出解压",
+            "目前系統暫不支援列表拖出解壓",
+            "Native drag-out extraction is not supported on this platform yet",
+            "このプラットフォームではドラッグ展開にまだ対応していません",
+        ));
+    }
     let clean_paths: Vec<String> = paths
         .into_iter()
         .map(|s| s.trim().trim_matches('/').trim_matches('\\').to_string())
@@ -1168,7 +1171,7 @@ async fn start_drag_out(
         .trim_matches('\\')
         .to_string();
 
-    let (parent_dir, child_paths) = tauri::async_runtime::spawn_blocking(move || {
+    let extracted = tauri::async_runtime::spawn_blocking(move || {
         create_private_dir_all(&sandbox_root).map_err(|e| CmdError::plain(e.to_string()))?;
         create_private_dir_all(&stage_for_ext).map_err(|e| CmdError::plain(e.to_string()))?;
         let opts = ExtractOptions {
@@ -1212,7 +1215,15 @@ async fn start_drag_out(
         Ok::<_, CmdError>((parent, children))
     })
     .await
-    .map_err(|e| CmdError::plain(e.to_string()))??;
+    .map_err(|e| CmdError::plain(e.to_string()));
+
+    let (parent_dir, child_paths) = match extracted {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) | Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
 
     if child_paths.is_empty() || !parent_dir.exists() {
         let _ = std::fs::remove_dir_all(&stage_dir);
@@ -1224,7 +1235,7 @@ async fn start_drag_out(
     let p_clone = parent_dir.clone();
     let c_clone = child_paths.clone();
     let dispatch_res = app.run_on_main_thread(move || {
-        let res = start_windows_file_drag(&p_clone, &c_clone);
+        let res = platform::start_native_file_drag(&p_clone, &c_clone);
         let _ = tx.send(res);
     });
     let drag_result = match dispatch_res {
@@ -1238,8 +1249,15 @@ async fn start_drag_out(
     state.is_dragging_out.store(false, Ordering::SeqCst);
 
     match drag_result {
-        Ok(dropped) => Ok(dropped),
-        Err(msg) => Err(CmdError::plain(msg)),
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            Ok(false)
+        }
+        Err(msg) => {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            Err(CmdError::plain(msg))
+        }
     }
 }
 
@@ -1251,27 +1269,7 @@ fn set_window_title(window: Window, title: String) -> Result<(), CmdError> {
 }
 
 fn user_locales_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Mizar").join("locales"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| {
-            PathBuf::from(h)
-                .join("Library")
-                .join("Application Support")
-                .join("Mizar")
-                .join("locales")
-        })
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|p| p.join("mizar").join("locales"))
-    }
+    platform::user_locales_dir()
 }
 
 fn scan_locale_dir(
@@ -1395,45 +1393,11 @@ fn open_locales_dir() -> Result<String, CmdError> {
 
 #[tauri::command]
 fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
-    #[cfg(windows)]
-    {
-        use mizar_preview::register::win::{register_current_user, unregister_current_user};
-        if is_preview_pane_registered() {
-            unregister_current_user().map_err(CmdError::plain)?;
-            Ok(ToggleShellResponse {
-                enabled: false,
-                message: tr_ui(
-                    "已关闭 Windows 资源管理器预览窗格与右键菜单集成",
-                    "已關閉 Windows 檔案總管預覽窗格與右鍵選單整合",
-                    "Disabled Windows Explorer Preview Pane and context menu integration",
-                    "エクスプローラーのプレビューと右クリックメニューを無効にしました",
-                ),
-            })
-        } else {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let dir = exe.parent().unwrap_or_else(|| Path::new("."));
-            let dll = dir.join("mizar_preview.dll");
-            register_current_user(&dll, Some(&exe)).map_err(CmdError::plain)?;
-            Ok(ToggleShellResponse {
-                enabled: true,
-                message: tr_ui(
-                    "已开启系统集成（资源管理器右侧预览窗格 + 右键菜单 + 文件图标）",
-                    "已開啟系統整合（檔案總管右側預覽窗格 + 右鍵選單 + 檔案圖示）",
-                    "Enabled Windows Explorer Preview Pane, context menu, and file icons",
-                    "エクスプローラーのプレビュー、右クリックメニュー、アイコンを有効にしました",
-                ),
-            })
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        Err(CmdError::loc(
-            "系统预览窗格集成仅支持 Windows",
-            "系統預覽窗格整合僅支援 Windows",
-            "Explorer shell integration is only supported on Windows",
-            "シェル統合は Windows のみ対応しています",
-        ))
-    }
+    let outcome = platform::toggle_shell_integration(current_ui_lang()).map_err(CmdError::plain)?;
+    Ok(ToggleShellResponse {
+        enabled: outcome.enabled,
+        message: outcome.message,
+    })
 }
 
 #[tauri::command]
@@ -3764,16 +3728,9 @@ fn is_windows_reserved_stem(stem: &str) -> bool {
     )
 }
 
-#[cfg(windows)]
-fn apply_mark_of_the_web(path: &Path) {
-    // Tag ephemeral preview files with ZoneId=3 (Internet) so Office Protected View & SmartScreen engage!
-    let mut ads = path.as_os_str().to_os_string();
-    ads.push(":Zone.Identifier");
-    let _ = std::fs::write(PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n");
+fn open_with_os_default(path: &Path) -> Result<(), String> {
+    platform::open_with_os_default(path, current_ui_lang())
 }
-
-#[cfg(not(windows))]
-fn apply_mark_of_the_web(_path: &Path) {}
 
 #[tauri::command]
 async fn open_native(
@@ -3936,146 +3893,9 @@ fn write_and_launch_ephemeral(
             )
         )
     })?;
-    apply_mark_of_the_web(&temp_file);
+    platform::apply_mark_of_the_web(&temp_file);
     open_with_os_default(&temp_file)?;
     Ok(temp_file)
-}
-
-#[cfg(windows)]
-fn open_with_os_default(path: &Path) -> Result<(), String> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "ole32")]
-    extern "system" {
-        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
-        fn CoUninitialize();
-    }
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: isize,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    const COINIT_APARTMENTTHREADED: u32 = 0x2;
-    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
-
-    let com_hr = unsafe {
-        CoInitializeEx(
-            std::ptr::null_mut(),
-            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-        )
-    };
-    let should_uninit = com_hr == 0 || com_hr == 1;
-
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
-    let file_w: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let rc = unsafe {
-        ShellExecuteW(
-            0,
-            op.as_ptr(),
-            file_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-        )
-    };
-    if should_uninit {
-        unsafe { CoUninitialize() };
-    }
-    if rc > 32 {
-        Ok(())
-    } else {
-        Err(tr_ui(
-            &format!("系统未找到该文件类型的默认关联软件（错误码 {rc}）"),
-            &format!("系統未找到該檔案類型的預設關聯軟體（錯誤碼 {rc}）"),
-            &format!("No default application is associated with this file type (error {rc})"),
-            &format!("このファイル形式の既定アプリが見つかりません (エラー {rc})"),
-        ))
-    }
-}
-
-#[cfg(not(windows))]
-fn open_with_os_default(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let cmd = "open";
-    #[cfg(not(target_os = "macos"))]
-    let cmd = "xdg-open";
-    std::process::Command::new(cmd)
-        .arg(path)
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "{}{e}",
-                tr_ui(
-                    "调用系统默认程序失败：",
-                    "呼叫系統預設程式失敗：",
-                    "Failed to open with system default application: ",
-                    "システムの既定アプリ起動に失敗しました: ",
-                )
-            )
-        })?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
-        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code) != 0;
-        let _ = CloseHandle(h);
-        ok && code == STILL_ACTIVE
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_process_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_process_alive(pid: u32) -> bool {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    let Ok(p) = i32::try_from(pid) else {
-        return false;
-    };
-    if p <= 0 {
-        return false;
-    }
-    let rc = unsafe { kill(p, 0) };
-    if rc == 0 {
-        true
-    } else {
-        // EPERM (1) means the process exists but is owned by another user.
-        std::io::Error::last_os_error().raw_os_error() == Some(1)
-    }
-}
-
-#[cfg(all(not(windows), not(unix)))]
-fn is_process_alive(_pid: u32) -> bool {
-    false
 }
 
 fn sweep_stale_ephemeral_roots() {
@@ -4093,48 +3913,10 @@ fn sweep_stale_ephemeral_roots() {
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
-            if pid != my_pid && !is_process_alive(pid) {
+            if pid != my_pid && !platform::is_process_alive(pid) {
                 let _ = std::fs::remove_dir_all(ent.path());
             }
         }
-    }
-}
-
-#[cfg(windows)]
-fn schedule_delete_on_reboot(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
-    let file_w: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let _ = MoveFileExW(file_w.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-    }
-}
-
-#[cfg(not(windows))]
-fn schedule_delete_on_reboot(_path: &Path) {}
-
-fn is_preview_pane_registered() -> bool {
-    #[cfg(windows)]
-    {
-        mizar_preview::register::win::registered_dll_path()
-            .map(|p| p.exists())
-            .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        false
     }
 }
 

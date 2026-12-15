@@ -1,0 +1,28 @@
+name: Feature Request / 功能建议
+description: 提出新功能、格式支持或交互改进建议 / Suggest a feature or improvement
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 目标平台 / Target Platform
+      options:
+        - 全平台 / All platforms
+        - Windows
+        - macOS
+        - Linux
+        - CLI
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: 需求说明 / What would you like to see?
+      placeholder: 描述希望新增或改进的功能，以及对应的使用场景。
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 补充细节 / Additional Context
+      placeholder: 可附上参考交互、截图或边界情况说明（选填）。

@@ -11,6 +11,12 @@ Download release builds from [GitHub Releases](https://github.com/LukeNcCode/Miz
 - **`mizar-v*-linux-x86_64.tar.gz`**: Statically linked Linux x86_64 CLI binary (`musl` + `rustls`, zero glibc / OpenSSL dependency across distributions).
 - **`mizar-v*-macos-aarch64.tar.gz`**: Standalone macOS Apple Silicon CLI binary.
 
+::: info macOS First Launch (Gatekeeper)
+Because release builds are not notarized with a paid Apple Developer certificate, macOS 15+ shows "Apple could not verify Mizar" on first open. After dragging `Mizar.app` into **Applications**, approve it once with either option:
+1. Click **Done** on the dialog, open **System Settings → Privacy & Security**, scroll to the bottom, and click **Open Anyway**;
+2. Or run `xattr -dr com.apple.quarantine /Applications/Mizar.app` in Terminal.
+:::
+
 ## Choosing a Compression Tier
 
 Native Mizar archives come in three presets, all supporting content-defined chunk deduplication, embedded search indexing, and incremental snapshots:

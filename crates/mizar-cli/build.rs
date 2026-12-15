@@ -10,7 +10,12 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let ico_app = manifest_dir.join("..").join("..").join("assets").join("mizar.ico");
+    let ico_app = manifest_dir
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("icons")
+        .join("icon.ico");
     println!("cargo:rerun-if-changed={}", ico_app.display());
     if !ico_app.exists() {
         return;
@@ -20,14 +25,20 @@ fn main() {
     let s = abs.to_string_lossy().replace('\\', "/");
     let ico_path = s.strip_prefix("//?/").unwrap_or(&s);
 
+    let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".into());
+    let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
+    let ver_comma = format!("{ver_major},{ver_minor},{ver_patch},0");
+    let ver_dot = format!("{ver_major}.{ver_minor}.{ver_patch}.0");
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("mizar_cli_resources.rc");
     let rc_content = format!(
         r#"1 ICON "{ico_path}"
 
 1 VERSIONINFO
-FILEVERSION 0,2,2,0
-PRODUCTVERSION 0,2,2,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -40,11 +51,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Mizar Open Source"
             VALUE "FileDescription", "Mizar Archive CLI"
-            VALUE "FileVersion", "0.2.3.0"
+            VALUE "FileVersion", "{ver_dot}"
             VALUE "InternalName", "mizar"
             VALUE "OriginalFilename", "mizar.exe"
             VALUE "ProductName", "Mizar"
-            VALUE "ProductVersion", "0.2.3.0"
+            VALUE "ProductVersion", "{ver_dot}"
         END
     END
     BLOCK "VarFileInfo"

@@ -29,7 +29,7 @@ Archives are identified by header magic bytes; extensions select the compression
 - **Windows read-only virtual drive**: Uses Windows 10/11's native Cloud Files API (`cldapi.dll`) with no administrator rights or third-party kernel drivers (no Dokany/WinFsp). Mounts local, split, encrypted, or remote archives as a read-only drive letter, decrypting requested chunks in RAM and unmounting automatically on close.
 - **Streaming I/O & split volumes**: Disk-to-disk bounded-memory streaming for packing, `.7z` writing, and 256 MiB windowed extraction. Split volumes default to `*.part001.<ext>` (with `.001` compatibility) and can be browsed, searched, extracted, or mounted directly without merging.
 - **Append-only snapshots**: Append new files at EOF (`append`), remove entries reversibly (`remove`), inspect revisions (`history` / `diff`), and reclaim deleted space (`compact`).
-- **Legacy formats, drag-out & Explorer integration**: Browse, extract, and stream-convert `.zip`, `.7z`, `.rar`, `.tar`, and `.tar.gz` (plus pack `.zip`, `.7z`, `.tar`, `.tar.gz`). Drag files or folders straight out of the desktop file table to Desktop or Explorer. On Windows, per-user (`HKCU`) registration adds context menus with a compact progress window, tier icons, and the Explorer Preview Pane (`Alt+P`, `mizar_preview.dll`) without admin privileges.
+- **Legacy formats, drag-out & Explorer integration**: Browse, extract, and stream-convert `.zip`, `.7z`, `.rar`, `.tar`, and `.tar.gz` (plus pack `.zip`, `.7z`, `.tar`, `.tar.gz`). Drag files or folders straight out of the desktop file table to Desktop or Explorer. On Windows, per-user (`HKCU`) registration adds context menus with a compact progress window, file icons, and the Explorer Preview Pane (`Alt+P`, `mizar_preview.dll`) without admin privileges.
 - **Localization**: Built-in English, Simplified Chinese, Traditional Chinese, and Japanese, with external JSON locale loading ([docs/LOCALIZATION.md](docs/LOCALIZATION.md)).
 
 ## Demos
@@ -64,6 +64,10 @@ Download release builds from [GitHub Releases](https://github.com/LukeNcCode/Miz
 - `mizar-v*-macos-aarch64.tar.gz`: Standalone macOS Apple Silicon CLI binary.
 
 Release binaries are currently unsigned, so Windows SmartScreen or macOS Gatekeeper may warn on first launch. Verify downloads against the published `.sha256` files or build from source.
+
+**macOS first launch ("Apple could not verify Mizar...")**: after dragging `Mizar.app` into **Applications**, allow it once via either method:
+1. Click **Done** on the alert, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**;
+2. Or run `xattr -dr com.apple.quarantine /Applications/Mizar.app` in Terminal.
 
 ## CLI Usage
 
@@ -153,6 +157,7 @@ crates/
 ## Documentation & License
 
 - Online documentation (English / 中文): [lukenccode.github.io/Mizar/en/](https://lukenccode.github.io/Mizar/en/)
+- Contributing & platform maintainers (macOS / Linux): [CONTRIBUTING.md](CONTRIBUTING.md)
 - Format specification: [docs/SPEC.md](docs/SPEC.md)
 - Security: [SECURITY.md](SECURITY.md)
 - Localization: [docs/LOCALIZATION.md](docs/LOCALIZATION.md)

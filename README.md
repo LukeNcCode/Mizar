@@ -63,7 +63,11 @@ Mizar 是一个用 Rust 编写的压缩包工具，提供跨平台桌面界面�
 - `mizar-v*-linux-x86_64.tar.gz`：Linux x86_64 静态编译命令行单文件（`musl` + `rustls`，不依赖系统 glibc 与 OpenSSL）。
 - `mizar-v*-macos-aarch64.tar.gz`：macOS Apple Silicon 命令行单文件。
 
-由于未购买商业代码签名证书，Windows 首次运行时可能出现 SmartScreen 提示，macOS 首次打开可能需要在「系统设置 → 隐私与安全性」中允许运行；可核对 Release 附带的 `.sha256` 文件或从源码自行构建。
+由于未购买商业代码签名证书，Windows 首次运行时可能出现 SmartScreen 提示，可核对 Release 附带的 `.sha256` 文件或从源码自行构建。
+
+**macOS 首次打开提示（「未打开 Mizar / Apple 无法验证…」）**：将 `Mizar.app` 拖入「应用程序」后，任选一种方式放行一次即可：
+1. 尝试双击打开并点「完成」→ 打开 **系统设置 → 隐私与安全性** → 滑到底部点击 **仍要打开**；
+2. 或在终端执行 `xattr -dr com.apple.quarantine /Applications/Mizar.app`。
 
 ## 命令行用法
 
@@ -153,6 +157,7 @@ crates/
 ## 文档与协议
 
 - 在线使用文档（中/英双语）：[lukenccode.github.io/Mizar](https://lukenccode.github.io/Mizar/)
+- 参与贡献（含 macOS / Linux 平台维护说明）：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 格式规范：[docs/SPEC.md](docs/SPEC.md)
 - 安全说明：[SECURITY.md](SECURITY.md)
 - 多语言翻译：[docs/LOCALIZATION.md](docs/LOCALIZATION.md)

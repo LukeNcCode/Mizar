@@ -30,9 +30,7 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --workspace
       - name: Build release workspace
-        run: |
-          cargo build --release --workspace
-          cargo build --release -p mizar-preview
+        run: cargo build --release --workspace
       - name: Package Windows portable ZIP and Setup.exe installer
         shell: pwsh
         run: |

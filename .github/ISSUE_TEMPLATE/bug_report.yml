@@ -1,0 +1,53 @@
+name: Bug Report / 问题反馈
+description: 报告程序崩溃、解压缩异常或界面显示问题 / Report a bug or unexpected behavior
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Linux Desktop (.deb / .AppImage)
+        - Linux CLI (static musl)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mizar 版本 / Version
+      placeholder: "例如 v0.2.3（可在软件右下角或运行 mizar --version 查看）"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及模块 / Component
+      options:
+        - 桌面界面 (mizar-gui)
+        - 命令行工具 (mizar CLI)
+        - Windows 右键菜单 / 预览窗格
+        - Windows 只读虚拟盘挂载
+        - 压缩 / 解压 / 格式转换 / 加密
+        - 远程 HTTP Range 读取
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      placeholder: |
+        1. 打开或操作了什么类型的压缩包（.mzf/.mzb/.mzx/.zip/.7z/.rar/.tar.gz）
+        2. 进行了哪些步骤
+        3. 实际结果 vs 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错信息或截图 / Error Message or Screenshots
+      placeholder: 如有弹窗报错文字或终端输出，请粘贴在此处（可隐藏敏感路径或密码）
