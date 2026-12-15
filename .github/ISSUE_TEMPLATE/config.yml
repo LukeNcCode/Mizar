@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: 社区讨论与问答 / GitHub Discussions
+    url: https://github.com/LukeNcCode/Mizar/discussions
+    about: 使用咨询、方案讨论、macOS / Linux 维护者交流请前往 Discussions
   - name: 在线使用文档 / Documentation
     url: https://lukenccode.github.io/Mizar/
     about: 查看安装步骤、远程读取鉴权、加密说明与 CLI 参考（含 macOS 首次打开方法）

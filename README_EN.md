@@ -157,7 +157,7 @@ crates/
 ## Documentation & License
 
 - Online documentation (English / 中文): [lukenccode.github.io/Mizar/en/](https://lukenccode.github.io/Mizar/en/)
-- Contributing & platform maintainers (macOS / Linux): [CONTRIBUTING.md](CONTRIBUTING.md)
+- Contributing & platform maintainers (macOS / Linux): [CONTRIBUTING_EN.md](CONTRIBUTING_EN.md) ([中文](CONTRIBUTING.md))
 - Format specification: [docs/SPEC.md](docs/SPEC.md)
 - Security: [SECURITY.md](SECURITY.md)
 - Localization: [docs/LOCALIZATION.md](docs/LOCALIZATION.md)

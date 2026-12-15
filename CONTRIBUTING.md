@@ -1,104 +1,95 @@
-# Contributing to Mizar / 参与贡献指南
+# 参与贡献指南（Contributing to Mizar）
 
-欢迎参与 Mizar 开发！本项目采用 **单主干（`main`）+ 平台工作目录隔离 + PR 协作** 模式，不维护长期分离的平台分支，确保 Windows、macOS、Linux 三端的核心引擎、安全修复与桌面界面始终同步。
+[English Version (CONTRIBUTING_EN.md)](CONTRIBUTING_EN.md)
 
----
+欢迎参与 Mizar 开发。本项目采用 **单主干（`main`）+ 平台目录隔离 + PR 协作 + 分平台发版追加** 模式，不维护长期分离的平台分支，确保 Windows、macOS、Linux 三端的核心引擎、安全修复与桌面界面始终保持同步。
 
-## 一、明确的工作目录划分
+- 开放讨论、使用问答与维护者交流：[GitHub Discussions](https://github.com/LukeNcCode/Mizar/discussions)
+- Bug 反馈与任务认领：[GitHub Issues](https://github.com/LukeNcCode/Mizar/issues)（重要技术结论与认领记录请统一沉淀在对应 Issue / PR 中）
 
-为了减少并行开发时的代码冲突并清晰界定审核责任，仓库按以下边界划分工作目录：
-
-### 1. 公共核心与通用界面（主维护者 `@LukeNcCode` 统一主导）
-| 目录 / 文件 | 职责说明 |
-| :--- | :--- |
-| `crates/mizar-format/`、`mizar-crypto/`、`mizar-chunk/`、`mizar-index/`、`mizar-core/` | `MZAR v1.1` 格式、加密安全、压缩引擎、全文检索、传统格式读写与流式转换 |
-| `crates/mizar-cli/` | 跨平台 `mizar` 命令行程序 |
-| `crates/mizar-gui/ui/` | Tauri 2 三端共用前端界面（原生 ES Modules `ui/js/`）与 4 语言包（纯静态资源，零构建工具） |
-| `crates/mizar-gui/src/{main,state,dto,startup,window_state,i18n_backend}.rs`、`commands/`、`platform/mod.rs` | GUI 通用 IPC 命令、状态与 DTO、窗口记忆、后端多语言与平台抽象接口 |
-| `Cargo.toml`、`CHANGELOG.md`、`.github/workflows/` | 工作区依赖、版本号、更新日志与 CI/Release 流水线 |
-| `docs/` | VitePress 中英双语在线文档 |
-
-### 2. Windows 平台工作目录（主维护者 `@LukeNcCode` 负责）
-| 目录 / 文件 | 职责说明 |
-| :--- | :--- |
-| `crates/mizar-gui/src/platform/windows.rs` | DWM 标题栏配色、OLE 拖出解压、`ShellExecuteW`、MOTW、HKCU 系统集成开关 |
-| `crates/mizar-preview/` | Windows 资源管理器预览窗格 DLL（`mizar_preview.dll`）与级联右键菜单/文件图标注册 |
-| `crates/mizar-gui/build.rs`、`crates/mizar-cli/build.rs` | Windows PE 图标、清单（Manifest）与版本信息嵌入 |
-| `installer/` | Inno Setup 6 双语安装脚本与简体中文语言包 |
-
-### 3. macOS 平台工作目录（macOS 维护者负责）
-| 目录 / 文件 | 职责说明 |
-| :--- | :--- |
-| `crates/mizar-gui/src/platform/macos.rs` | macOS 原生集成代码（配置目录、`open` 外部打开、Finder 快速操作、AppKit 拖出等） |
-| `platform/macos/` | macOS 专属打包与集成资源（Finder `.workflow` 模板、Homebrew Cask / QuickLook 脚本等） |
-| 协同改动点（改动需提前说明） | `crates/mizar-gui/tauri.conf.json`（`bundle.macOS` / `fileAssociations`）、`main.rs` 中 `RunEvent::Opened` |
-
-### 4. Linux 平台工作目录（Linux 维护者负责）
-| 目录 / 文件 | 职责说明 |
-| :--- | :--- |
-| `crates/mizar-gui/src/platform/linux.rs` | Linux 原生集成代码（XDG 配置目录、`xdg-open`、文件管理器右键集成、GTK/Wayland 适配等） |
-| `platform/linux/` | Linux 专属桌面与分发资源（Dolphin ServiceMenu / Nautilus 脚本、AUR `PKGBUILD` / Flatpak / `.rpm` 等） |
-| 协同改动点（改动需提前说明） | `crates/mizar-gui/tauri.conf.json`（`bundle.linux`） |
-
-> **跨平台接口协作约定**：`platform/mod.rs` 中的 `trait PlatformIntegration` 为所有可选系统能力提供默认兜底实现（`PlatformCapabilities::new(...)` 默认将未适配项置为 `false`）。主维护者在新增涉及系统原生能力的功能时，只需在 `PlatformIntegration` 新增带默认实现的方法并在 `windows.rs` 中覆盖实现，**无需修改 `macos.rs` / `linux.rs`** 即可保持三端 CI 全绿；macOS / Linux 维护者按接口文档在各自 `impl PlatformIntegration` 中覆盖实现并打开能力开关即可。
+```text
+认领 Issue ─▶ 切短期分支开发 ─▶ 本地测试/真机验证 ─▶ 提交 PR（6 项 CI 全绿）
+    ─▶ 审核后 Squash 合入 main ─▶ 管理员推 v* 先发 Windows ─▶ macOS / Linux 手动构建并追加到 Release
+```
 
 ---
 
-## 二、PR 提交与验收规范
+## 一、开发全流程（从认领到发版）
 
-### 1. 分支与标题规范
-- 一律从最新 `main` 切出**短期功能分支**，命名格式：`<type>/<scope>-<short-desc>`，合入后删除分支：
-  - 示例：`feat/macos-finder-actions`、`fix/linux-wayland-scale`、`feat/smart-extract`、`docs/macos-guide`
-- 常用前缀：`feat`（新功能）、`fix`（修复）、`refactor`（重构）、`docs`（文档）、`chore`（构建/杂项）。
-- PR 标题简明概括变更内容；正文使用 `Closes #<Issue编号>` 或 `Fixes #<Issue编号>` 自动关联并关闭对应 Issue。
+### 第 1 步：筛选与认领 Issue
+1. 在 [Issues](https://github.com/LukeNcCode/Mizar/issues) 中按平台标签（`windows` / `macos` / `linux`）、`help wanted` 与当前版本 Milestone（如 `v0.2.4`）筛选待办任务。
+2. 准备接手前，在对应 Issue 下留言说明拟实现方案，等待维护者分配（Assign）后再开始编码，避免多人重复开发或方案偏差。
+3. 若某个需求同时涉及**公共核心逻辑**与**平台专属适配**（例如既改压缩引擎/共用 UI，又涉及各系统原生右键或窗口特性）：
+   - 先由主维护者在 `main` 合入公共核心逻辑与 `PlatformIntegration` trait 接口（自带默认兜底实现，不会破坏其他平台编译）；
+   - 再由 macOS / Linux 维护者认领对应的平台适配子任务或子 Issue。
 
-### 2. 改动边界与粒度
-- **单一职责**：一个 PR 只解决一个明确需求或 Bug，避免混入无关的格式调整或大范围代码重构。
-- **不越界修改**：平台专属 PR 应尽量收敛在对应平台工作目录内；如需修改核心 crate（`mizar-core` / `mizar-crypto` 等）、`.github/workflows/` 或在 `Cargo.toml` 新增第三方依赖，**请先在对应 Issue 中说明并确认**。
-- **保持三端可编译**：向 `platform/mod.rs` 的 `PlatformIntegration` 新增可选接口时必须提供默认兜底实现；若改动已有签名，须同步更新对应实现，不得破坏其他平台构建。
+### 第 2 步：拉取最新代码并切出功能分支
 
-### 3. 质量、安全与多语言要求
-- **CI 全绿且零新增警告**：提交前请运行本地测试，并确保 PR 的 6 项 GitHub Actions 检查全部通过。
-- **安全底线**：
-  - 禁止引入未经审核的外部网络请求或拼接 Shell 命令字符串（外部命令参数须防短横线选项注入并妥善回收子进程）；
-  - 解压与临时路径必须经过 `normalize_archive_path` / `safe_join_extract_path` 校验，维持 Zip-Bomb 体积限制，Unix 临时目录权限须保持 `0o700`。
-- **四语言同步**：若改动了前端或后端提示文案，必须同步更新 `crates/mizar-gui/ui/locales/{en,zh-CN,zh-TW,ja}.json`（`cargo test -p mizar-gui` 会自动校验键名与 `{占位符}` 一致性），文案保持克制准确。
-- **无无关文件**：不得提交编译产物、`dist/` 或大体积测试二进制文件。
+一律从最新 `main` 切出**短期功能分支**，命名格式：`<type>/<scope>-<short-desc>`（常用前缀：`feat`、`fix`、`refactor`、`docs`、`chore`），示例：`feat/macos-finder-actions`、`fix/linux-wayland-scale`、`docs/linux-install`。
 
-### 4. 实机验证与审核合并流程
-- **异平台验货**：涉及 **macOS 或 Linux 原生能力/界面兼容** 的 PR，请在 PR 描述中附上 **实机截图或短录屏**（展示核心操作成功及取消/卸载效果），便于无对应设备的维护者验收。
-- **冲突处理**：并行开发遵循「先合入者优先，后合入者负责拉取最新 `main` 解决冲突」。
-- **合入方式**：审核通过后由主维护者以 **Squash and merge** 合入 `main` 并清理分支；若 Approve 后又追加了新提交，既有审批会自动失效，需重新复核。
-- **发版与多端追加流程**：
-  - 版本号更新与 `v*` 标签由仓库管理员在 `main` 统一执行；推送 `v*` 后 [`release.yml`](.github/workflows/release.yml) 会先自动构建并发布 **Windows** 安装包与 Release 说明。
-  - 对应的 **macOS / Linux** 发布包由各自平台维护者在 GitHub Actions 中手动触发 [`release-macos.yml`](.github/workflows/release-macos.yml) 或 [`release-linux.yml`](.github/workflows/release-linux.yml)：
-    1. 先保持 `upload_to_release = false` 构建一次，下载 Actions 产物到真机实测；
-    2. 实测通过后填写目标 `release_tag`（如 `v0.2.4`）、选择源码来源（`tag` 或合入修复后的 `main`），勾选 `upload_to_release = true` 将对应平台安装包追加到该 Release（不覆盖 Windows 文件与更新说明；若管理员为 `release-append` 环境开启了审批，则需管理员点击 Approve 后自动上传）。
+- **仓库 Collaborator（固定平台维护者）**——直接克隆主仓库：
+  ```bash
+  git clone https://github.com/LukeNcCode/Mizar.git
+  cd Mizar
+  git switch main
+  git pull origin main
+  git switch -c feat/macos-finder-actions
+  ```
 
----
+- **外部社区贡献者**——先 Fork 仓库到个人账号：
+  ```bash
+  git clone https://github.com/<你的用户名>/Mizar.git
+  cd Mizar
+  git remote add upstream https://github.com/LukeNcCode/Mizar.git
+  git fetch upstream
+  git switch -c feat/my-change upstream/main
+  ```
 
-## 三、本地构建与测试
+### 第 3 步：按模块定位并编写代码
 
-前置依赖：Rust stable 工具链（1.80+）；修改文档需 Node.js 22+。
+修改前先确认改动落在对应模块内，避免无关文件被带入 PR：
 
-### Windows
+| 任务类型 | 对应模块位置 |
+| :--- | :--- |
+| MZAR 核心压缩 / 解压 / 快照 / 读取 | `crates/mizar-core/src/{pack,extract,snapshot,archive,types,io_utils}.rs` |
+| 传统格式（`.zip` / `.7z` / `.rar` / `.tar.gz`）与格式转换 | `crates/mizar-core/src/legacy/{mod,zip,sevenz,rar,tar,convert,tests}.rs` |
+| 格式定义 / 加密 / 分块 / 全文索引 | `crates/mizar-{format,crypto,chunk,index}/` |
+| 命令行程序 | `crates/mizar-cli/` |
+| GUI 后端状态、DTO 与 IPC 命令 | `crates/mizar-gui/src/{main,state,dto,startup,window_state,i18n_backend}.rs`、`commands/*.rs` |
+| GUI 前端界面（零构建原生 ES Modules） | `crates/mizar-gui/ui/js/{state,icons,actions,workspace,modals_pack,modals,main}.js` 与 `ui/locales/*.json` |
+| **跨平台系统集成抽象接口** | `crates/mizar-gui/src/platform/mod.rs`（`trait PlatformIntegration`） |
+| **Windows 专属** | `crates/mizar-gui/src/platform/windows.rs`、`crates/mizar-preview/`、`installer/` |
+| **macOS 专属** | `crates/mizar-gui/src/platform/macos.rs`、`platform/macos/` |
+| **Linux 专属** | `crates/mizar-gui/src/platform/linux.rs`、`platform/linux/` |
+| 中英双语在线文档 | `docs/`（中文）与 `docs/en/`（英文） |
+
+#### 跨平台接口扩展机制（`PlatformIntegration`）
+`crates/mizar-gui/src/platform/mod.rs` 中的 `trait PlatformIntegration` 为所有可选桌面原生能力提供默认兜底实现，`PlatformCapabilities::new(...)` 默认将未适配项置为 `false`：
+- **新增平台能力时（通常由主维护者发起）**：在 `PlatformIntegration` 中新增带默认实现的方法，并在 `PlatformCapabilities` 中添加对应字段与 `.with_*()` 构造器，再于 `windows.rs` 覆盖实现；**无需修改 `macos.rs` / `linux.rs`**，三端 CI 自动保持全绿。
+- **平台维护者补全适配时**：查阅 `platform/mod.rs` 中的 `trait PlatformIntegration`，仅在 `macos.rs` 或 `linux.rs` 的 `impl PlatformIntegration for Platform` 中覆盖对应方法，并在 `capabilities()` 中链式开启 `.with_*(true)` 即可。
+
+### 第 4 步：本地构建、测试与实机验证
+
+前置环境：Rust stable（1.80+）；修改前端或文档需 Node.js 22+。
+
+#### Windows
 ```powershell
 cargo test --workspace
 cargo build --release -p mizar-cli -p mizar-preview -p mizar-gui
 ```
 
-### macOS
+#### macOS
 ```bash
-# 核心 + CLI 测试
+# 核心引擎与 CLI 测试
 cargo test --workspace --exclude mizar-gui
 # 桌面端 GUI 测试与运行
 cargo test -p mizar-gui
 cargo run -p mizar-gui
-# 打包 Universal .dmg（需先执行 rustup target add aarch64-apple-darwin x86_64-apple-darwin）
+# 本地打 Universal .dmg（可选，需提前 rustup target add aarch64-apple-darwin x86_64-apple-darwin）
 cd crates/mizar-gui && npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin --bundles dmg
 ```
 
-### Linux (Ubuntu / Debian)
+#### Linux（Ubuntu / Debian）
 ```bash
 # 安装 GTK / WebKit2GTK 依赖
 sudo apt-get update && sudo apt-get install -y \
@@ -116,33 +107,63 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
   cargo build --release --target x86_64-unknown-linux-musl -p mizar-cli
 ```
 
-### 文档与前端校验
+#### 前端脚本与在线文档校验
 ```bash
 for f in crates/mizar-gui/ui/js/*.js; do node --input-type=module --check < "$f"; done
 npm --prefix docs ci && npm --prefix docs run docs:build
 ```
 
+### 第 5 步：提交 PR、通过 CI 与合入主干
+1. 推送功能分支并在 GitHub 发起面向 `main` 的 Pull Request，按 PR 模板如实填写变更说明，正文使用 `Closes #<Issue编号>` 或 `Fixes #<Issue编号>` 自动关联 Issue。
+2. 涉及 **macOS 或 Linux 原生能力 / 界面兼容** 的 PR，请在描述中附上 **实机截图或短录屏**（展示核心功能生效以及取消/卸载效果），便于无对应系统的维护者验收。
+3. 提交 PR 后 [ci.yml](.github/workflows/ci.yml) 会自动运行全部 **6 项必过检查**（Windows 全量、Linux musl CLI、Linux GUI、macOS CLI、macOS GUI、VitePress 文档），必须全部通过且无新增编译警告。
+4. 若并行开发导致与最新 `main` 产生冲突，遵循「先合入者优先，后合入者同步解决冲突」：
+   ```bash
+   git fetch origin
+   git rebase origin/main
+   # 解决冲突并复测后推送
+   git push --force-with-lease
+   ```
+   > 仓库启用了「新提交重置旧审批」规则：Approve 后若再次推送提交，需等待重新复核。
+5. 审核通过后由主维护者以 **Squash and merge** 合入 `main`；合入后请删除本地与远程功能分支。
+
+### 第 6 步：分平台发版与追加资产（仅维护者操作）
+- **Windows 自动发版**：版本号升级、`CHANGELOG.md` 与 `v*` 标签由仓库管理员在 `main` 统一执行；推送 `v*` 后 [release.yml](.github/workflows/release.yml) 自动构建 Windows 安装包与便携包并创建对应 GitHub Release。
+- **macOS / Linux 手动构建与追加**：待对应版本 Release 创建后，由 macOS / Linux 维护者在 GitHub Actions 页面手动触发 [release-macos.yml](.github/workflows/release-macos.yml) 或 [release-linux.yml](.github/workflows/release-linux.yml)：
+  1. **真机预检**：填写目标 `release_tag`（如 `v0.2.4`）、选择源码来源（`tag` = 按该标签精确源码；`main` = 若平台适配在打标签后才合入主干），保持 `upload_to_release = false` 运行，下载 Actions 产物到真机实测。
+  2. **追加发布**：实测无误后再次运行并勾选 `upload_to_release = true`。工作流通过 `gh release upload --clobber` 仅追加/更新本平台资产（`.dmg` / `.deb` / `.AppImage` / `.tar.gz` / `.sha256`），**不会覆盖 Windows 文件或 Release 说明**。若管理员为 `release-append` 环境开启了审批保护，需管理员点击 Approve 后自动上传。
+
 ---
 
-## 四、macOS / Linux 维护者欢迎认领方向
+## 二、工作目录划分与职责边界
+
+| 角色 / 负责人 | 工作目录 | 职责边界 |
+| :--- | :--- | :--- |
+| **公共核心与共用界面**<br>（主维护者 `@LukeNcCode` 主导） | `crates/mizar-{format,crypto,chunk,index,core,cli}/`<br>`crates/mizar-gui/ui/`、`crates/mizar-gui/src/{commands/,platform/mod.rs,...}`<br>`Cargo.toml`、`CHANGELOG.md`、`.github/workflows/`、`docs/` | 格式安全、核心压缩引擎、共用界面与 4 语言包、平台抽象接口、版本与流水线维护 |
+| **Windows 平台**<br>（主维护者 `@LukeNcCode`） | `crates/mizar-gui/src/platform/windows.rs`<br>`crates/mizar-preview/`、`crates/mizar-{gui,cli}/build.rs`、`installer/` | DWM 标题栏、OLE 拖出解压、预览窗格 DLL、级联右键菜单与安装向导 |
+| **macOS 平台**<br>（macOS 维护者） | `crates/mizar-gui/src/platform/macos.rs`、`platform/macos/`<br>协同改动点（需先在 Issue 确认）：`tauri.conf.json`（`bundle.macOS` / `fileAssociations`）、`main.rs` 中 `RunEvent::Opened` | Finder 快速操作、AppKit 拖出、macOS 外观适配、`.dmg` / Homebrew 分发 |
+| **Linux 平台**<br>（Linux 维护者） | `crates/mizar-gui/src/platform/linux.rs`、`platform/linux/`<br>协同改动点（需先在 Issue 确认）：`tauri.conf.json`（`bundle.linux`） | Dolphin / Nautilus / Thunar 右键集成、X11 / Wayland 适配、`.deb` / `.AppImage` / AUR / Flatpak |
+
+---
+
+## 三、代码质量、安全与多语言规范
+
+- **单一职责与零越界**：一个 PR 只解决一个明确需求或 Bug；平台 PR 请收敛在对应工作目录内。修改核心 crate、CI 工作流或在 `Cargo.toml` 新增依赖前，**请先在 Issue 中沟通确认**。
+- **不改版本号、不提交产物**：各平台 PR 无需修改版本号；禁止提交 `target/`、`dist/` 或大体积测试二进制文件。
+- **安全底线**：
+  - 禁止引入未经审核的外部网络请求或拼接 Shell 命令字符串；调用外部程序须防范短横线参数注入并回收子进程；
+  - 所有解压与临时文件路径必须经过 `normalize_archive_path` / `safe_join_extract_path` 校验，维持 Zip-Bomb 防护上限；Unix 临时目录权限须保持 `0o700`。
+- **四语言同步**：修改前端或后端可见文案时，须同步更新 `crates/mizar-gui/ui/locales/{en,zh-CN,zh-TW,ja}.json`（`cargo test -p mizar-gui` 会自动校验键名与 `{占位符}` 一致性），措辞保持准确、克制。
+
+---
+
+## 四、macOS / Linux 维护者优先认领方向
 
 - **macOS**（`crates/mizar-gui/src/platform/macos.rs` + `platform/macos/`）：
-  - 在「系统集成」开关中支持安装/卸载 Finder 快速操作（`~/Library/Services/*.workflow`），无需付费 Apple 开发者证书即可提供右键压缩/解压/转换；
-  - 实机测试 `.dmg` 安装、深浅色外观、Retina 窗口尺寸记忆与 Finder 双击/拖放打开；
-  - 维护 Homebrew Cask 公式，或探索 QuickLook 预览插件与 AppKit 拖出解压。
+  - 实现 `PlatformIntegration::toggle_shell_integration` / `is_shell_integration_enabled`，支持一键安装与卸载 Finder 快速操作（`~/Library/Services/*.workflow`，无需付费 Apple 开发者证书）；
+  - 实机验证 `.dmg` 安装、深浅色外观、Retina 窗口尺寸记忆以及 Finder 双击/拖放打开；
+  - 维护 Homebrew Cask 配方，或探索 AppKit 原生拖出解压（`start_native_file_drag`）与 QuickLook 预览。
 - **Linux**（`crates/mizar-gui/src/platform/linux.rs` + `platform/linux/`）：
-  - 为 Nautilus / KDE Dolphin / Thunar 提供用户级右键菜单集成开关；
-  - 实机验证 `.deb` / `.AppImage` 在 X11 与 Wayland 下的主题、缩放、文件对话框及中文输入法表现；
+  - 实现 `PlatformIntegration::toggle_shell_integration` / `is_shell_integration_enabled`，支持 Nautilus / KDE Dolphin / Thunar 用户级右键菜单集成；
+  - 实机验证 `.deb` / `.AppImage` 在 X11 与 Wayland 下的缩放、主题、原生文件对话框及中文输入法表现；
   - 补充 AUR（Arch）/ Flatpak / `.rpm` 分发支持。
-
----
-
-## Quick English Summary
-
-- **Single `main` trunk** (no long-lived OS branches): branch from `main` as `<type>/<scope>-<desc>`, open a focused PR with `Closes #<id>`, and merge via **Squash and merge** after all 6 CI checks pass.
-- **Directory ownership**:
-  - Core & shared UI: `crates/mizar-{format,crypto,chunk,index,core,cli}/`, `crates/mizar-gui/ui/`
-  - Windows: `crates/mizar-gui/src/platform/windows.rs`, `crates/mizar-preview/`, `installer/`
-  - macOS: `crates/mizar-gui/src/platform/macos.rs`, `platform/macos/`
-  - Linux: `crates/mizar-gui/src/platform/linux.rs`, `platform/linux/`
-- **Rules**: keep changes scoped to your platform directory, discuss new dependencies or core edits in an Issue first, keep all 4 locales in sync, and attach screenshots/recordings for macOS or Linux native features.
