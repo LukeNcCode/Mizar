@@ -93,11 +93,7 @@ export default defineConfig({
         sidebarMenuLabel: '目录',
         darkModeSwitchLabel: '外观',
         lightModeSwitchTitle: '切换到浅色模式',
-        darkModeSwitchTitle: '切换到深色模式',
-        editLink: {
-          pattern: 'https://github.com/LukeNcCode/Mizar/edit/main/docs/:path',
-          text: '在 GitHub 上编辑此页'
-        }
+        darkModeSwitchTitle: '切换到深色模式'
       }
     },
 
@@ -134,10 +130,6 @@ export default defineConfig({
         outline: {
           label: 'On this page',
           level: [2, 3]
-        },
-        editLink: {
-          pattern: 'https://github.com/LukeNcCode/Mizar/edit/main/docs/:path',
-          text: 'Edit this page on GitHub'
         }
       }
     }
