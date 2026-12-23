@@ -29,7 +29,7 @@ mizar pack ./videos -o media --split 100M
 
 ### `mizar convert` — 流式转换传统压缩包
 
-零临时文件将 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` 转为 Mizar 格式：
+零临时文件将 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` / `.tar.xz` / `.tar.zst` 及常见 ZIP 容器（`.apk` / `.jar` / `.epub` 等）转为 Mizar 格式：
 
 ```bash
 mizar convert legacy.zip -o converted --tier balanced
@@ -41,26 +41,29 @@ mizar convert encrypted.7z -o vault --tier extreme --input-password oldpass --en
 以下命令的 `<ARCHIVE>` 参数均同时支持**本地路径**、**分卷文件**与 **`http(s)://` 远程 URL**：
 
 ```bash
-# 查看文件列表与压缩包详情
+# 查看文件列表与压缩包详情（支持传统格式、前缀过滤、分页与 --json）
 mizar ls archive.mzb
-mizar info archive.mzb
+mizar ls archive.mzb --prefix docs/ --limit 100 --offset 0 --json
+mizar info archive.mzb --json
 
-# 直接把单个文件流式输出到标准输出
+# 直接把单个文件流式输出到标准输出，或按行/字节截断（支持 .docx/.xlsx/.pptx/.pdf 文本抽取）
 mizar cat archive.mzb docs/readme.md
+mizar cat archive.mzb logs/app.log --lines 100:200 --max-bytes 32768 --json
+mizar cat archive.mzb docs/contract.pdf --lines 1:60 --json
 
-# 解压全部或按路径精准提取（远程 URL 下只下载所选文件分块）
+# 解压全部或按路径精准提取（远程 URL 下只下载所选文件分块，支持 --json）
 mizar extract archive.mzb -d ./out
-mizar extract https://nas.example.com/data.mzb -d ./out -s docs/spec.pdf
+mizar extract https://nas.example.com/data.mzb -d ./out -s docs/spec.pdf --json
 
 # 放行合法高压缩率归档
 mizar extract sparse.zip -d ./out --allow-high-ratio --overwrite
 
-# 全文 / 正则检索（支持单包、远程 URL 或跨整个目录多包并发搜）
-mizar search archive.mzb "关键报错" -i
-mizar search ./all_archives "ERR_[0-9]+" --regex -n 50
+# 全文 / 正则检索（支持单包、远程 URL 或跨整个目录多包并发搜，支持 --json）
+mizar search archive.mzb "关键报错" -i --json
+mizar search ./all_archives "ERR_[0-9]+" --regex -n 50 --json
 
 # 逐块完整性校验
-mizar verify archive.mzb
+mizar verify archive.mzb --json
 ```
 
 ## 增量修改与历史快照
@@ -98,7 +101,7 @@ mizar keys reset shared.mzb --slot 1
 mizar keys revoke shared.mzb --slot 1
 ```
 
-## 挂载、局域网服务与系统集成
+## 挂载、局域网服务、MCP 与系统集成
 
 ```bash
 # Windows 挂载为只读虚拟盘（支持本地、分卷与远程 URL）
@@ -108,18 +111,23 @@ mizar mount archive.mzb --drive M
 mizar serve ./archive.mzb
 mizar serve ./archives_dir --bind 0.0.0.0 --port 8765 --auth user:pass --throttle-kbps 4096
 
+# 启动内置 stdio MCP Server（供 AI 客户端免解压只读查包，详见「AI 与 Agent 集成」）
+mizar mcp --root D:\Archives
+MIZAR_PASSWORD="scoped_key" mizar mcp --archive D:\Archives\vault.mzb
+
 # Windows 资源管理器集成（HKCU，无需管理员）
 mizar preview register
 mizar preview status
 mizar preview unregister
 ```
 
-## 远程鉴权通用参数
+## 通用密码与远程鉴权参数
 
-所有支持 `http(s)://` URL 的子命令（`ls`、`info`、`cat`、`extract`、`search`、`verify`、`history`、`diff`、`mount`）均支持以下参数：
+所有支持读取或 `http(s)://` URL 的子命令（`ls`、`info`、`cat`、`extract`、`search`、`verify`、`history`、`diff`、`mount`、`mcp`）均支持以下参数与环境变量：
 
 | 参数 | 环境变量 | 说明 |
 | :--- | :--- | :--- |
+| `-p, --password <PW>` | `MIZAR_PASSWORD` | 压缩包密码或 MultiScope 子钥匙（脚本/Agent 推荐用环境变量传入；加 `--json` 自动禁用交互提示） |
 | `--http-user <USER>` | — | HTTP Basic / WebDAV 用户名 |
 | `--http-pass <PASS>` | `MIZAR_HTTP_PASS` | HTTP Basic / WebDAV 密码（推荐用环境变量传入） |
 | `--http-token <TOKEN>` | `MIZAR_HTTP_TOKEN` | HTTP Bearer Token 访问令牌（推荐用环境变量传入） |

@@ -67,7 +67,8 @@ export default defineConfig({
               { text: '快速上手', link: '/guide/getting-started' },
               { text: '远程压缩包与鉴权', link: '/guide/remote' },
               { text: '搜索、挂载与分卷', link: '/guide/search-and-mount' },
-              { text: '加密与安全防护', link: '/guide/security' }
+              { text: '加密与安全防护', link: '/guide/security' },
+              { text: 'AI 与 Agent 集成 (MCP)', link: '/guide/ai-and-mcp' }
             ]
           },
           {
@@ -119,7 +120,8 @@ export default defineConfig({
               { text: 'Getting Started', link: '/en/guide/getting-started' },
               { text: 'Remote Archives & Auth', link: '/en/guide/remote' },
               { text: 'Search, Mount & Volumes', link: '/en/guide/search-and-mount' },
-              { text: 'Encryption & Security', link: '/en/guide/security' }
+              { text: 'Encryption & Security', link: '/en/guide/security' },
+              { text: 'AI & Agent Integration (MCP)', link: '/en/guide/ai-and-mcp' }
             ]
           },
           {

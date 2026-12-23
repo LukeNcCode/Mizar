@@ -12,7 +12,7 @@ Remote reading relies on standard HTTP **`Range` requests** (`Accept-Ranges: byt
 4. Mizar validates the server's `ETag` across reads and warns immediately if the remote file is overwritten mid-session.
 
 ::: info Server Requirement
-The host must support HTTP byte ranges (`206 Partial Content`). Object storage (S3 / R2 / OSS), Nginx, Caddy, WebDAV servers, Alist direct links, and the built-in `mizar serve` all support it out of the box.
+The host must support HTTP byte ranges (`206 Partial Content`). Object storage (S3 / R2 / OSS), Nginx, Caddy, WebDAV servers, OpenList / AList direct links, and the built-in `mizar serve` all support it out of the box.
 :::
 
 ## Authentication {#auth}
@@ -22,7 +22,7 @@ The **Authentication** selector in the **Open Remote Archive** dialog authentica
 | Option | When to Use | HTTP Header Sent |
 | :--- | :--- | :--- |
 | **None** | Public direct links, local `mizar serve`, pre-signed URLs | None |
-| **Basic / WebDAV** | Servers using username + password (Synology/NAS, WebDAV cloud drives, Nextcloud, Alist WebDAV) | `Authorization: Basic <base64(user:pass)>` |
+| **Basic / WebDAV** | Servers using username + password (Synology/NAS, WebDAV cloud drives, Nextcloud, OpenList / AList WebDAV) | `Authorization: Basic <base64(user:pass)>` |
 | **Bearer Token** | Private endpoints authenticated by an access token string instead of username/password (file APIs, private GitHub tokens, authenticated object-storage proxies, custom gateways) | `Authorization: Bearer <token>` |
 
 ### About Bearer Token
@@ -31,8 +31,9 @@ If your server, storage proxy, or API provides a token string (such as an API to
 
 If you are opening a public URL or username/password WebDAV share, leave authentication on **None** or **Basic / WebDAV**.
 
-::: warning Cross-Origin Credential Isolation
-When a remote URL responds with a cross-origin HTTP redirect (e.g., to a separate CDN host), Mizar automatically strips `Authorization` headers so credentials or Bearer Tokens are never leaked to third-party origins.
+::: warning Cross-Origin Credential Isolation & History Sanitization
+- When a remote URL responds with a cross-origin HTTP redirect (e.g., to a separate CDN host), Mizar automatically strips `Authorization` headers so credentials or Bearer Tokens are never leaked to third-party origins.
+- Before saving remote URLs to local recent history, Mizar strips embedded `user:pass@` credentials and sensitive query parameters (`token`, `key`, `sig`, `secret`, etc.).
 :::
 
 ## Archive Password & Proxy

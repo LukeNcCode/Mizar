@@ -7,7 +7,7 @@
 
 简体中文 | [English](README_EN.md) | [在线文档](https://lukenccode.github.io/Mizar/)
 
-Mizar 是一个用 Rust 编写的压缩包工具，提供跨平台桌面界面与命令行程序（Windows / macOS / Linux），并在 Windows 上提供资源管理器预览窗格、右键菜单与只读虚拟盘集成。除处理常见的 `.zip`、`.7z`、`.rar`（只读解压）、`.tar`、`.tar.gz` 外，还实现了开放压缩包格式 `MZAR v1.1`（后缀 `.mzf` / `.mzb` / `.mzx`），支持免解压全文检索、HTTP Range 远程按需读取、分目录多密钥加密与追加式快照。
+Mizar 是一个用 Rust 编写的压缩包工具，提供跨平台桌面界面与命令行程序（Windows / macOS / Linux），并在 Windows 上提供资源管理器预览窗格、自定义右键菜单与只读虚拟盘集成。除处理常见的 `.zip`、`.7z`、`.rar`（只读解压）、`.tar`、`.tar.gz`、`.tar.xz`、`.tar.zst` 及常见容器格式（`.apk` / `.jar` / `.epub` 等）外，还实现了开放压缩包格式 `MZAR v1.1`（后缀 `.mzf` / `.mzb` / `.mzx`），支持免解压全文检索、HTTP Range 远程按需读取、分目录多密钥加密与追加式快照。
 
 ![Mizar 桌面界面](assets/demo/home-light.png)
 
@@ -29,8 +29,9 @@ Mizar 是一个用 Rust 编写的压缩包工具，提供跨平台桌面界面�
 - **Windows 只读虚拟盘挂载**：基于 Windows 10/11 内置 Cloud Files API（`cldapi.dll`），无需管理员权限或第三方驱动（Dokany / WinFsp），可将本地、分卷、加密或远程压缩包挂为只读盘符；外部程序访问时在内存中按块解密，切换压缩包或退出后自动卸载。
 - **流式处理与分卷**：大文件打包、`.7z` 写入与 256 MiB 窗口化解压均采用有界内存流式管线；分卷默认命名为 `*.part001.<ext>`（兼容 `.001`），无需合并即可直接浏览、搜索、提取或挂载。
 - **增量快照与空间回收**：支持尾部追加（`append`）、可回溯移除（`remove`）、查看历史与差异（`history` / `diff`）以及空间整理（`compact`）。
-- **传统格式、列表拖出与系统集成**：支持浏览、解压、流式转换 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz`（以及打包 `.zip` / `.7z` / `.tar` / `.tar.gz`）；桌面端支持直接从列表拖出文件/文件夹到桌面或资源管理器快速提取；Windows 端通过 HKCU 注册右键菜单、紧凑右键进度窗、文件图标与资源管理器预览窗格（`Alt+P`，`mizar_preview.dll`），无需管理员权限。
-- **界面与多语言**：桌面端内置简体中文、繁体中文、英文、日文，支持加载外置 JSON 语言文件（见 [docs/LOCALIZATION.md](docs/LOCALIZATION.md)）。
+- **传统格式加密压缩、智能解压与系统集成**：支持浏览、解压、流式转换 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` / `.tar.xz` / `.tar.zst` 及 `.apk` / `.jar` / `.epub` 等容器；打包 `.zip` 支持 ZipCrypto（Windows 资源管理器兼容）与 WinZip AES-256 双加密模式，打包 `.7z` 支持流式 AES-256-SHA256 与强制文件名隐藏；支持**智能解压**、桌面列表直接拖出提取以及 Windows DPAPI 本地密码记忆；Windows 端通过 HKCU 注册**可自定义项的右键菜单**、紧凑进度窗、文件图标与 6 列元数据预览窗格（`Alt+P`，`mizar_preview.dll`），无需管理员权限。
+- **AI 与 Agent 集成（CLI & 内置 MCP）**：`ls` / `info` / `cat` / `search` / `history` / `diff` / `verify` / `extract` 均支持 `--json`、分页与按行/字节截断（支持 `.docx / .xlsx / .pptx / .pdf` 内存文本提取）及 `MIZAR_PASSWORD` 环境变量；内置常驻 stdio MCP 服务 **`mizar mcp`**（单次 Argon2id 解锁缓存 + HTTP Range 块缓存复用 + 默认只读沙箱 + MultiScope 子钥匙密码学隔离）与 [`skills/mizar-archive/SKILL.md`](skills/mizar-archive/SKILL.md)。
+- **预览元数据、设置中心与多语言**：文件列表支持自定义显示并排序原始大小、压缩后大小、修改日期、CRC / BLAKE3 校验值、文件备注与附加信息；统一设置面板（`Ctrl+,`）集成跟随系统 / 浅色 / 深色主题、内置四语（简中 / 繁中 / 英文 / 日文）与外置 JSON 语言包（见 [docs/LOCALIZATION.md](docs/LOCALIZATION.md)）、密码库管理与右键菜单定制。
 
 ## 演示
 
@@ -57,7 +58,7 @@ Mizar 是一个用 Rust 编写的压缩包工具，提供跨平台桌面界面�
 从 [GitHub Releases](https://github.com/LukeNcCode/Mizar/releases/latest) 下载对应版本：
 
 - `Mizar-v*-windows-x86_64-setup.exe`：Windows 用户级安装程序，可选注册右键菜单、预览窗格、文件图标与 `mizar` 命令行路径。
-- `Mizar-v*-windows-x86_64.zip`：Windows 便携压缩包，解压后运行 `mizar-gui.exe`，可在右侧栏底部手动开关系统集成。
+- `Mizar-v*-windows-x86_64.zip`：Windows 便携压缩包，解压后运行 `mizar-gui.exe`，可在右上角 **设置 → 系统集成** 中手动开关并自定义右键菜单与预览窗格。
 - `Mizar-v*-macos-universal.dmg`：macOS 桌面端（Apple Silicon 与 Intel 通用安装包）。
 - `Mizar-v*-linux-x86_64.deb` / `Mizar-v*-linux-x86_64.AppImage`：Linux x86_64 桌面端（Debian/Ubuntu 安装包与通用便携 AppImage）。
 - `mizar-v*-linux-x86_64.tar.gz`：Linux x86_64 静态编译命令行单文件（`musl` + `rustls`，不依赖系统 glibc 与 OpenSSL）。
@@ -121,6 +122,11 @@ mizar history backup.mzb
 mizar diff backup.mzb --from 1 --to 3
 mizar compact backup.mzb
 mizar convert legacy.zip -o upgraded -t balanced
+
+# Agent 友好 JSON 输出、按行读取与内置 stdio MCP Server
+mizar ls backup.mzb --prefix docs/ --limit 50 --json
+mizar cat backup.mzb docs/contract.pdf --lines 1:60 --json
+mizar mcp --root ./archives
 
 # Windows 预览窗格与右键菜单注册
 mizar preview register
