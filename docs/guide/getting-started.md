@@ -11,6 +11,10 @@
 - **`mizar-v*-linux-x86_64.tar.gz`**：Linux x86_64 静态编译命令行单文件（`musl` + `rustls`，不依赖系统 glibc 与 OpenSSL，各发行版通用）。
 - **`mizar-v*-macos-aarch64.tar.gz`**：macOS Apple Silicon 命令行二进制。
 
+::: tip 让 AI 帮你自动下载并配置
+如果你正在使用 Claude Code、Cursor、Antigravity、Codex 等 AI 助手，可以直接复制 [一键 AI 自动部署提示词](/guide/ai-and-mcp#ai-auto-setup) 发给 AI，自动完成对应平台下载、SHA-256 校验、加入 `PATH` 与 MCP/Skill 配置。
+:::
+
 ::: info macOS 首次打开提示（Gatekeeper）
 因为未购买 Apple 付费开发者证书进行公证，macOS 15 及以上首次打开 `.dmg` 里的 `Mizar.app` 时会提示「Apple 无法验证“Mizar”」。将 `Mizar.app` 拖进 **应用程序** 后，任选一种方式放行一次即可正常使用：
 1. 点击弹窗上的 **完成** → 打开 **系统设置 → 隐私与安全性** → 滑到底部找到“已阻止使用 Mizar”并点击 **仍要打开**；

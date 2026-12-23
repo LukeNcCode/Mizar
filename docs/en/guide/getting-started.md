@@ -11,6 +11,10 @@ Download release builds from [GitHub Releases](https://github.com/LukeNcCode/Miz
 - **`mizar-v*-linux-x86_64.tar.gz`**: Statically linked Linux x86_64 CLI binary (`musl` + `rustls`, zero glibc / OpenSSL dependency across distributions).
 - **`mizar-v*-macos-aarch64.tar.gz`**: Standalone macOS Apple Silicon CLI binary.
 
+::: tip Let an AI Agent Install & Configure Mizar for You
+Using Claude Code, Cursor, Antigravity, or Codex? Copy the [One-Click AI Setup Prompt](/en/guide/ai-and-mcp#ai-auto-setup) so your agent automatically downloads the right build, verifies SHA-256, updates `PATH`, and configures MCP / Skill access.
+:::
+
 ::: info macOS First Launch (Gatekeeper)
 Because release builds are not notarized with a paid Apple Developer certificate, macOS 15+ shows "Apple could not verify Mizar" on first open. After dragging `Mizar.app` into **Applications**, approve it once with either option:
 1. Click **Done** on the dialog, open **System Settings → Privacy & Security**, scroll to the bottom, and click **Open Anyway**;

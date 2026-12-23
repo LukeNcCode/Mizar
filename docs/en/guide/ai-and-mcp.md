@@ -9,6 +9,27 @@ Mizar exposes its zero-extract archive engine to AI assistants and coding agents
 
 ---
 
+## One-Click AI Setup Prompt {#ai-auto-setup}
+
+Want your AI agent to handle downloading, checksum verification, PATH setup, and MCP/Skill configuration automatically? Copy the prompt below and send it directly to Claude Code, Cursor, Antigravity, Codex, OpenClaw, or any shell-capable AI assistant:
+
+```text
+Please download, verify, and set up the open-source archive tool Mizar (https://github.com/LukeNcCode/Mizar) on this machine by following these steps:
+
+1. Detect environment: Identify my OS (Windows / macOS / Linux), CPU architecture, and whether `mizar` is already installed.
+2. Download & verify checksum: Fetch the latest release from https://github.com/LukeNcCode/Mizar/releases/latest along with its matching `.sha256` file, and verify the SHA-256 hash before extracting/installing:
+   - Windows x86_64: Prefer the portable bundle `Mizar-v*-windows-x86_64.zip`, extract it to a user folder (e.g. `%LOCALAPPDATA%\Mizar`), and add it to the user `PATH` (ask me first if I want the GUI `setup.exe` installer for Explorer menus instead).
+   - macOS: Download `mizar-v*-macos-aarch64.tar.gz` (CLI) and install `mizar` into `/usr/local/bin` or `~/.local/bin` (and optionally `Mizar-v*-macos-universal.dmg` if I also want the desktop app).
+   - Linux x86_64: Download the statically linked `mizar-v*-linux-x86_64.tar.gz`, place `mizar` in `~/.local/bin`, make it executable, and ensure `~/.local/bin` is on `PATH`.
+3. Verify installation: Run `mizar --version` and `mizar mcp --help` to confirm both the CLI and built-in MCP server work.
+4. Configure AI integration (first ask me which archive folder or pinned archive file I want to grant access to):
+   - If this client supports Agent Skills, also install the official skill from https://raw.githubusercontent.com/LukeNcCode/Mizar/main/skills/mizar-archive/SKILL.md.
+   - If this client supports MCP, add a stdio MCP server named `mizar` with command `mizar` (or its full path) and args `["mcp", "--root", "<approved-folder>"]`. Keep it strictly read-only by default (do NOT enable `--allow-extract` or `--allow-remote` unless I explicitly ask). If I provide an archive password or MultiScope scoped key, place it in `env.MIZAR_PASSWORD` rather than command args.
+5. Smoke test: Run a quick read-only check (`mizar ls --json` or `archive_list`) and summarize the installed binary path, config file updated, and example commands.
+```
+
+---
+
 ## Option 1: Agent-Friendly CLI & Skill
 
 Core inspection and extraction subcommands support structured, non-interactive flags designed for agents and scripts:

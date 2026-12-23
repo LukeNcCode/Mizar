@@ -9,6 +9,27 @@ Mizar 原生支持将压缩包能力无缝接入各类 AI 助手与 Agent，并�
 
 ---
 
+## 一键复制给 AI 自动下载部署 {#ai-auto-setup}
+
+不想手动下载和写配置文件？直接点击下方代码块右上角的复制按钮，把整段提示词发给你的 AI 助手（Claude Code、Cursor、Antigravity、Codex、OpenClaw 等），它会根据你的操作系统自动完成下载、校验、配置与冒烟测试：
+
+```text
+请帮我在当前电脑上自动下载并部署开源压缩工具 Mizar（仓库：https://github.com/LukeNcCode/Mizar），按以下步骤执行：
+
+1. 环境识别：检测当前操作系统（Windows / macOS / Linux）与 CPU 架构，并检查是否已安装 `mizar`。
+2. 下载并校验：从 GitHub Releases（https://github.com/LukeNcCode/Mizar/releases/latest）获取对应平台的最新安装包或命令行版本，同时下载对应的 `.sha256` 文件并核对 SHA-256 校验和：
+   - Windows x86_64：优先下载便携包 `Mizar-v*-windows-x86_64.zip` 解压到用户目录（如 `%LOCALAPPDATA%\Mizar`）并将目录加入用户 `PATH`（如需桌面快捷方式和右键菜单，可询问我是否改用 `setup.exe`）
+   - macOS：下载 `mizar-v*-macos-aarch64.tar.gz`（CLI）并放到 `/usr/local/bin` 或 `~/.local/bin`；如我也需要桌面端则下载 `Mizar-v*-macos-universal.dmg`
+   - Linux x86_64：下载静态单文件 `mizar-v*-linux-x86_64.tar.gz` 并把 `mizar` 放到 `~/.local/bin`（赋予可执行权限并确认在 `PATH` 中）
+3. 安装校验：运行 `mizar --version` 与 `mizar mcp --help` 确认命令行与 MCP 模块可用。
+4. 配置 AI 接入（执行前先向我确认要授权给 AI 读取的压缩包目录或单个压缩包路径）：
+   - 如果当前客户端支持 Agent Skills，同时下载并安装官方 Skill：https://raw.githubusercontent.com/LukeNcCode/Mizar/main/skills/mizar-archive/SKILL.md
+   - 如果当前客户端支持 MCP，自动写入名为 `mizar` 的 stdio MCP 配置：command 为 `mizar`（或绝对路径），args 为 `["mcp", "--root", "<我确认的目录>"]`（默认保持严格只读，不要擅自开启 `--allow-extract` 或 `--allow-remote`；如我提供了 MultiScope 子钥匙或密码，写入 `env.MIZAR_PASSWORD`，不要明文拼在 args 里）。
+5. 完成验收：用 `mizar ls --json` 或调用 `archive_list` 做一次只读连通性测试，并把安装路径、配置文件路径以及常用示例回复给我。
+```
+
+---
+
 ## 方式一：Agent 友好型 CLI 与 Skill
 
 `mizar` CLI 的核心查询与提取命令均提供面向 Agent 优化的结构化参数：
