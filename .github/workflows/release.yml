@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.3-dev" }
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.4-dev" }
           $ver = $tag.TrimStart('v')
           $stage = "dist/Mizar-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null

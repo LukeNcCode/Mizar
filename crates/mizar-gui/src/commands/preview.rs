@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use mizar_core::legacy::{read_legacy_file, read_legacy_file_prefix};
 use mizar_core::MizarError;
+use mizar_format::path_safety::normalize_archive_path;
+use mizar_format::FormatError;
 use tauri::State;
 
 use crate::dto::{ImagePreviewDto, TextPreviewDto};
@@ -62,7 +64,8 @@ pub async fn preview_image(
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         (guard.archive.clone(), guard.legacy.clone())
     };
-    let ap = archive_path.clone();
+    let ap = normalize_archive_path(&archive_path)
+        .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?;
     tauri::async_runtime::spawn_blocking(move || {
         // Pre-flight size check BEFORE decompressing/reading the image into RAM!
         if let Some(ref leg) = leg_opt {
@@ -133,7 +136,14 @@ pub async fn preview_image(
             image::ImageFormat::Gif => "image/gif",
             image::ImageFormat::Bmp => "image/bmp",
             image::ImageFormat::Ico => "image/x-icon",
-            _ => "image/png",
+            _ => {
+                return Err(CmdError::loc(
+                    "当前图片格式暂不支持内置预览，请双击用系统看图软件打开",
+                    "目前圖片格式暫不支援內建預覽，請雙擊用系統檢視程式開啟",
+                    "This image format is not supported by the built-in viewer; double-click to open externally",
+                    "この画像形式は内蔵プレビュー非対応です。外部アプリで開いてください",
+                ));
+            }
         };
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(ImagePreviewDto {
@@ -167,8 +177,8 @@ pub fn is_safe_native_open_ext(archive_path: &str) -> bool {
             // Media
             | "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus"
             | "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v"
-            // Plain text / docs / config (excludes .html/.htm/.js/.vbs/.ps1/.bat/.cmd/.hta/.reg/.inf)
-            | "txt" | "md" | "markdown" | "log" | "json" | "xml" | "yaml" | "yml" | "toml"
+            // Plain text / docs / config (excludes .html/.htm/.xml/.js/.vbs/.ps1/.bat/.cmd/.hta/.reg/.inf)
+            | "txt" | "md" | "markdown" | "log" | "json" | "yaml" | "yml" | "toml"
             | "ini" | "cfg" | "conf" | "sql" | "css" | "rs" | "c" | "h" | "cpp" | "hpp"
             | "go" | "java" | "ts" | "tsx" | "jsx"
     )
@@ -190,10 +200,12 @@ pub async fn open_native(
     archive_path: String,
 ) -> Result<String, CmdError> {
     const MAX_NATIVE_OPEN_BYTES: u64 = 256 * 1024 * 1024;
-    if !is_safe_native_open_ext(&archive_path) {
+    let ap = normalize_archive_path(&archive_path)
+        .map_err(|e| CmdError::from_mizar(MizarError::Format(FormatError::from(e))))?;
+    if !is_safe_native_open_ext(&ap) {
         return Err(CmdError {
             code: "SECURITY_BLOCK",
-            message: format!("direct launch of '{archive_path}' is blocked (executable, script, macro document, or unverified type); extract manually first"),
+            message: format!("direct launch of '{ap}' is blocked (executable, script, macro document, or unverified type); extract manually first"),
         });
     }
     let (arc_opt, leg_opt, sandbox_root, seq) = {
@@ -207,7 +219,6 @@ pub async fn open_native(
         )
     };
 
-    let ap = archive_path.clone();
     let temp_file = tauri::async_runtime::spawn_blocking(move || {
         // Pre-flight size check before allocating RAM for ephemeral native launch
         if let Some(ref leg) = leg_opt {
@@ -260,9 +271,8 @@ pub async fn open_native(
     .await
     .map_err(|e| CmdError::plain(e.to_string()))??;
 
-    if let Ok(mut guard) = state.session.lock() {
-        guard.ephemeral_files.push(temp_file);
-    }
+    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+    guard.ephemeral_files.push(temp_file);
     Ok(archive_path)
 }
 

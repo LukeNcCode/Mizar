@@ -244,7 +244,7 @@ impl HttpArchiveReader {
             .timeout_read(timeout)
             .timeout_write(timeout)
             .redirects(0)
-            .user_agent("Mizar/0.2.3");
+            .user_agent(concat!("Mizar/", env!("CARGO_PKG_VERSION")));
 
         #[cfg(not(target_os = "linux"))]
         {
@@ -500,19 +500,42 @@ impl HttpArchiveReader {
                         }
                     }
 
-                    let expected_len = (cr_end - cr_start + 1) as usize;
-                    let req_max_len = (end - start + 1) as usize;
-                    if expected_len > req_max_len {
+                    let expected_len_u64 = cr_end
+                        .checked_sub(cr_start)
+                        .and_then(|d| d.checked_add(1))
+                        .ok_or_else(|| {
+                            (
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "服务器返回的 Content-Range 长度溢出",
+                                ),
+                                false,
+                            )
+                        })?;
+                    let req_max_len_u64 = end
+                        .checked_sub(start)
+                        .and_then(|d| d.checked_add(1))
+                        .ok_or_else(|| {
+                            (
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "请求 Range 长度溢出",
+                                ),
+                                false,
+                            )
+                        })?;
+                    if expected_len_u64 > req_max_len_u64 {
                         return Err((
                             io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!(
-                                    "服务器返回字节数超出请求范围（请求 {req_max_len}，返回 {expected_len}）"
+                                    "服务器返回字节数超出请求范围（请求 {req_max_len_u64}，返回 {expected_len_u64}）"
                                 ),
                             ),
                             false,
                         ));
                     }
+                    let expected_len = expected_len_u64 as usize;
 
                     let mut data = Vec::with_capacity(expected_len);
                     resp.into_reader()
@@ -560,11 +583,17 @@ impl HttpArchiveReader {
                     return Err((io::Error::other(msg), retryable));
                 }
                 Err(ureq::Error::Transport(t)) => {
+                    let kind = t.kind();
+                    let detail = t
+                        .message()
+                        .map(sanitize_transport_msg)
+                        .filter(|s| !s.is_empty());
+                    let msg = match detail {
+                        Some(d) => format!("网络连接失败（{kind:?}）：{d}"),
+                        None => format!("网络连接失败（{kind:?}）"),
+                    };
                     return Err((
-                        io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            format!("网络连接失败：{t}"),
-                        ),
+                        io::Error::new(io::ErrorKind::ConnectionAborted, msg),
                         true,
                     ));
                 }
@@ -927,6 +956,31 @@ fn parse_content_range(hdr: &str) -> Option<(u64, u64, u64)> {
     let start = start_s.trim().parse::<u64>().ok()?;
     let end = end_s.trim().parse::<u64>().ok()?;
     Some((start, end, total))
+}
+
+fn sanitize_transport_msg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
+            .unwrap_or(after.len());
+        let token = &after[..end];
+        if let Ok(mut u) = Url::parse(token) {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            out.push_str(u.as_str());
+        } else {
+            out.push_str("<url>");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn map_http_err(err: io::Error) -> MizarError {

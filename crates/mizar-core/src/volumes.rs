@@ -365,6 +365,13 @@ fn read_file_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()
         use std::os::unix::fs::FileExt;
         file.read_exact_at(buf, offset)
     }
+    #[cfg(not(any(windows, unix)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
 }
 
 /// Splits an existing `.mzf / .mzb / .mzx` archive into numbered volumes (`archive.mzb.001`, `.002`, ...).

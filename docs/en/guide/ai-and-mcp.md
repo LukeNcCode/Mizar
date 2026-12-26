@@ -88,7 +88,9 @@ Run `mizar mcp` to start a standard stdio JSON-RPC 2.0 MCP server (compatible wi
 | `archive_history` | Read-only | List append-only snapshots inside a Mizar archive |
 | `archive_diff` | Read-only | Diff added, modified, and removed files between two snapshots |
 | `archive_verify` | Read-only | Verify AEAD chunk authentication tags and file integrity hashes |
-| `archive_extract` | Opt-in | Only exposed with `--allow-extract` and jailed inside `--extract-root` (or `--root`) |
+| `archive_extract` | Opt-in | Only exposed with `--allow-extract` and jailed inside `--extract-root` (or `--root`); supports `smart` mode |
+| `archive_pack` | Opt-in | Only exposed with `--allow-write`, `--root` (input sandbox), and `--write-root` (or `--root`); packs `.mzf/.mzb/.mzx/.zip/.7z/.tar/.tar.gz` |
+| `archive_convert` | Opt-in | Only exposed with `--allow-write` and jailed inside `--write-root` (or `--root`); bidirectional conversion with `preserve_password` |
 
 ### Client Configuration Examples
 
@@ -173,6 +175,8 @@ Add to Claude Desktop (`claude_desktop_config.json`), Cursor, Cherry Studio, or 
 | `--allow-remote` | Allow opening arbitrary `http(s)://` URLs (disabled by default to prevent SSRF) |
 | `--allow-extract` | Opt in to exposing `archive_extract` (requires `--extract-root` or `--root`) |
 | `--extract-root <DIR>` | Sandbox directory jail for `archive_extract` outputs (repeatable) |
+| `--allow-write` | Opt in to exposing `archive_pack` and `archive_convert` (requires `--write-root` or `--root`) |
+| `--write-root <DIR>` | Sandbox directory jail for `archive_pack` and `archive_convert` outputs (repeatable) |
 | `--max-sessions <N>` | Maximum cached `MizarArchive` sessions in RAM (default `8`, range `1..=32`) |
 | `-p, --password <PW>` | Default archive or MultiScope key (prefer `MIZAR_PASSWORD` env var) |
 | `--http-user / --http-pass / --http-token / --proxy` | Remote authentication and proxy flags (`MIZAR_HTTP_PASS` / `MIZAR_HTTP_TOKEN` supported) |

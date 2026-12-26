@@ -11,12 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
+use aes::cipher::{generic_array::GenericArray, BlockEncryptMut, KeyIvInit};
 use mizar_chunk::{
     is_incompressible_extension, lzma2_raw_encode_7z, lzma2_raw_encode_stream_7z,
 };
 use rayon::prelude::*;
+use sha2::Digest;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{MizarError, ProgressCallback, ProgressEvent};
+
+type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
+/// Official 7-Zip standard SHA-256 KDF iteration exponent: 2^19 = 524,288 rounds.
+const SEVENZ_AES_NUM_CYCLES_POWER: u8 = 19;
+const SEVENZ_AES_METHOD_ID: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
 
 // 7z v0.4 NID constants (official 7zFormat.txt)
 const K_END: u8 = 0x00;
@@ -50,6 +58,158 @@ enum FolderCodec {
     Lzma2 { prop: u8 },
 }
 
+#[derive(Clone)]
+struct FolderAes {
+    /// 34-byte 7z AES256SHA256 coder property: [b0, b1, salt(16), iv(16)]
+    props: [u8; 34],
+    /// Exact unpadded byte length BEFORE AES-256-CBC zero-padding
+    pre_aes_size: u64,
+}
+
+fn encode_7z_password_utf16le(password: &str) -> Zeroizing<Vec<u8>> {
+    let mut out = Vec::with_capacity(password.len() * 2);
+    for u in password.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    Zeroizing::new(out)
+}
+
+fn derive_7z_aes_params(pw_utf16le: &[u8]) -> ([u8; 34], Zeroizing<[u8; 32]>, [u8; 16]) {
+    let salt = mizar_crypto::generate_salt();
+    let iv = mizar_crypto::generate_salt();
+    let mut props = [0u8; 34];
+    props[0] = (SEVENZ_AES_NUM_CYCLES_POWER & 0x3f) | 0xc0; // salt_flag | iv_flag | power
+    props[1] = 0xff; // (16 - 1) << 4 | (16 - 1)
+    props[2..18].copy_from_slice(&salt);
+    props[18..34].copy_from_slice(&iv);
+
+    let mut sha = sha2::Sha256::new();
+    let mut counter = [0u8; 8];
+    for _ in 0..(1u32 << SEVENZ_AES_NUM_CYCLES_POWER) {
+        sha.update(salt);
+        sha.update(pw_utf16le);
+        sha.update(counter);
+        for b in &mut counter {
+            *b = b.wrapping_add(1);
+            if *b != 0 {
+                break;
+            }
+        }
+    }
+    let key: [u8; 32] = sha.finalize_reset().into();
+    // Overwrite SHA-256 internal message block buffer before dropping
+    sha.update([0u8; 64]);
+    let _ = sha.finalize();
+    (props, Zeroizing::new(key), iv)
+}
+
+fn encrypt_7z_buffer(plain: &[u8], pw_utf16le: &[u8]) -> (Vec<u8>, FolderAes) {
+    let (props, key, iv) = derive_7z_aes_params(pw_utf16le);
+    let mut enc = Aes256CbcEnc::new(GenericArray::from_slice(&*key), GenericArray::from_slice(&iv));
+    let padded_len = ((plain.len() + 15) / 16) * 16;
+    let mut out = vec![0u8; padded_len];
+    out[..plain.len()].copy_from_slice(plain);
+    for chunk in out.chunks_exact_mut(16) {
+        enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+    }
+    (
+        out,
+        FolderAes {
+            props,
+            pre_aes_size: plain.len() as u64,
+        },
+    )
+}
+
+struct Aes256CbcStreamWriter<'a, W: Write> {
+    inner: &'a mut W,
+    enc: Aes256CbcEnc,
+    buf: [u8; 16],
+    buf_len: usize,
+    raw_written: u64,
+    packed_written: u64,
+}
+
+impl<'a, W: Write> Aes256CbcStreamWriter<'a, W> {
+    fn new(inner: &'a mut W, key: &[u8; 32], iv: &[u8; 16]) -> Self {
+        Self {
+            inner,
+            enc: Aes256CbcEnc::new(GenericArray::from_slice(key), GenericArray::from_slice(iv)),
+            buf: [0u8; 16],
+            buf_len: 0,
+            raw_written: 0,
+            packed_written: 0,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<(u64, u64)> {
+        if self.buf_len > 0 {
+            for b in &mut self.buf[self.buf_len..] {
+                *b = 0;
+            }
+            self.enc.encrypt_block_mut(GenericArray::from_mut_slice(&mut self.buf));
+            self.inner.write_all(&self.buf)?;
+            self.packed_written = self.packed_written.saturating_add(16);
+            self.buf.zeroize();
+            self.buf_len = 0;
+        }
+        Ok((self.raw_written, self.packed_written))
+    }
+}
+
+impl<W: Write> Write for Aes256CbcStreamWriter<'_, W> {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total_in = data.len();
+        self.raw_written = self.raw_written.saturating_add(total_in as u64);
+        if self.buf_len > 0 {
+            let need = 16 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return Ok(total_in);
+            }
+            self.buf[self.buf_len..16].copy_from_slice(&data[..need]);
+            self.enc.encrypt_block_mut(GenericArray::from_mut_slice(&mut self.buf));
+            self.inner.write_all(&self.buf)?;
+            self.packed_written = self.packed_written.saturating_add(16);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        let full_len = (data.len() / 16) * 16;
+        if full_len > 0 {
+            let mut tmp = vec![0u8; full_len.min(64 * 1024)];
+            let mut pos = 0usize;
+            while pos < full_len {
+                let take = (full_len - pos).min(tmp.len());
+                tmp[..take].copy_from_slice(&data[pos..pos + take]);
+                for blk in tmp[..take].chunks_exact_mut(16) {
+                    self.enc.encrypt_block_mut(GenericArray::from_mut_slice(blk));
+                }
+                self.inner.write_all(&tmp[..take])?;
+                self.packed_written = self.packed_written.saturating_add(take as u64);
+                pos += take;
+            }
+        }
+        let rem = &data[full_len..];
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+        Ok(total_in)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Drop for Aes256CbcStreamWriter<'_, W> {
+    fn drop(&mut self) {
+        self.buf.zeroize();
+        self.buf_len = 0;
+    }
+}
+
 struct FileMeta {
     arc_path: String,
     size: u64,
@@ -59,6 +219,7 @@ struct FileMeta {
 
 struct WrittenFolder {
     codec: FolderCodec,
+    aes: Option<FolderAes>,
     packed_size: u64,
     unpack_size: u64,
     folder_crc32: u32,
@@ -135,15 +296,22 @@ fn ext_sort_key(arc_path: &str) -> String {
     }
 }
 
-/// Writes a 100% standard v0.4 solid `.7z` archive using Mizar's vendored 7-Zip 26.06
-/// multi-threaded AVX2 LZMA2 encoder.
-pub fn write_fast_7z(
+/// Writes a 100% standard v0.4 solid `.7z` archive with optional AES-256-SHA256 encryption.
+/// When `password` is `Some(non_empty)`:
+/// - Uses official 7-Zip standard `num_cycles_power = 19` (524,288 SHA-256 rounds)
+/// - Generates fresh CSPRNG 16-byte salt + 16-byte IV independently per folder AND for the header
+/// - Unconditionally encrypts the archive header (`kEncodedHeader`) regardless of archive size.
+pub fn write_fast_7z_with_password(
     items: &[(PathBuf, String, u64)],
     dest_path: &Path,
     total_raw: u64,
+    password: Option<&str>,
     phase_name: &str,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), MizarError> {
+    let pw_utf16le = password
+        .filter(|s| !s.is_empty())
+        .map(encode_7z_password_utf16le);
     let mut empty_files: Vec<FileMeta> = Vec::new();
     let mut comp_items: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut copy_items: Vec<(PathBuf, String, u64)> = Vec::new();
@@ -270,6 +438,7 @@ pub fn write_fast_7z(
 
         struct EncodedFolder {
             codec: FolderCodec,
+            aes: Option<FolderAes>,
             payload: Vec<u8>,
             unpack_size: u64,
             folder_crc32: u32,
@@ -277,6 +446,7 @@ pub fn write_fast_7z(
             toctou_empty: Vec<FileMeta>,
         }
 
+        let pw_ref = pw_utf16le.as_deref();
         let encoded_wave: Vec<EncodedFolder> = wave
             .par_iter()
             .map(|pf| -> Result<EncodedFolder, MizarError> {
@@ -315,6 +485,7 @@ pub fn write_fast_7z(
                 if unpack_size == 0 || files.is_empty() {
                     return Ok(EncodedFolder {
                         codec: FolderCodec::Copy,
+                        aes: None,
                         payload: Vec::new(),
                         unpack_size: 0,
                         folder_crc32: 0,
@@ -324,7 +495,7 @@ pub fn write_fast_7z(
                 }
                 let folder_crc32 = folder_hasher.finalize();
 
-                let (codec, payload) = if pf.use_copy || raw_buf.len() < 32 {
+                let (codec, pre_aes_payload) = if pf.use_copy || raw_buf.len() < 32 {
                     (FolderCodec::Copy, raw_buf)
                 } else {
                     let dict = raw_buf.len().clamp(64 * 1024, 16 * 1024 * 1024) as u32;
@@ -334,6 +505,13 @@ pub fn write_fast_7z(
                     } else {
                         (FolderCodec::Copy, raw_buf)
                     }
+                };
+
+                let (payload, aes) = if let Some(pw) = pw_ref {
+                    let (ct, aes_meta) = encrypt_7z_buffer(&pre_aes_payload, pw);
+                    (ct, Some(aes_meta))
+                } else {
+                    (pre_aes_payload, None)
                 };
 
                 let done = done_bytes_atomic.fetch_add(unpack_size, Ordering::Relaxed) + unpack_size;
@@ -357,6 +535,7 @@ pub fn write_fast_7z(
 
                 Ok(EncodedFolder {
                     codec,
+                    aes,
                     payload,
                     unpack_size,
                     folder_crc32,
@@ -378,6 +557,7 @@ pub fn write_fast_7z(
             data_cursor += packed_size;
             written_folders.push(WrittenFolder {
                 codec: ef.codec,
+                aes: ef.aes,
                 packed_size,
                 unpack_size: ef.unpack_size,
                 folder_crc32: ef.folder_crc32,
@@ -394,32 +574,74 @@ pub fn write_fast_7z(
             let mtime_filetime = disk_mtime_filetime(&disk_path);
             let mut hasher = crc32fast::Hasher::new();
             let mut file_bytes: u64 = 0;
-            loop {
-                let n = match src.read(&mut copy_buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                hasher.update(&copy_buf[..n]);
-                out.write_all(&copy_buf[..n])?;
-                file_bytes += n as u64;
-                let done = done_bytes_atomic.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-                if let Some(cb) = progress {
-                    let frac = if total_raw > 0 {
-                        (done as f32 / total_raw as f32).min(0.98)
-                    } else {
-                        0.98
+
+            let (packed_bytes, aes_meta) = if let Some(ref pw) = pw_utf16le {
+                let (props, key, iv) = derive_7z_aes_params(pw);
+                let mut aes_w = Aes256CbcStreamWriter::new(&mut out, &key, &iv);
+                loop {
+                    let n = match src.read(&mut copy_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
                     };
-                    cb(ProgressEvent {
-                        phase: phase_name.to_string(),
-                        fraction: frac,
-                        done_bytes: done,
-                        total_bytes: total_raw,
-                        detail: arc_path.clone(),
-                    });
+                    hasher.update(&copy_buf[..n]);
+                    aes_w.write_all(&copy_buf[..n])?;
+                    file_bytes += n as u64;
+                    let done = done_bytes_atomic.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done as f32 / total_raw as f32).min(0.98)
+                        } else {
+                            0.98
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.to_string(),
+                            fraction: frac,
+                            done_bytes: done,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
                 }
-            }
+                let (raw_w, packed_w) = aes_w.finish()?;
+                (
+                    packed_w,
+                    Some(FolderAes {
+                        props,
+                        pre_aes_size: raw_w,
+                    }),
+                )
+            } else {
+                loop {
+                    let n = match src.read(&mut copy_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    hasher.update(&copy_buf[..n]);
+                    out.write_all(&copy_buf[..n])?;
+                    file_bytes += n as u64;
+                    let done = done_bytes_atomic.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    if let Some(cb) = progress {
+                        let frac = if total_raw > 0 {
+                            (done as f32 / total_raw as f32).min(0.98)
+                        } else {
+                            0.98
+                        };
+                        cb(ProgressEvent {
+                            phase: phase_name.to_string(),
+                            fraction: frac,
+                            done_bytes: done,
+                            total_bytes: total_raw,
+                            detail: arc_path.clone(),
+                        });
+                    }
+                }
+                (file_bytes, None)
+            };
+
             if file_bytes == 0 {
                 empty_files.push(FileMeta {
                     arc_path,
@@ -430,10 +652,11 @@ pub fn write_fast_7z(
                 continue;
             }
             let crc = hasher.finalize();
-            data_cursor += file_bytes;
+            data_cursor += packed_bytes;
             written_folders.push(WrittenFolder {
                 codec: FolderCodec::Copy,
-                packed_size: file_bytes,
+                aes: aes_meta,
+                packed_size: packed_bytes,
                 unpack_size: file_bytes,
                 folder_crc32: crc,
                 files: vec![FileMeta {
@@ -507,14 +730,38 @@ pub fn write_fast_7z(
                 arc_path: &arc_path,
                 progress,
             };
-            let (prop, bytes_read, bytes_written) = lzma2_raw_encode_stream_7z(
-                &mut reader,
-                &mut out,
-                actual_meta_len,
-                5,
-                dict,
-                stream_threads,
-            )?;
+            let (prop, bytes_read, bytes_written, aes_meta) = if let Some(ref pw) = pw_utf16le {
+                let (props, key, iv) = derive_7z_aes_params(pw);
+                let mut aes_w = Aes256CbcStreamWriter::new(&mut out, &key, &iv);
+                let (prop, bytes_read, _lzma_out) = lzma2_raw_encode_stream_7z(
+                    &mut reader,
+                    &mut aes_w,
+                    actual_meta_len,
+                    5,
+                    dict,
+                    stream_threads,
+                )?;
+                let (raw_w, packed_w) = aes_w.finish()?;
+                (
+                    prop,
+                    bytes_read,
+                    packed_w,
+                    Some(FolderAes {
+                        props,
+                        pre_aes_size: raw_w,
+                    }),
+                )
+            } else {
+                let (prop, bytes_read, bytes_written) = lzma2_raw_encode_stream_7z(
+                    &mut reader,
+                    &mut out,
+                    actual_meta_len,
+                    5,
+                    dict,
+                    stream_threads,
+                )?;
+                (prop, bytes_read, bytes_written, None)
+            };
             let crc = reader.hasher.finalize();
             if bytes_read == 0 {
                 // Roll back any empty-stream LZMA2 terminator bytes if file became 0-byte during read
@@ -533,6 +780,7 @@ pub fn write_fast_7z(
             data_cursor += bytes_written;
             written_folders.push(WrittenFolder {
                 codec: FolderCodec::Lzma2 { prop },
+                aes: aes_meta,
                 packed_size: bytes_written,
                 unpack_size: bytes_read,
                 folder_crc32: crc,
@@ -551,8 +799,29 @@ pub fn write_fast_7z(
     // Build standard 7z Header
     let raw_header = build_7z_header(&written_folders, &empty_files);
 
-    // Compress header with LZMA2 (kEncodedHeader) when header is sizable (> 512 bytes)
-    let final_header = if raw_header.len() > 512 {
+    // When password-protected, UNCONDITIONALLY encrypt the header (kEncodedHeader with fresh Salt/IV)
+    // regardless of archive size so filenames, sizes, timestamps, and CRCs are never leaked in plaintext!
+    let final_header = if let Some(ref pw) = pw_utf16le {
+        let dict = (raw_header.len() as u32).clamp(4096, 1024 * 1024);
+        let (hdr_codec, pre_aes_hdr) = match lzma2_raw_encode_7z(&raw_header, 5, dict, 1) {
+            Ok((prop, comp)) if comp.len() < raw_header.len() => {
+                (FolderCodec::Lzma2 { prop }, comp)
+            }
+            _ => (FolderCodec::Copy, raw_header.clone()),
+        };
+        let (enc_hdr, hdr_aes) = encrypt_7z_buffer(&pre_aes_hdr, pw);
+        let pack_pos = data_cursor;
+        out.write_all(&enc_hdr)?;
+        data_cursor += enc_hdr.len() as u64;
+        build_encoded_header_stub(
+            pack_pos,
+            enc_hdr.len() as u64,
+            raw_header.len() as u64,
+            crc32fast::hash(&raw_header),
+            hdr_codec,
+            Some(&hdr_aes),
+        )
+    } else if raw_header.len() > 512 {
         let dict = (raw_header.len() as u32).clamp(4096, 1024 * 1024);
         match lzma2_raw_encode_7z(&raw_header, 5, dict, 1) {
             Ok((prop, comp)) if comp.len() + 48 < raw_header.len() => {
@@ -564,7 +833,8 @@ pub fn write_fast_7z(
                     comp.len() as u64,
                     raw_header.len() as u64,
                     crc32fast::hash(&raw_header),
-                    prop,
+                    FolderCodec::Lzma2 { prop },
+                    None,
                 )
             }
             _ => raw_header,
@@ -597,8 +867,7 @@ pub fn write_fast_7z(
     Ok(())
 }
 
-fn write_folder_coder(h: &mut Vec<u8>, codec: FolderCodec) {
-    write_7z_u64(h, 1); // NumCoders = 1
+fn write_single_codec(h: &mut Vec<u8>, codec: FolderCodec) {
     match codec {
         FolderCodec::Copy => {
             h.push(0x01); // id_size=1, simple coder, no attributes
@@ -613,14 +882,36 @@ fn write_folder_coder(h: &mut Vec<u8>, codec: FolderCodec) {
     }
 }
 
+fn write_folder_coder(h: &mut Vec<u8>, codec: FolderCodec, aes: Option<&FolderAes>) {
+    if let Some(a) = aes {
+        // 2-coder pipeline matching 7z v0.4 & sevenz-rust UnpackInfo:
+        // Coder 0: AES256SHA256 (decrypts packed stream) -> Coder 1: LZMA2 / Copy
+        write_7z_u64(h, 2);
+        // Coder 0: AES256SHA256
+        h.push((SEVENZ_AES_METHOD_ID.len() as u8) | 0x20);
+        h.extend_from_slice(&SEVENZ_AES_METHOD_ID);
+        write_7z_u64(h, a.props.len() as u64);
+        h.extend_from_slice(&a.props);
+        // Coder 1: LZMA2 or Copy
+        write_single_codec(h, codec);
+        // BindPair: Coder 1 in_index = 1 <- Coder 0 out_index = 0
+        write_7z_u64(h, 1);
+        write_7z_u64(h, 0);
+    } else {
+        write_7z_u64(h, 1); // NumCoders = 1
+        write_single_codec(h, codec);
+    }
+}
+
 fn build_encoded_header_stub(
     pack_pos: u64,
     packed_len: u64,
     unpack_len: u64,
     unpack_crc: u32,
-    lzma2_prop: u8,
+    codec: FolderCodec,
+    aes: Option<&FolderAes>,
 ) -> Vec<u8> {
-    let mut h = Vec::with_capacity(64);
+    let mut h = Vec::with_capacity(96);
     h.push(K_ENCODED_HEADER);
 
     // PackInfo
@@ -636,8 +927,11 @@ fn build_encoded_header_stub(
     h.push(K_FOLDER);
     write_7z_u64(&mut h, 1);
     h.push(0); // External = 0
-    write_folder_coder(&mut h, FolderCodec::Lzma2 { prop: lzma2_prop });
+    write_folder_coder(&mut h, codec, aes);
     h.push(K_CODERS_UNPACK_SIZE);
+    if let Some(a) = aes {
+        write_7z_u64(&mut h, a.pre_aes_size);
+    }
     write_7z_u64(&mut h, unpack_len);
     h.push(K_CRC);
     h.push(1); // AllAreDefined = 1
@@ -671,10 +965,13 @@ fn build_7z_header(folders: &[WrittenFolder], empty_files: &[FileMeta]) -> Vec<u
         write_7z_u64(&mut h, folders.len() as u64);
         h.push(0); // External = 0
         for f in folders {
-            write_folder_coder(&mut h, f.codec);
+            write_folder_coder(&mut h, f.codec, f.aes.as_ref());
         }
         h.push(K_CODERS_UNPACK_SIZE);
         for f in folders {
+            if let Some(ref a) = f.aes {
+                write_7z_u64(&mut h, a.pre_aes_size);
+            }
             write_7z_u64(&mut h, f.unpack_size);
         }
         h.push(K_CRC);

@@ -47,8 +47,13 @@ mizar diff backup.mzb --from 1 --to 2 --json
 # 6. Verify cryptographic integrity
 mizar verify backup.mzb --json
 
-# 7. Extract ONLY specific files (zero full download on remote HTTP Range URLs)
+# 7. Extract ONLY specific files (or --smart for Smart Extract)
 mizar extract https://nas.example.com/archive.mzb -s docs/spec.pdf -d ./out --json
+mizar extract archive.zip -d ./out --smart --json
+
+# 8. Pack or convert between Mizar and .zip/.7z/.tar/.tar.gz (supports encryption)
+mizar pack ./docs -o share.zip --encrypt --zip-encryption zipcrypto --json
+mizar convert vault.mzb -o archive.7z --preserve-password --json
 ```
 
 ## MultiScope Least-Privilege Pattern

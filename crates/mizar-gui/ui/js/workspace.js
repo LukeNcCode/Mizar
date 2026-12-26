@@ -1,7 +1,7 @@
 /* Mizar GUI — workspace.js */
-import { RECENT_KEY, buildDirHierarchy, calcSavedPct, computeDirTree, computeVisibleRows, ensureAncestorsExpanded, esc, formatBytes, formatEncryption, formatFileKind, formatTier, i18n, invoke, parseErr, rowKey, state, t } from './state.js';
+import { DEFAULT_VISIBLE_COLS, RECENT_KEY, buildDirHierarchy, calcSavedPct, computeDirTree, computeVisibleRows, ensureAncestorsExpanded, esc, formatBytes, formatChecksumShort, formatCompressedSize, formatDateTime, formatEncryption, formatExactBytes, formatFileKind, formatRatioPct, formatTier, formatUnixDateTime, getChecksumFull, i18n, invoke, parseErr, rowKey, saveVisibleCols, state, t } from './state.js';
 import { IC, fileIcon } from './icons.js';
-import { activateRow, applyTheme, doAppend, doConvertLegacy, doDragOutRows, doExtract, doExtractSingle, doMergeVolumes, doMountDrive, doOpenArchive, doOpenMountedDrive, doOpenNative, doOpenRemote, doPickAndOpen, doPreviewImage, doPreviewText, doRemoveSelected, doSearch, doToggleShell, doUnmountDrive, doVerify, openConvertCurrentArchive, openDocs, openHistoryModal, openInfoModal, openKeysModal, openMountPickModal, openMultiSearchModal, openPackModal, openPasswordModal, openRemoteModal, openSplitModal } from './actions.js';
+import { activateRow, doAppend, doConvertLegacy, doDragOutRows, doExtract, doExtractSingle, doMergeVolumes, doMountDrive, doOpenArchive, doOpenMountedDrive, doOpenNative, doOpenRemote, doPickAndOpen, doPreviewImage, doPreviewText, doRemoveSelected, doSearch, doUnmountDrive, doVerify, openConvertCurrentArchive, openDocs, openHistoryModal, openInfoModal, openKeysModal, openMountPickModal, openMultiSearchModal, openPackModal, openPasswordModal, openRemoteModal, openSettingsModal, openSplitModal } from './actions.js';
 import { renderModal } from './modals.js';
 
 export function setStatus(text, kind = 'normal', isReady = false) {
@@ -33,22 +33,12 @@ export function renderCommandBar() {
     el.innerHTML = `
       <div class="tb-left"></div>
       <div class="tb-right">
-        ${state.supportsShellIntegration ? `
-          <button class="btn-ghost" id="cmd-shell" title="${esc(t('cmd.shellTip'))}">
-            <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
-            <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
-          </button>
-          <span class="tb-sep"></span>
-        ` : ''}
-        <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
-          <span>${esc(i18n.shortLabel())}</span>
-          ${IC.chevDown(11)}
-        </button>
         <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
           <span class="ic">${IC.book(15)}</span>
         </button>
-        <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
-          <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
+        <button class="btn-ghost" id="cmd-settings" title="${esc(t('cmd.settingsTip'))}">
+          <span class="ic">${IC.settings(15)}</span>
+          <span>${esc(t('cmd.settings'))}</span>
         </button>
       </div>
     `;
@@ -122,15 +112,12 @@ export function renderCommandBar() {
         <button class="btn-ghost btn-icon ${state.inspectorOpen ? 'active-pill' : ''}" id="cmd-inspector" title="${esc(t('cmd.inspectorTip'))}">
           <span class="ic">${IC.inspector(15)}</span>
         </button>
-        <button class="btn-ghost" id="cmd-lang" title="${esc(t('cmd.langTip'))}">
-          <span>${esc(i18n.shortLabel())}</span>
-          <span class="lang-chev">${IC.chevDown(10)}</span>
-        </button>
         <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
           <span class="ic">${IC.book(15)}</span>
         </button>
-        <button class="btn-ghost btn-icon" id="cmd-theme" title="${esc(t('cmd.themeTip'))}">
-          <span class="ic">${state.theme === 'dark' ? IC.sun(15) : IC.moon(15)}</span>
+        <button class="btn-ghost" id="cmd-settings" title="${esc(t('cmd.settingsTip'))}">
+          <span class="ic">${IC.settings(15)}</span>
+          <span>${esc(t('cmd.settings'))}</span>
         </button>
       </div>
     `;
@@ -140,7 +127,6 @@ export function renderCommandBar() {
     const b = document.getElementById(id);
     if (b) b.addEventListener('click', fn);
   };
-  bind('cmd-shell', () => doToggleShell());
   bind('cmd-sidebar', () => {
     state.sidebarOpen = !state.sidebarOpen;
     renderCommandBar();
@@ -162,17 +148,8 @@ export function renderCommandBar() {
       showAppendMenu(ev.currentTarget);
     }
   });
-  bind('cmd-lang', (ev) => {
-    ev.stopPropagation();
-    const menu = document.getElementById('context-menu');
-    if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'lang') {
-      hideContextMenu();
-    } else {
-      showLangMenu(ev.currentTarget);
-    }
-  });
   bind('cmd-docs', () => openDocs(''));
-  bind('cmd-theme', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark'));
+  bind('cmd-settings', () => openSettingsModal('general'));
 
   if (!hasArc) return;
 
@@ -493,6 +470,14 @@ export function renderInspectorHtml() {
   } else {
     const row = resolveInspectorRow();
     if (row && row.kind === 'folder') {
+      const folderRatio = formatRatioPct(row.totalSize, row.totalCompressed);
+      const folderPackedText = row.totalCompressed != null
+        ? `${row.hasSolid ? '~' : ''}${formatBytes(row.totalCompressed)}${folderRatio ? ` (${folderRatio})` : ''}`
+        : '—';
+      const folderPackedTip = row.totalCompressed == null
+        ? t('inspector.packedUnknownTip')
+        : `${formatExactBytes(row.totalCompressed)}${row.hasSolid ? ` · ${t('inspector.solidEstTip')}` : ''}`;
+      const folderMtimeText = formatUnixDateTime(row.latestMtime, true);
       itemCardHtml = `
         <div class="insp-card">
           <div class="insp-item-head">
@@ -507,6 +492,20 @@ export function renderInspectorHtml() {
             ${isMizar ? `<button class="ib-std" id="insp-extract-dir" data-dir="${esc(row.fullPath)}" ${busy ? 'disabled' : ''}>${IC.extract(13)}<span>${esc(t('common.extract'))}</span></button>` : ''}
           </div>
           ${canMutate ? `<button class="ib-del" id="insp-remove-one" data-key="${esc(row.fullPath)}" ${busy ? 'disabled' : ''}>${IC.trash(13)}<span>${esc(t('inspector.removeItem'))}</span></button>` : ''}
+          <div class="insp-meta-list">
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.rawSize'))}</span>
+              <span class="insp-meta-v mono" title="${esc(formatExactBytes(row.totalSize))}">${esc(formatBytes(row.totalSize))}</span>
+            </div>
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.packedSize'))}</span>
+              <span class="insp-meta-v mono ${row.totalCompressed == null ? 'muted' : ''}" title="${esc(folderPackedTip)}">${esc(folderPackedText)}</span>
+            </div>
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.mtime'))}</span>
+              <span class="insp-meta-v mono ${folderMtimeText === '—' ? 'muted' : ''}">${esc(folderMtimeText)}</span>
+            </div>
+          </div>
         </div>
       `;
     } else if (row && row.kind === 'file') {
@@ -521,6 +520,17 @@ export function renderInspectorHtml() {
       } else if (e.is_text) {
         primaryBtn = `<button class="ib-pri" id="insp-preview-text" data-path="${esc(e.path)}">${IC.eye(13)}<span>${esc(t('common.preview'))}</span></button>`;
       }
+      const ratio = formatRatioPct(e.size, e.compressed_size);
+      const packedText = e.compressed_size != null
+        ? `${formatCompressedSize(e)}${ratio ? ` (${ratio})` : ''}`
+        : '—';
+      const packedTip = e.compressed_size == null
+        ? t('inspector.packedUnknownTip')
+        : `${formatExactBytes(e.compressed_size)}${e.compressed_is_solid ? ` · ${t('inspector.solidEstTip')}` : ''}`;
+      const mtimeText = formatDateTime(e, true);
+      const fullHash = getChecksumFull(e);
+      const hashAlgo = e.checksum_algo || t('inspector.crc');
+      const shortHash = formatChecksumShort(e);
       itemCardHtml = `
         <div class="insp-card">
           <div class="insp-item-head">
@@ -536,6 +546,35 @@ export function renderInspectorHtml() {
           </div>
           ${isImg ? `<button class="ib-std" id="insp-open-native" data-path="${esc(e.path)}" style="width:100%">${IC.ext(13)}<span>${esc(t('ctx.openNative'))}</span></button>` : ''}
           ${canMutate ? `<button class="ib-del" id="insp-remove-one" data-key="${esc(e.path)}" ${busy ? 'disabled' : ''}>${IC.trash(13)}<span>${esc(t('inspector.removeItem'))}</span></button>` : ''}
+          <div class="insp-meta-list">
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.rawSize'))}</span>
+              <span class="insp-meta-v mono" title="${esc(formatExactBytes(e.size))}">${esc(formatBytes(e.size))}</span>
+            </div>
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.packedSize'))}</span>
+              <span class="insp-meta-v mono ${e.compressed_size == null ? 'muted' : ''}" title="${esc(packedTip)}">${esc(packedText)}</span>
+            </div>
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(t('inspector.mtime'))}</span>
+              <span class="insp-meta-v mono ${mtimeText === '—' ? 'muted' : ''}">${esc(mtimeText)}</span>
+            </div>
+            <div class="insp-meta-row">
+              <span class="insp-meta-k">${esc(hashAlgo)}</span>
+              ${fullHash
+                ? `<button type="button" class="kv-copy-btn mono" id="insp-copy-checksum" data-copy="${esc(fullHash)}" data-algo="${esc(hashAlgo)}" title="${esc(t('inspector.copyChecksumTip', { value: fullHash }))}"><span>${esc(shortHash)}</span>${IC.copy(11)}</button>`
+                : `<span class="insp-meta-v mono muted">—</span>`
+              }
+            </div>
+            <div class="insp-meta-row ${e.comment ? 'stack' : ''}">
+              <span class="insp-meta-k">${esc(t('inspector.comment'))}</span>
+              <span class="insp-meta-v ${e.comment ? 'wrap' : 'muted'}">${esc(e.comment || '—')}</span>
+            </div>
+            <div class="insp-meta-row ${e.extra_info ? 'stack' : ''}">
+              <span class="insp-meta-k">${esc(t('inspector.extraInfo'))}</span>
+              <span class="insp-meta-v ${e.extra_info ? 'wrap' : 'muted'}">${esc(e.extra_info || '—')}</span>
+            </div>
+          </div>
         </div>
       `;
     } else {
@@ -583,6 +622,12 @@ export function renderInspectorHtml() {
         ` : ''}
         ${extraKv.join('')}
       </div>
+      ${arc.comment ? `
+        <div class="insp-arc-comment">
+          <div class="kv-k">${esc(t('inspector.archiveComment'))}</div>
+          <div class="insp-arc-comment-body">${esc(arc.comment)}</div>
+        </div>
+      ` : ''}
     </div>
   `;
 
@@ -633,17 +678,6 @@ export function renderInspectorHtml() {
       ${itemCardHtml}
       ${overviewCardHtml}
       ${toolGridHtml}
-      ${state.supportsShellIntegration ? `
-        <div class="insp-foot">
-          <button class="insp-shell-btn" id="insp-shell" title="${esc(t('cmd.shellTip'))}">
-            <span class="insp-shell-l">
-              <span class="shell-dot ${state.previewPaneEnabled ? 'on' : ''}"></span>
-              <span>${esc(t('cmd.shell', { state: state.previewPaneEnabled ? t('common.on') : t('common.off') }))}</span>
-            </span>
-            <span class="insp-shell-r">${esc(t('inspector.toggle'))}</span>
-          </button>
-        </div>
-      ` : ''}
     </aside>
   `;
 }
@@ -681,6 +715,35 @@ export function bindInspectorEvents(el) {
   el.querySelector('#insp-remove-one')?.addEventListener('click', (ev) => {
     const k = ev.currentTarget.dataset.key || '';
     if (k) doRemoveSelected([k]);
+  });
+  el.querySelector('#insp-copy-checksum')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    const val = btn.dataset.copy || '';
+    const algo = btn.dataset.algo || 'CRC';
+    if (!val) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(val);
+        ok = true;
+      }
+    } catch {}
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (ok) {
+      const displayVal = val.length > 16 ? `${val.slice(0, 16)}…` : val;
+      setStatus(t('status.copiedChecksum', { algo, value: displayVal }), 'success');
+    }
   });
 
   el.querySelector('#insp-mount')?.addEventListener('click', () => doMountDrive(null));
@@ -720,34 +783,50 @@ export function bindInspectorEvents(el) {
   el.querySelector('#insp-conv-any')?.addEventListener('click', () => openConvertCurrentArchive());
   el.querySelector('#insp-info')?.addEventListener('click', () => openInfoModal());
   el.querySelector('#insp-extract-all')?.addEventListener('click', () => doExtract(false));
-  el.querySelector('#insp-shell')?.addEventListener('click', () => doToggleShell());
 }
 
-export function highlightSnippet(text, query, regexMode, icase) {
-  const raw = String(text || '').slice(0, 180);
-  if (!query) return esc(raw);
-  try {
-    const pattern = regexMode ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(pattern, icase ? 'gi' : 'g');
+export function highlightSnippet(text, query, regexMode, icase, matchSpans = null) {
+  let raw = String(text || '').slice(0, 180);
+  if (raw.length > 0) {
+    const lastCode = raw.charCodeAt(raw.length - 1);
+    if (lastCode >= 0xD800 && lastCode <= 0xDBFF) {
+      raw = raw.slice(0, -1);
+    }
+  }
+  if (Array.isArray(matchSpans) && matchSpans.length > 0) {
     let out = '';
     let last = 0;
-    let m;
-    let guard = 0;
-    while ((m = re.exec(raw)) !== null && guard < 20) {
-      guard++;
-      if (m[0].length === 0) {
-        re.lastIndex++;
-        continue;
-      }
-      out += esc(raw.slice(last, m.index));
-      out += `<mark>${esc(m[0])}</mark>`;
-      last = m.index + m[0].length;
+    for (const pair of matchSpans) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const start = Math.max(last, Math.min(raw.length, Number(pair[0]) || 0));
+      const end = Math.max(start, Math.min(raw.length, Number(pair[1]) || 0));
+      if (start >= raw.length) break;
+      if (end <= start) continue;
+      out += esc(raw.slice(last, start));
+      out += `<mark>${esc(raw.slice(start, end))}</mark>`;
+      last = end;
     }
     out += esc(raw.slice(last));
     return out;
-  } catch {
-    return esc(raw);
   }
+  if (!query || regexMode) return esc(raw);
+  // Safe O(N) literal fallback without JS RegExp backtracking
+  const hay = icase ? raw.toLowerCase() : raw;
+  const needle = icase ? String(query).toLowerCase() : String(query);
+  if (!needle || hay.length !== raw.length) return esc(raw);
+  let out = '';
+  let last = 0;
+  let guard = 0;
+  while (last < raw.length && guard < 20) {
+    const pos = hay.indexOf(needle, last);
+    if (pos < 0) break;
+    guard++;
+    out += esc(raw.slice(last, pos));
+    out += `<mark>${esc(raw.slice(pos, pos + needle.length))}</mark>`;
+    last = pos + needle.length;
+  }
+  out += esc(raw.slice(last));
+  return out;
 }
 
 export function renderRemoteBannerHtml(arc) {
@@ -832,7 +911,7 @@ export function renderSearchResultsHtml() {
             <span class="cell-name-text mono" title="${esc(h.path)}">${esc(h.path)}</span>
           </div>
           <div class="cell-line mono">:${h.line_number}</div>
-          <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, state.searchRegex, state.searchIcase)}</div>
+          <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, state.searchRegex, state.searchIcase, h.match_spans)}</div>
           <div class="cell-actions">
             <button class="row-act" data-hit-open="${i}">${esc(h.is_native_doc ? t('search.openNative') : t('common.preview'))}</button>
             <button class="row-act muted" data-hit-extract="${i}">${esc(t('common.extract'))}</button>
@@ -843,12 +922,32 @@ export function renderSearchResultsHtml() {
   `;
 }
 
+const TABLE_COLUMNS = [
+  { id: 'size', labelKey: 'table.rawSize', width: '96px', minPx: 96, align: 'right' },
+  { id: 'compressed', labelKey: 'table.packedSize', width: '104px', minPx: 104, align: 'right' },
+  { id: 'mtime', labelKey: 'table.mtime', width: '134px', minPx: 134, align: 'left' },
+  { id: 'type', labelKey: 'table.type', width: '68px', minPx: 68, align: 'left' },
+  { id: 'crc', labelKey: 'table.crc', width: '116px', minPx: 116, align: 'left' },
+  { id: 'comment', labelKey: 'table.comment', width: 'minmax(124px, 0.45fr)', minPx: 124, align: 'left' },
+  { id: 'extra', labelKey: 'table.extraInfo', width: 'minmax(136px, 0.55fr)', minPx: 136, align: 'left' },
+];
+
 export function renderFileTableHtml() {
   const arc = state.archive;
   const rows = computeVisibleRows();
   const isMizar = arc.kind === 'mizar';
 
   let bannerHtml = renderMountedBannerHtml() + renderRemoteBannerHtml(arc) + renderVolumeBannerHtml(arc);
+  if (arc.is_encrypted && !arc.is_unlocked) {
+    bannerHtml += `
+      <div class="banner-bar warn">
+        <span>${esc(t('banner.lockedArchive'))}</span>
+        <div class="banner-actions">
+          <button class="banner-link" id="btn-banner-unlock">${esc(t('banner.unlockNow'))}</button>
+        </div>
+      </div>
+    `;
+  }
   if (isMizar && arc.is_multi_scope && arc.access_label) {
     const canManageKeys = !arc.is_remote && (arc.volume_count || 1) <= 1;
     if (arc.access_is_master) {
@@ -895,60 +994,132 @@ export function renderFileTableHtml() {
   const sortArrow = (col) =>
     state.sortBy === col ? `<span class="sort-arrow">${state.sortDir === 'asc' ? '▲' : '▼'}</span>` : '';
 
+  const activeCols = TABLE_COLUMNS.filter((c) => !!state.visibleCols[c.id]);
+  const gridCols = `28px minmax(186px, 1fr) ${activeCols.map((c) => c.width).join(' ')} 28px`;
+  const minWidthPx = 28 + 186 + activeCols.reduce((sum, c) => sum + c.minPx, 0) + 28 + 32;
+
+  const renderFolderCell = (col, r) => {
+    if (col.id === 'size') {
+      const tip = `${t('table.folderItems', { count: r.itemCount })} · ${formatExactBytes(r.totalSize)}`;
+      return `<div class="cell-num mono" title="${esc(tip)}">${esc(formatBytes(r.totalSize))}</div>`;
+    }
+    if (col.id === 'compressed') {
+      if (r.totalCompressed == null) {
+        return `<div class="cell-num mono muted" title="${esc(t('inspector.packedUnknownTip'))}">—</div>`;
+      }
+      const ratio = formatRatioPct(r.totalSize, r.totalCompressed);
+      const val = `${r.hasSolid ? '~' : ''}${formatBytes(r.totalCompressed)}`;
+      const tip = `${formatExactBytes(r.totalCompressed)}${ratio ? ` (${ratio})` : ''}${r.hasSolid ? ` · ${t('inspector.solidEstTip')}` : ''}`;
+      return `<div class="cell-num mono" title="${esc(tip)}">${esc(val)}</div>`;
+    }
+    if (col.id === 'mtime') {
+      const txt = formatUnixDateTime(r.latestMtime, false);
+      const tip = formatUnixDateTime(r.latestMtime, true);
+      return `<div class="cell-date mono ${txt === '—' ? 'muted' : ''}" title="${esc(tip === '—' ? '' : tip)}">${esc(txt)}</div>`;
+    }
+    if (col.id === 'type') {
+      return `<div class="cell-type" title="${esc(formatFileKind('folder'))}">${esc(t('table.folderItems', { count: r.itemCount }))}</div>`;
+    }
+    if (col.id === 'crc') return `<div class="cell-crc mono muted">—</div>`;
+    return `<div class="cell-meta muted">—</div>`;
+  };
+
+  const renderFileCell = (col, e) => {
+    if (col.id === 'size') {
+      return `<div class="cell-num mono" title="${esc(formatExactBytes(e.size))}">${esc(formatBytes(e.size))}</div>`;
+    }
+    if (col.id === 'compressed') {
+      if (e.compressed_size == null) {
+        return `<div class="cell-num mono muted" title="${esc(t('inspector.packedUnknownTip'))}">—</div>`;
+      }
+      const ratio = formatRatioPct(e.size, e.compressed_size);
+      const tip = `${formatExactBytes(e.compressed_size)}${ratio ? ` (${ratio})` : ''}${e.compressed_is_solid ? ` · ${t('inspector.solidEstTip')}` : ''}`;
+      return `<div class="cell-num mono" title="${esc(tip)}">${esc(formatCompressedSize(e))}</div>`;
+    }
+    if (col.id === 'mtime') {
+      const txt = formatDateTime(e, false);
+      const tip = formatDateTime(e, true);
+      return `<div class="cell-date mono ${txt === '—' ? 'muted' : ''}" title="${esc(tip === '—' ? '' : tip)}">${esc(txt)}</div>`;
+    }
+    if (col.id === 'type') {
+      return `<div class="cell-type">${esc(formatFileKind(e.file_kind))}</div>`;
+    }
+    if (col.id === 'crc') {
+      const full = getChecksumFull(e);
+      const shortVal = formatChecksumShort(e);
+      const tip = full ? `${e.checksum_algo ? `${e.checksum_algo}: ` : ''}${full}` : '';
+      return `<div class="cell-crc mono ${full ? '' : 'muted'}" title="${esc(tip)}">${esc(shortVal)}</div>`;
+    }
+    if (col.id === 'comment') {
+      const val = e.comment || '';
+      return `<div class="cell-meta ${val ? '' : 'muted'}" title="${esc(val)}">${esc(val || '—')}</div>`;
+    }
+    if (col.id === 'extra') {
+      const val = e.extra_info || '';
+      return `<div class="cell-meta ${val ? '' : 'muted'}" title="${esc(val)}">${esc(val || '—')}</div>`;
+    }
+    return `<div class="cell-meta muted">—</div>`;
+  };
+
   return `
     ${bannerHtml}
-    <div class="table-header browse-grid">
-      <div>
-        <button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="${esc(t('table.selectAllTip'))}">${allChecked ? IC.check() : ''}</button>
-      </div>
-      <div>
-        <button class="th-sort ${state.sortBy === 'name' ? 'active' : ''}" data-sort="name">${esc(t('table.name'))}${sortArrow('name')}</button>
-      </div>
-      <div style="display:flex;justify-content:flex-end;padding-right:16px">
-        <button class="th-sort right ${state.sortBy === 'size' ? 'active' : ''}" data-sort="size">${esc(t('table.size'))}${sortArrow('size')}</button>
-      </div>
-      <div>
-        <button class="th-sort ${state.sortBy === 'type' ? 'active' : ''}" data-sort="type">${esc(t('table.type'))}${sortArrow('type')}</button>
-      </div>
-    </div>
-    <div class="table-scroll" id="file-table-scroll">
-      ${rows.map((r, idx) => {
-        if (r.kind === 'folder') {
-          const key = r.fullPath;
-          const checked = state.selected.has(key);
-          const focused = state.focusedKey === key;
-          return `
-            <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="1">
-              <div>
-                <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
-              </div>
-              <div class="cell-name">
-                ${fileIcon('folder', 17)}
-                <span class="cell-name-text folder" title="${esc(r.name)}">${esc(r.name)}</span>
-              </div>
-              <div class="cell-size mono">${esc(t('table.folderItems', { count: r.itemCount }))}</div>
-              <div class="cell-type">${esc(formatFileKind('folder'))}</div>
-            </div>
-          `;
-        }
-        const e = r.entry;
-        const key = e.path;
-        const checked = state.selected.has(key);
-        const focused = state.focusedKey === key;
-        return `
-          <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="0">
-            <div>
-              <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
-            </div>
-            <div class="cell-name">
-              ${fileIcon(e.file_kind, 17)}
-              <span class="cell-name-text" title="${esc(e.path)}">${esc(r.name)}</span>
-            </div>
-            <div class="cell-size mono">${esc(formatBytes(e.size))}</div>
-            <div class="cell-type">${esc(formatFileKind(e.file_kind))}</div>
+    <div class="table-x-wrap">
+      <div class="table-x-inner" style="--browse-cols:${gridCols};min-width:${minWidthPx}px">
+        <div class="table-header browse-grid" id="file-table-header">
+          <div>
+            <button class="chk-btn ${allChecked ? 'checked' : ''}" id="chk-all" title="${esc(t('table.selectAllTip'))}">${allChecked ? IC.check() : ''}</button>
           </div>
-        `;
-      }).join('')}
+          <div>
+            <button class="th-sort ${state.sortBy === 'name' ? 'active' : ''}" data-sort="name">${esc(t('table.name'))}${sortArrow('name')}</button>
+          </div>
+          ${activeCols.map((col) => col.align === 'right'
+            ? `<div class="th-right"><button class="th-sort right ${state.sortBy === col.id ? 'active' : ''}" data-sort="${col.id}">${esc(t(col.labelKey))}${sortArrow(col.id)}</button></div>`
+            : `<div class="th-left"><button class="th-sort ${state.sortBy === col.id ? 'active' : ''}" data-sort="${col.id}">${esc(t(col.labelKey))}${sortArrow(col.id)}</button></div>`
+          ).join('')}
+          <div class="th-cols-cell">
+            <button class="th-cols-btn" id="btn-table-cols" title="${esc(t('table.colsTip'))}">${IC.columns(13)}</button>
+          </div>
+        </div>
+        <div class="table-scroll" id="file-table-scroll">
+          ${rows.map((r, idx) => {
+            if (r.kind === 'folder') {
+              const key = r.fullPath;
+              const checked = state.selected.has(key);
+              const focused = state.focusedKey === key;
+              return `
+                <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="1">
+                  <div>
+                    <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
+                  </div>
+                  <div class="cell-name">
+                    ${fileIcon('folder', 17)}
+                    <span class="cell-name-text folder" title="${esc(r.name)}">${esc(r.name)}</span>
+                  </div>
+                  ${activeCols.map((col) => renderFolderCell(col, r)).join('')}
+                  <div></div>
+                </div>
+              `;
+            }
+            const e = r.entry;
+            const key = e.path;
+            const checked = state.selected.has(key);
+            const focused = state.focusedKey === key;
+            return `
+              <div class="file-row browse-grid ${checked || focused ? 'selected' : ''} ${focused ? 'focused' : ''}" data-row-idx="${idx}" data-key="${esc(key)}" data-is-folder="0">
+                <div>
+                  <button class="chk-btn ${checked ? 'checked' : ''}" data-chk="${esc(key)}">${checked ? IC.check() : ''}</button>
+                </div>
+                <div class="cell-name">
+                  ${fileIcon(e.file_kind, 17)}
+                  <span class="cell-name-text" title="${esc(e.path)}">${esc(r.name)}</span>
+                </div>
+                ${activeCols.map((col) => renderFileCell(col, e)).join('')}
+                <div></div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
     </div>
   `;
 }
@@ -1020,6 +1191,14 @@ export function bindWorkspaceEvents(ws) {
   ws.querySelector('#btn-banner-manage-keys')?.addEventListener('click', () => openKeysModal());
   ws.querySelector('#btn-banner-remote-open')?.addEventListener('click', () => {
     openRemoteModal(state.archive ? state.archive.path : '');
+  });
+  ws.querySelector('#btn-banner-unlock')?.addEventListener('click', () => {
+    if (!state.archive) return;
+    openPasswordModal({
+      mode: state.archive.is_remote ? 'open_remote' : 'open',
+      targetPath: state.archive.path,
+      errorMsg: null,
+    });
   });
   ws.querySelector('#btn-banner-switch-key')?.addEventListener('click', () => {
     if (!state.archive) return;
@@ -1107,10 +1286,27 @@ export function bindWorkspaceEvents(ws) {
         state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
       } else {
         state.sortBy = col;
-        state.sortDir = col === 'size' ? 'desc' : 'asc';
+        state.sortDir = (col === 'size' || col === 'compressed' || col === 'mtime') ? 'desc' : 'asc';
       }
       renderWorkspace();
     });
+  });
+
+  ws.querySelector('#btn-table-cols')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const menu = document.getElementById('context-menu');
+    if (menu && !menu.classList.contains('hidden') && menu.dataset.owner === 'cols') {
+      hideContextMenu();
+    } else {
+      const r = ev.currentTarget.getBoundingClientRect();
+      showColumnPickerMenu(r.right - 200, r.bottom + 4);
+    }
+  });
+
+  ws.querySelector('#file-table-header')?.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    showColumnPickerMenu(ev.clientX, ev.clientY);
   });
 
   ws.querySelector('#chk-all')?.addEventListener('click', () => {
@@ -1262,6 +1458,47 @@ export function showMenuAt(x, y, items, owner = '') {
       if (it && it.action) it.action();
     });
   });
+}
+
+export function showColumnPickerMenu(x, y) {
+  const blank = '<span style="display:inline-block;width:12px"></span>';
+  const items = TABLE_COLUMNS.map((col) => ({
+    label: t(col.labelKey),
+    icon: state.visibleCols[col.id] ? IC.check() : blank,
+    action: () => {
+      state.visibleCols[col.id] = !state.visibleCols[col.id];
+      if (!state.visibleCols[col.id] && state.sortBy === col.id) {
+        state.sortBy = 'name';
+        state.sortDir = 'asc';
+      }
+      saveVisibleCols();
+      renderWorkspace();
+    },
+  }));
+  items.push({ sep: true });
+  items.push({
+    label: t('table.showAllCols'),
+    icon: IC.columns(13),
+    action: () => {
+      for (const col of TABLE_COLUMNS) state.visibleCols[col.id] = true;
+      saveVisibleCols();
+      renderWorkspace();
+    },
+  });
+  items.push({
+    label: t('table.resetCols'),
+    icon: IC.convert(13),
+    action: () => {
+      state.visibleCols = { ...DEFAULT_VISIBLE_COLS };
+      if (state.sortBy !== 'name' && !state.visibleCols[state.sortBy]) {
+        state.sortBy = 'name';
+        state.sortDir = 'asc';
+      }
+      saveVisibleCols();
+      renderWorkspace();
+    },
+  });
+  showMenuAt(x, y, items, 'cols');
 }
 
 export function showAppendMenu(anchorBtn) {

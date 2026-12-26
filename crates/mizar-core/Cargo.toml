@@ -14,6 +14,9 @@ mizar-format = { path = "../mizar-format" }
 mizar-crypto = { path = "../mizar-crypto" }
 mizar-chunk = { path = "../mizar-chunk" }
 mizar-index = { path = "../mizar-index" }
+aes.workspace = true
+cbc.workspace = true
+sha2.workspace = true
 blake3.workspace = true
 crc32fast.workspace = true
 rayon.workspace = true
@@ -24,6 +27,8 @@ thiserror.workspace = true
 zip.workspace = true
 tar.workspace = true
 flate2.workspace = true
+liblzma.workspace = true
+zstd.workspace = true
 sevenz-rust.workspace = true
 unrar-rs.workspace = true
 lopdf.workspace = true
@@ -50,3 +55,7 @@ windows = { workspace = true, optional = true, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "remote_http_range"
+required-features = ["remote"]

@@ -153,6 +153,7 @@ impl ArchiveReader for FileArchiveReader {
         }
         #[cfg(not(any(windows, unix)))]
         {
+            use std::io::{Read, Seek, SeekFrom};
             let mut cloned = self.file.try_clone()?;
             cloned.seek(SeekFrom::Start(offset))?;
             cloned.read_exact(buf)

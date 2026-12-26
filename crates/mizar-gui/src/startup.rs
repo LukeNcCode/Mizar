@@ -33,7 +33,11 @@ pub enum StartupPayload {
     },
     QuickPack { tier: String, target: String },
     QuickPackLegacy { format: String, target: String },
-    QuickExtract { archive: String, to_subfolder: bool },
+    QuickExtract {
+        archive: String,
+        to_subfolder: bool,
+        extract_mode: String,
+    },
     QuickConvert { tier: String, input: String },
 }
 
@@ -108,33 +112,70 @@ pub fn parse_startup_payload() -> StartupPayload {
                 source_encrypted,
             }
         }
+        "--quick-extract-smart" if args.len() >= 2 => StartupPayload::QuickExtract {
+            archive: args[1].clone(),
+            to_subfolder: false,
+            extract_mode: "smart".to_string(),
+        },
         "--quick-extract-here" if args.len() >= 2 => StartupPayload::QuickExtract {
             archive: args[1].clone(),
             to_subfolder: false,
+            extract_mode: "here".to_string(),
         },
         "--quick-extract-folder" if args.len() >= 2 => StartupPayload::QuickExtract {
             archive: args[1].clone(),
             to_subfolder: true,
+            extract_mode: "subfolder".to_string(),
         },
         "--quick-convert" if args.len() >= 3 => StartupPayload::QuickConvert {
             tier: args[1].clone(),
             input: args[2].clone(),
         },
+        "--open" if args.len() >= 2 => StartupPayload::Open {
+            path: args[1].clone(),
+        },
+        "--" if args.len() >= 2 => {
+            let rest = args[1..].to_vec();
+            if rest.len() == 1 {
+                let p = Path::new(&rest[0]);
+                if is_http_url(&rest[0])
+                    || (p.is_file() && (is_mizar_file(p) || detect_legacy_format(p).is_some()))
+                {
+                    return StartupPayload::Open { path: rest[0].clone() };
+                }
+            }
+            StartupPayload::PackDialog {
+                paths: rest,
+                from_context_menu: false,
+            }
+        }
+        flag if flag.starts_with('-') => {
+            // Ignore unknown/truncated CLI flags or macOS LaunchServices `-psn_*` args instead of
+            // treating them as filenames to pack!
+            StartupPayload::None
+        }
         _ => {
-            if args.len() == 1 {
-                let p = Path::new(&args[0]);
-                if is_http_url(&args[0])
+            let paths: Vec<String> = args
+                .into_iter()
+                .filter(|a| !a.starts_with("-psn_"))
+                .collect();
+            if paths.is_empty() {
+                return StartupPayload::None;
+            }
+            if paths.len() == 1 {
+                let p = Path::new(&paths[0]);
+                if is_http_url(&paths[0])
                     || (p.is_file() && (is_mizar_file(p) || detect_legacy_format(p).is_some()))
                 {
                     return StartupPayload::Open {
-                        path: args[0].clone(),
+                        path: paths[0].clone(),
                     };
                 }
             }
             // Dragging a folder, non-archive file, or multiple items onto the Mizar app/desktop icon
             // opens the Pack dialog pre-filled with all dragged paths!
             StartupPayload::PackDialog {
-                paths: args,
+                paths,
                 from_context_menu: false,
             }
         }

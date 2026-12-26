@@ -1,7 +1,7 @@
 /* Mizar GUI — main.js */
-import { applyCompactMode, computeVisibleRows, i18n, invoke, listen, parseErr, rowKey, state, syncWindowTitle, t } from './state.js';
+import { DEFAULT_SHELL_MENU, applyCompactMode, computeVisibleRows, i18n, invoke, listen, parseErr, rowKey, state, syncWindowTitle, t } from './state.js';
 import { IC } from './icons.js';
-import { activateRow, applyTheme, doConvertLegacy, doOpenArchive, doOpenRemote, doPickAndOpen, doPreviewImage, doQuickExtract, doQuickPack, doQuickPackLegacy, openConvertToModal, openExtractToModal, openPackModal, openPackToModal, refreshPackScopeCandidates } from './actions.js';
+import { activateRow, applyTheme, doConvertLegacy, doOpenArchive, doOpenRemote, doPickAndOpen, doPreviewImage, doQuickExtract, doQuickPack, doQuickPackLegacy, openConvertToModal, openExtractToModal, openPackModal, openPackToModal, openSettingsModal, refreshPackScopeCandidates, syncSystemThemeIfNeeded } from './actions.js';
 import { clearSearch, goUpDir, hideContextMenu, refreshInspector, renderAll, renderCommandBar, renderStatus, renderWorkspace, setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
 
@@ -14,7 +14,7 @@ document.addEventListener('keydown', (ev) => {
 
   if (ev.key === 'Escape') {
     hideContextMenu();
-    if (state.modal && !state.progress) {
+    if (state.modal && !state.progress && !state.busy) {
       if (
         (state.modal.type === 'security_alert' && state.modal.autoCloseOnDismiss) ||
         (state.modal.type === 'password' && (state.modal.mode === 'quick_extract' || state.modal.mode === 'convert_to' || state.modal.mode === 'quick_convert') && state.modal.autoClose && !state.archive) ||
@@ -46,6 +46,7 @@ document.addEventListener('keydown', (ev) => {
     const k = ev.key.toLowerCase();
     if (k === 'o') { ev.preventDefault(); doPickAndOpen(); }
     else if (k === 'n') { ev.preventDefault(); openPackModal([]); }
+    else if (k === ',' && !state.compactMode) { ev.preventDefault(); openSettingsModal('general'); }
     else if (k === 'f' && state.archive) {
       ev.preventDefault();
       const s = document.getElementById('search-input');
@@ -139,12 +140,22 @@ async function boot() {
       i18n.init(invoke),
     ]);
     state.previewPaneEnabled = !!init.preview_pane_enabled;
-    state.version = init.version || '0.2.3';
+    if (init.shell_menu && typeof init.shell_menu === 'object') {
+      state.shellMenu = { ...DEFAULT_SHELL_MENU, ...init.shell_menu };
+    }
+    state.rememberPasswords = init.remember_passwords !== false;
+    state.smartExtractInGui = init.smart_extract_in_gui !== false;
+    state.savedPasswordCount = Number(init.saved_password_count) || 0;
+    state.version = init.version || '0.2.4';
     state.compactMode = !!init.compact_mode;
     state.platform = init.platform || 'windows';
     state.supportsShellIntegration = init.supports_shell_integration !== false;
     state.supportsVirtualMount = init.supports_virtual_mount !== false;
     state.supportsDragOut = init.supports_drag_out !== false;
+    state.supportsSecretStorage = init.supports_secret_storage !== false;
+    if (!state.supportsSecretStorage) {
+      state.rememberPasswords = false;
+    }
     document.body.classList.toggle('compact-mode', state.compactMode);
 
     invoke('set_ui_lang', { lang: i18n.currentLocale() }).catch(() => {});
@@ -220,9 +231,27 @@ async function boot() {
       }
     });
 
-    // Keep theme in exact sync with Rust window_state.json (fallback to localStorage only if needed)
-    const desiredTheme = typeof init.dark === 'boolean' ? (init.dark ? 'dark' : 'light') : state.theme;
-    await applyTheme(desiredTheme);
+    // Live OS light/dark theme listeners when themeMode === 'system'
+    await listen('mizar-os-theme-changed', (ev) => {
+      const dark = typeof ev.payload === 'boolean'
+        ? ev.payload
+        : (ev.payload && typeof ev.payload.dark === 'boolean' ? ev.payload.dark : null);
+      syncSystemThemeIfNeeded(dark);
+    });
+    try {
+      const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+      if (mq) {
+        const onSysTheme = () => { syncSystemThemeIfNeeded(); };
+        if (mq.addEventListener) mq.addEventListener('change', onSysTheme);
+        else if (mq.addListener) mq.addListener(onSysTheme);
+      }
+    } catch {}
+
+    // Keep theme mode in exact sync with Rust window_state.json
+    const desiredMode = (init.theme_mode === 'system' || init.theme_mode === 'light' || init.theme_mode === 'dark')
+      ? init.theme_mode
+      : (typeof init.dark === 'boolean' ? (init.dark ? 'dark' : 'light') : state.themeMode);
+    await applyTheme(desiredMode);
 
     const st = init.startup;
     if (st && st.kind === 'open') {
@@ -253,7 +282,8 @@ async function boot() {
       await doQuickPackLegacy(st.format, st.target, true);
     } else if (st && st.kind === 'quick_extract') {
       state.contextMenuSession = true;
-      await doQuickExtract(st.archive, st.to_subfolder, null, true);
+      const mode = st.extract_mode || (st.to_subfolder ? 'subfolder' : 'here');
+      await doQuickExtract(st.archive, mode === 'subfolder', null, true, null, false, mode);
     } else if (st && st.kind === 'quick_convert') {
       state.contextMenuSession = true;
       await doConvertLegacy(st.tier, st.input, true);

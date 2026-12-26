@@ -1,9 +1,10 @@
 /* Mizar GUI — modals.js */
 import { applyCompactMode, calcSavedPct, esc, formatBytes, formatEncryption, formatTier, invoke, parseErr, recordRecent, state, syncWindowTitle, t } from './state.js';
 import { IC, fileIcon } from './icons.js';
-import { doConvertArchiveTo, doConvertLegacy, doExtractSingle, doMountDrive, doOpenArchive, doOpenNative, doOpenRemote, doPreviewImage, doPreviewText, doQuickExtract, hideProgressModal, openDocs, openPasswordModal, showProgressModal } from './actions.js';
+import { doCompactArchive, doConvertArchiveTo, doConvertLegacy, doExtractSingle, doMountDrive, doOpenArchive, doOpenNative, doOpenRemote, doPreviewImage, doPreviewText, doQuickExtract, hideProgressModal, openDocs, openPasswordModal, showProgressModal } from './actions.js';
 import { highlightSnippet, renderAll, setStatus } from './workspace.js';
 import { renderConvertToModal, renderExtractToModal, renderPackModal, renderPackToModal } from './modals_pack.js';
+import { renderSettingsModal } from './modals_settings.js';
 
 /* ---------------- Rendering: Modals ---------------- */
 
@@ -60,6 +61,7 @@ export function renderModal() {
   else if (m.type === 'keys') renderKeysModal(backdrop, m);
   else if (m.type === 'split') renderSplitModal(backdrop, m);
   else if (m.type === 'mount_pick') renderMountPickModal(backdrop, m);
+  else if (m.type === 'settings') renderSettingsModal(backdrop, m);
   else if (m.type === 'security_alert') renderSecurityAlertModal(backdrop, m);
 }
 
@@ -231,6 +233,12 @@ export function renderPasswordModal(backdrop, m) {
           <input type="${m.showPassword ? 'text' : 'password'}" id="pw-input" value="${esc(m.password)}" placeholder="${esc(t('pw.placeholder'))}" />
           <button class="btn-ghost btn-sm" id="pw-toggle" style="height:24px">${esc(m.showPassword ? t('common.hide') : t('common.show'))}</button>
         </div>
+        ${m.mode !== 'open_remote' && state.supportsSecretStorage ? `
+          <label class="check-line" style="color:var(--text-secondary)">
+            <input type="checkbox" id="pw-remember" ${m.rememberPassword ? 'checked' : ''} />
+            <span>${esc(t('pw.rememberLabel'))}</span>
+          </label>
+        ` : ''}
         ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
       </div>
       <div class="modal-footer">
@@ -247,19 +255,33 @@ export function renderPasswordModal(backdrop, m) {
     state.modal = null;
     renderModal();
   };
-  const submit = () => {
+  const submit = async () => {
+    if (state.busy) return;
     if (!m.password) { m.errorMsg = t('pw.errEmpty'); renderModal(); return; }
     const pw = m.password;
+    const rem = !!m.rememberPassword;
+    const afterUnlock = m.onUnlocked;
     if (m.mode === 'quick_extract') {
-      doQuickExtract(m.targetPath, m.toSubfolder, pw, !!m.autoClose, m.destDir, !!m.overwrite);
+      doQuickExtract(m.targetPath, m.toSubfolder, pw, !!m.autoClose, m.destDir, !!m.overwrite, m.extractMode || null, rem);
     } else if (m.mode === 'convert_to') {
-      doConvertArchiveTo(m.targetPath, m.outputPath, m.targetFormat, pw, !!m.overwrite, !!m.autoClose, m.preservePassword !== false);
+      doConvertArchiveTo(m.targetPath, m.outputPath, m.targetFormat, pw, !!m.overwrite, !!m.autoClose, m.preservePassword !== false, rem);
     } else if (m.mode === 'quick_convert') {
       doConvertLegacy(m.targetFormat || 'balanced', m.targetPath || null, !!m.autoClose, pw);
     } else if (m.mode === 'open_remote') {
-      doOpenRemote({ url: m.targetPath, password: pw, reuseSessionAuth: true });
+      const ok = await doOpenRemote({
+        url: m.targetPath,
+        password: pw,
+        reuseSessionAuth: true,
+        onUnlocked: afterUnlock,
+      });
+      if (ok && typeof afterUnlock === 'function') {
+        await afterUnlock();
+      }
     } else {
-      doOpenArchive(m.targetPath, pw);
+      const ok = await doOpenArchive(m.targetPath, pw, rem, { onUnlocked: afterUnlock });
+      if (ok && typeof afterUnlock === 'function') {
+        await afterUnlock();
+      }
     }
   };
   backdrop.querySelector('#m-remote-docs')?.addEventListener('click', () => openDocs('guide/remote#auth'));
@@ -269,6 +291,9 @@ export function renderPasswordModal(backdrop, m) {
     m.showPassword = !m.showPassword;
     renderModal();
     document.getElementById('pw-input')?.focus();
+  });
+  backdrop.querySelector('#pw-remember')?.addEventListener('change', (ev) => {
+    m.rememberPassword = ev.target.checked;
   });
   const inp = backdrop.querySelector('#pw-input');
   inp?.addEventListener('input', (ev) => { m.password = ev.target.value; });
@@ -501,39 +526,8 @@ export function renderHistoryModal(backdrop, m) {
   backdrop.querySelector('#diff-from')?.addEventListener('change', (ev) => { m.diffFrom = Number(ev.target.value); recomputeDiff(); });
   backdrop.querySelector('#diff-to')?.addEventListener('change', (ev) => { m.diffTo = Number(ev.target.value); recomputeDiff(); });
 
-  backdrop.querySelector('#hist-compact')?.addEventListener('click', async () => {
-    state.modal = null;
-    state.busy = true;
-    showProgressModal(t('prog.compact'));
-    try {
-      const res = await invoke('compact_archive');
-      state.archive = res.archive;
-      state.curDir = '';
-      state.selected.clear();
-      state.searchReport = null;
-      setStatus(
-        t('status.compactDone', {
-          oldSize: formatBytes(res.old_archive_bytes),
-          newSize: formatBytes(res.new_archive_bytes),
-          reclaimed: formatBytes(res.bytes_reclaimed),
-          kept: res.chunks_kept_raw,
-          repacked: res.chunks_repacked,
-          dropped: res.chunks_dropped,
-          ms: res.elapsed_ms,
-        }),
-        'success'
-      );
-    } catch (e) {
-      const err = parseErr(e);
-      if (err.code === 'PASSWORD_REQUIRED') {
-        openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errCompact') });
-      }
-      setStatus(t('status.compactFailed', { msg: err.message }), 'error');
-    } finally {
-      state.busy = false;
-      hideProgressModal();
-      renderAll();
-    }
+  backdrop.querySelector('#hist-compact')?.addEventListener('click', () => {
+    doCompactArchive();
   });
 }
 
@@ -565,6 +559,7 @@ export function renderInfoModal(backdrop, m) {
           <div class="info-k">${esc(t('info.rawTotal'))}</div><div class="info-v mono">${esc(formatBytes(info.raw_total))}</div>
           <div class="info-k">${esc(t('info.arcSize'))}</div><div class="info-v mono">${esc(formatBytes(info.archive_size))} (${ratio}%)</div>
           ${info.kind === 'mizar' ? `<div class="info-k">${esc(t('info.snapshots'))}</div><div class="info-v mono">${esc(t('info.snapshotsVal', { active: info.active_version, total: info.total_snapshots }))}</div>` : ''}
+          ${info.comment ? `<div class="info-k">${esc(t('info.comment'))}</div><div class="info-v" style="white-space:pre-wrap">${esc(info.comment)}</div>` : ''}
         </div>
       </div>
       <div class="modal-footer">
@@ -652,7 +647,7 @@ export function renderMultiSearchModal(backdrop, m) {
                     <span class="cell-name-text mono" title="${esc(h.path)}">${esc(h.path)}</span>
                   </div>
                   <div class="cell-line mono">:${h.line_number}</div>
-                  <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, m.regex, m.icase)}</div>
+                  <div class="cell-snippet mono" title="${esc(h.line_text)}">${highlightSnippet(h.line_text, rep.query, m.regex, m.icase, h.match_spans)}</div>
                   <div class="cell-actions">
                     <button class="row-act" data-ms-open="${i}">${esc(t('common.open'))}</button>
                   </div>
@@ -746,9 +741,9 @@ export function renderMultiSearchModal(backdrop, m) {
       const pws = m.passwordsText.split(/[,，\n]/).map((s) => s.trim()).filter(Boolean);
       state.modal = null;
       renderModal();
-      let matchedPw = null;
+      let matchedPw = false;
       if (pws.length > 0) {
-        for (const candidate of [null, ...pws]) {
+        for (const candidate of [...pws, null]) {
           try {
             const arc = await invoke('open_archive', { path: hit.archive_path, password: candidate });
             state.archive = arc;
@@ -761,6 +756,7 @@ export function renderMultiSearchModal(backdrop, m) {
             state.searchReport = null;
             state.searchContent = arc.kind === 'mizar';
             recordRecent(arc);
+            syncWindowTitle();
             renderAll();
             matchedPw = true;
             break;

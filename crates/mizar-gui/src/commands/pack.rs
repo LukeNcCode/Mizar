@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use mizar_core::legacy::{
     convert_legacy_to_mizar_with_progress, extract_legacy_with_progress,
-    is_legacy_archive_encrypted, pack_legacy_with_password_and_progress, pack_legacy_with_progress,
-    LegacyFormat,
+    is_legacy_archive_encrypted, list_legacy_with_meta, pack_legacy_with_options_and_progress,
+    pack_legacy_with_progress, LegacyFormat, ZipEncryptionMode,
 };
 use mizar_core::{
     is_split_volume_path, merge_archive_volumes_with_progress, pack_paths_with_progress,
@@ -21,12 +21,17 @@ use crate::dto::{
     ConvertArchiveRequest, MergeResultDto, PackRequest, PackResultDto, SplitResultDto,
 };
 use crate::state::{
-    create_private_dir_all, detect_archive_encrypted, emit_progress_factory, is_mizar_file,
-    paths_refer_to_same_file, strip_archive_stem, tr_ui, unique_output_path, AppState, CmdError,
+    create_private_dir_all, detect_archive_encrypted, emit_progress_factory, is_auth_err,
+    is_mizar_file, output_overlaps_inputs, paths_refer_to_same_file, probe_legacy_candidates,
+    probe_mizar_candidates, strip_archive_stem, tr_ui, unique_output_path, AppState, CmdError,
 };
 
 #[tauri::command]
-pub async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResultDto, CmdError> {
+pub async fn pack_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: PackRequest,
+) -> Result<PackResultDto, CmdError> {
     if req.inputs.is_empty() {
         return Err(CmdError::loc(
             "请先添加至少一个文件或文件夹",
@@ -76,8 +81,22 @@ pub async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResult
         Vec::new()
     };
 
+    let pw_to_remember = if encryption.is_encrypted() && !req.password.is_empty() {
+        Some(Zeroizing::new(req.password.clone()))
+    } else {
+        None
+    };
+
     let inputs: Vec<PathBuf> = req.inputs.into_iter().map(PathBuf::from).collect();
-    let output = PathBuf::from(req.output_path.trim());
+    let output = tier.resolve_output_path(Path::new(req.output_path.trim()));
+    if output_overlaps_inputs(&output, &inputs) {
+        return Err(CmdError::loc(
+            "输出路径不能与输入文件重合或位于待打包目录内部",
+            "輸出路徑不能與輸入檔案重合或位於待打包資料夾內部",
+            "Output path cannot match an input file or lie inside an input folder",
+            "出力先は入力ファイルと同じ場所または入力フォルダ内に指定できません",
+        ));
+    }
     let opts = PackOptions {
         tier,
         encryption,
@@ -131,6 +150,10 @@ pub async fn pack_archive(app: AppHandle, req: PackRequest) -> Result<PackResult
     } else {
         stats.output_path
     };
+
+    if let Some(ref pw) = pw_to_remember {
+        state.record_password_if_allowed(pw.as_str(), Some(&final_output), None);
+    }
 
     Ok(PackResultDto {
         output_path: final_output.to_string_lossy().into_owned(),
@@ -240,9 +263,12 @@ pub async fn quick_pack_legacy(
 #[tauri::command]
 pub async fn pack_legacy_custom(
     app: AppHandle,
+    state: State<'_, AppState>,
     inputs: Vec<String>,
     output_path: String,
     format: String,
+    password: Option<String>,
+    zip_encryption: Option<String>,
 ) -> Result<PackResultDto, CmdError> {
     if inputs.is_empty() {
         return Err(CmdError::loc(
@@ -271,8 +297,25 @@ pub async fn pack_legacy_custom(
             )
         ))
     })?;
+    let pw_zero = password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+    if pw_zero.is_some() && matches!(fmt, LegacyFormat::Tar | LegacyFormat::TarGz) {
+        return Err(CmdError::loc(
+            "TAR / TAR.GZ 格式不支持密码加密，请选择 .zip、.7z 或 Mizar 格式",
+            "TAR / TAR.GZ 格式不支援密碼加密，請選擇 .zip、.7z 或 Mizar 格式",
+            "TAR / TAR.GZ does not support password encryption. Choose .zip, .7z, or a Mizar format.",
+            "TAR / TAR.GZ はパスワード暗号化に対応していません。.zip / .7z または Mizar 形式を選択してください。",
+        ));
+    }
     let input_pbs: Vec<PathBuf> = inputs.into_iter().map(|s| PathBuf::from(s.trim())).collect();
     let out_pb = PathBuf::from(output_path.trim());
+    if output_overlaps_inputs(&out_pb, &input_pbs) {
+        return Err(CmdError::loc(
+            "输出路径不能与输入文件重合或位于待打包目录内部",
+            "輸出路徑不能與輸入檔案重合或位於待打包資料夾內部",
+            "Output path cannot match an input file or lie inside an input folder",
+            "出力先は入力ファイルと同じ場所または入力フォルダ内に指定できません",
+        ));
+    }
     let title = tr_ui(
         &format!("压缩 — {}", fmt.display_name()),
         &format!("壓縮 — {}", fmt.display_name()),
@@ -281,12 +324,28 @@ pub async fn pack_legacy_custom(
     );
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
+    let pw_for_task = pw_zero.clone();
+    let zip_enc = zip_encryption
+        .as_deref()
+        .and_then(ZipEncryptionMode::parse)
+        .unwrap_or_default();
     let stats = tauri::async_runtime::spawn_blocking(move || {
-        pack_legacy_with_progress(&input_pbs, &out_pb, fmt, Some(&on_prog))
+        pack_legacy_with_options_and_progress(
+            &input_pbs,
+            &out_pb,
+            fmt,
+            pw_for_task.as_deref().map(|s| s.as_str()),
+            zip_enc,
+            Some(&on_prog),
+        )
     })
     .await
     .map_err(|e| CmdError::plain(e.to_string()))?
     .map_err(CmdError::from_mizar)?;
+
+    if let Some(ref pw) = pw_zero {
+        state.record_password_if_allowed(pw.as_str(), Some(&stats.output_path), None);
+    }
 
     Ok(PackResultDto {
         output_path: stats.output_path.to_string_lossy().into_owned(),
@@ -409,24 +468,6 @@ pub async fn convert_archive_to(
             "変換元アーカイブが見つかりません",
         ));
     }
-    let out_pb = PathBuf::from(out_str);
-    if paths_refer_to_same_file(&src_pb, &out_pb) {
-        return Err(CmdError::loc(
-            "输出路径不能与源压缩包相同，请更换格式、文件名或保存目录",
-            "輸出路徑不能與來源壓縮包相同，請更換格式、檔名或儲存資料夾",
-            "Output file cannot be the same as the source archive",
-            "出力先は変換元アーカイブと同じファイルにできません",
-        ));
-    }
-    let overwrite = req.overwrite.unwrap_or(false);
-    if out_pb.exists() && !overwrite {
-        return Err(CmdError::loc(
-            "目标文件已存在，请更改文件名或勾选「覆盖已存在的同名文件」",
-            "目標檔案已存在，請更改檔名或勾選「覆蓋已存在的同名檔案」",
-            "Target file already exists. Rename it or enable overwrite.",
-            "出力先ファイルが既に存在します。名前を変更するか上書きを有効にしてください。",
-        ));
-    }
 
     enum TargetFmt {
         Mizar(Tier),
@@ -453,6 +494,31 @@ pub async fn convert_archive_to(
         }
     };
 
+    // Resolve effective output path (including auto-appended .mzf/.mzb/.mzx) BEFORE same-file
+    // and overwrite guards so bare paths like `C:\data\backup` cannot bypass them!
+    let raw_out_pb = PathBuf::from(out_str);
+    let out_pb = match target_fmt {
+        TargetFmt::Mizar(tier) => tier.resolve_output_path(&raw_out_pb),
+        TargetFmt::Legacy(_) => raw_out_pb,
+    };
+    if paths_refer_to_same_file(&src_pb, &out_pb) {
+        return Err(CmdError::loc(
+            "输出路径不能与源压缩包相同，请更换格式、文件名或保存目录",
+            "輸出路徑不能與來源壓縮包相同，請更換格式、檔名或儲存資料夾",
+            "Output file cannot be the same as the source archive",
+            "出力先は変換元アーカイブと同じファイルにできません",
+        ));
+    }
+    let overwrite = req.overwrite.unwrap_or(false);
+    if out_pb.exists() && !overwrite {
+        return Err(CmdError::loc(
+            "目标文件已存在，请更改文件名或勾选「覆盖已存在的同名文件」",
+            "目標檔案已存在，請更改檔名或勾選「覆蓋已存在的同名檔案」",
+            "Target file already exists. Rename it or enable overwrite.",
+            "出力先ファイルが既に存在します。名前を変更するか上書きを有効にしてください。",
+        ));
+    }
+
     let session_pw = {
         let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         let same_open = guard
@@ -469,24 +535,27 @@ pub async fn convert_archive_to(
             None
         }
     };
-    let pw_zero = req
+    let user_supplied_pw = req
         .password
         .filter(|s| !s.is_empty())
-        .map(Zeroizing::new)
-        .or(session_pw);
+        .map(Zeroizing::new);
+    let initial_pw = user_supplied_pw.clone().or(session_pw);
     let preserve_password = req.preserve_password.unwrap_or(true);
-    let src_detected_encrypted = detect_archive_encrypted(&src_pb);
-    if preserve_password
-        && src_detected_encrypted
-        && matches!(target_fmt, TargetFmt::Legacy(LegacyFormat::Tar | LegacyFormat::TarGz))
-    {
-        return Err(CmdError::loc(
-            "TAR.GZ 格式不支持密码加密。如需保留密码，请选择 .mzf / .mzb / .mzx / .zip / .7z；若确认转为无密码的 .tar.gz，请取消勾选「保留原密码」。",
-            "TAR.GZ 格式不支援密碼加密。如需保留密碼，請選擇 .mzf / .mzb / .mzx / .zip / .7z；若確認轉為無密碼的 .tar.gz，請取消勾選「保留原密碼」。",
-            "TAR.GZ does not support password encryption. Choose .mzf / .mzb / .mzx / .zip / .7z to keep the password, or uncheck \"Keep original password\" to output unencrypted TAR.GZ.",
-            "TAR.GZ 形式はパスワード暗号化に対応していません。パスワードを維持するには .mzf / .mzb / .mzx / .zip / .7z を選択するか、「元のパスワードを維持」のチェックを外してください。",
-        ));
-    }
+    // Default encrypted conversion to `.zip` to strong AES-256 unless caller explicitly opts into ZipCrypto!
+    let zip_enc_for_conv = req
+        .zip_encryption
+        .as_deref()
+        .and_then(ZipEncryptionMode::parse)
+        .unwrap_or(ZipEncryptionMode::Aes256);
+    let vault_candidates = if initial_pw.is_none() {
+        let max_fb = if is_mizar_file(&src_pb) { 3 } else { 10 };
+        state.password_candidates(&src_pb, max_fb)
+    } else {
+        Vec::new()
+    };
+    let pw_to_save = user_supplied_pw;
+    let remember_pw = req.remember_password;
+    let src_pb_for_save = src_pb.clone();
 
     let title = match &target_fmt {
         TargetFmt::Mizar(t) => tr_ui(
@@ -504,174 +573,233 @@ pub async fn convert_archive_to(
     };
     let on_prog = emit_progress_factory(app, title, Instant::now());
 
-    let res = tauri::async_runtime::spawn_blocking(move || -> Result<PackResultDto, MizarError> {
-        let src_is_mizar = is_mizar_file(&src_pb);
-        let pw_ref = pw_zero.as_deref().map(|s| s.as_str());
-        if preserve_password && src_detected_encrypted && pw_ref.is_none() {
-            return Err(MizarError::PasswordRequired);
-        }
+    let (res, src_was_actually_encrypted) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(PackResultDto, bool), MizarError> {
+            let src_is_mizar = is_mizar_file(&src_pb);
+            let src_detected_encrypted = detect_archive_encrypted(&src_pb);
+            if preserve_password
+                && src_detected_encrypted
+                && matches!(target_fmt, TargetFmt::Legacy(LegacyFormat::Tar | LegacyFormat::TarGz))
+            {
+                return Err(MizarError::InvalidInput(tr_ui(
+                    "TAR.GZ 格式不支持密码加密。如需保留密码，请选择 .mzf / .mzb / .mzx / .zip / .7z；若确认转为无密码的 .tar.gz，请取消勾选「保留原密码」。",
+                    "TAR.GZ 格式不支援密碼加密。如需保留密碼，請選擇 .mzf / .mzb / .mzx / .zip / .7z；若確認轉為無密碼的 .tar.gz，請取消勾選「保留原密碼」。",
+                    "TAR.GZ does not support password encryption. Choose .mzf / .mzb / .mzx / .zip / .7z to keep the password, or uncheck \"Keep original password\" to output unencrypted TAR.GZ.",
+                    "TAR.GZ 形式はパスワード暗号化に対応していません。パスワードを維持するには .mzf / .mzb / .mzx / .zip / .7z を選択するか、「元のパスワードを維持」のチェックを外してください。",
+                )));
+            }
 
-        // Fast streaming path: legacy archive -> Mizar archive (zero-temp in RAM up to 512 MiB)
-        if !src_is_mizar {
-            if let TargetFmt::Mizar(tier) = target_fmt {
-                let (out_enc, out_pw) = if preserve_password && src_detected_encrypted {
-                    match pw_zero.clone() {
-                        Some(pw) => (EncryptionMode::FullStealth, Some(pw)),
-                        None => (EncryptionMode::None, None),
+            let pw_zero = if initial_pw.is_some() || !src_detected_encrypted || vault_candidates.is_empty() {
+                initial_pw
+            } else if src_is_mizar {
+                probe_mizar_candidates(&src_pb, &vault_candidates)?.map(|(_, pw)| pw)
+            } else {
+                match list_legacy_with_meta(&src_pb, None) {
+                    Ok(lst) => probe_legacy_candidates(&src_pb, Some(&lst), &vault_candidates)?
+                        .map(|(_, pw)| pw),
+                    Err(err) if is_auth_err(&err) => {
+                        probe_legacy_candidates(&src_pb, None, &vault_candidates)?.map(|(_, pw)| pw)
                     }
-                } else {
-                    (EncryptionMode::None, None)
-                };
-                let pack_opts = PackOptions {
-                    tier,
-                    encryption: out_enc,
-                    password: out_pw,
-                    build_index: true,
-                    ..Default::default()
-                };
-                let stats = convert_legacy_to_mizar_with_progress(
-                    &src_pb,
-                    &out_pb,
-                    pw_ref,
-                    &pack_opts,
-                    Some(&on_prog),
-                )?;
-                return Ok(PackResultDto {
-                    output_path: stats.output_path.to_string_lossy().into_owned(),
-                    files_packed: stats.file_count,
-                    raw_bytes: stats.raw_bytes,
-                    archive_bytes: stats.archive_bytes,
-                    deduplicated_refs: stats.deduplicated_refs,
-                    elapsed_ms: stats.elapsed_ms as u64,
-                });
-            }
-        }
+                    Err(err) => return Err(err),
+                }
+            };
 
-        // General path: Mizar -> Mizar, Mizar -> Legacy, or Legacy -> Legacy via private temp stage
-        let salt = mizar_crypto::generate_salt();
-        let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
-        let stage_dir = std::env::temp_dir().join(format!(
-            "mizar-conv-{}-{:016x}",
-            std::process::id(),
-            nonce
-        ));
-        create_private_dir_all(&stage_dir)?;
-        struct StageGuard(PathBuf);
-        impl Drop for StageGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _stage_guard = StageGuard(stage_dir.clone());
-
-        let guard_opts = ExtractOptions {
-            overwrite: true,
-            ..Default::default()
-        };
-        let ext_cb = |ev: ProgressEvent| {
-            on_prog(ProgressEvent {
-                phase: ev.phase,
-                fraction: 0.45 * ev.fraction.clamp(0.0, 1.0),
-                done_bytes: ev.done_bytes,
-                total_bytes: ev.total_bytes,
-                detail: ev.detail,
-            });
-        };
-        let (src_was_encrypted, src_mizar_enc_mode) = if src_is_mizar {
-            let arc = MizarArchive::open(&src_pb, pw_ref)?;
-            let mode = arc.header().encryption_mode;
-            if mode.is_encrypted() && preserve_password && pw_ref.is_none() {
+            let pw_ref = pw_zero.as_deref().map(|s| s.as_str());
+            if preserve_password && src_detected_encrypted && pw_ref.is_none() {
                 return Err(MizarError::PasswordRequired);
             }
-            arc.extract_all_with_progress(&stage_dir, &guard_opts, Some(&ext_cb))?;
-            (mode.is_encrypted(), mode)
-        } else {
-            extract_legacy_with_progress(&src_pb, &stage_dir, &guard_opts, pw_ref, Some(&ext_cb))?;
-            (src_detected_encrypted, EncryptionMode::FullStealth)
-        };
 
-        let transfer_pw: Option<Zeroizing<String>> = if preserve_password && src_was_encrypted {
-            pw_zero.clone()
-        } else {
-            None
-        };
-
-        let pack_cb = |ev: ProgressEvent| {
-            on_prog(ProgressEvent {
-                phase: ev.phase,
-                fraction: 0.45 + 0.55 * ev.fraction.clamp(0.0, 1.0),
-                done_bytes: ev.done_bytes,
-                total_bytes: ev.total_bytes,
-                detail: ev.detail,
-            });
-        };
-        let is_empty = std::fs::read_dir(&stage_dir)?
-            .next()
-            .is_none();
-
-        match target_fmt {
-            TargetFmt::Mizar(tier) => {
-                let target_enc = if transfer_pw.is_some() {
-                    match src_mizar_enc_mode {
-                        EncryptionMode::ContentOnly => EncryptionMode::ContentOnly,
-                        _ => EncryptionMode::FullStealth,
-                    }
-                } else {
-                    EncryptionMode::None
-                };
-                let pack_opts = PackOptions {
-                    tier,
-                    encryption: target_enc,
-                    password: transfer_pw,
-                    build_index: true,
-                    ..Default::default()
-                };
-                let stats = if is_empty {
-                    pack_virtual_entries_with_progress(
-                        Vec::new(),
+            // Fast streaming path: legacy archive -> Mizar archive (zero-temp in RAM up to 512 MiB)
+            if !src_is_mizar {
+                if let TargetFmt::Mizar(tier) = target_fmt {
+                    let (out_enc, out_pw) = if preserve_password && src_detected_encrypted {
+                        match pw_zero.clone() {
+                            Some(pw) => (EncryptionMode::FullStealth, Some(pw)),
+                            None => (EncryptionMode::None, None),
+                        }
+                    } else {
+                        (EncryptionMode::None, None)
+                    };
+                    let pack_opts = PackOptions {
+                        tier,
+                        encryption: out_enc,
+                        password: out_pw,
+                        build_index: true,
+                        ..Default::default()
+                    };
+                    let stats = convert_legacy_to_mizar_with_progress(
+                        &src_pb,
                         &out_pb,
+                        pw_ref,
                         &pack_opts,
-                        Some(&pack_cb),
-                    )?
-                } else {
-                    pack_paths_with_progress(
+                        Some(&on_prog),
+                    )?;
+                    return Ok((
+                        PackResultDto {
+                            output_path: stats.output_path.to_string_lossy().into_owned(),
+                            files_packed: stats.file_count,
+                            raw_bytes: stats.raw_bytes,
+                            archive_bytes: stats.archive_bytes,
+                            deduplicated_refs: stats.deduplicated_refs,
+                            elapsed_ms: stats.elapsed_ms as u64,
+                        },
+                        src_detected_encrypted,
+                    ));
+                }
+            }
+
+            // General path: Mizar -> Mizar, Mizar -> Legacy, or Legacy -> Legacy via private temp stage
+            let salt = mizar_crypto::generate_salt();
+            let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+            let stage_dir = std::env::temp_dir().join(format!(
+                "mizar-conv-{}-{:016x}",
+                std::process::id(),
+                nonce
+            ));
+            create_private_dir_all(&stage_dir)?;
+            struct StageGuard(PathBuf);
+            impl Drop for StageGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _stage_guard = StageGuard(stage_dir.clone());
+
+            let guard_opts = ExtractOptions {
+                overwrite: true,
+                ..Default::default()
+            };
+            let ext_cb = |ev: ProgressEvent| {
+                on_prog(ProgressEvent {
+                    phase: ev.phase,
+                    fraction: 0.45 * ev.fraction.clamp(0.0, 1.0),
+                    done_bytes: ev.done_bytes,
+                    total_bytes: ev.total_bytes,
+                    detail: ev.detail,
+                });
+            };
+            let (src_was_encrypted, src_mizar_enc_mode, src_kdf_high) = if src_is_mizar {
+                let arc = MizarArchive::open(&src_pb, pw_ref)?;
+                let mode = arc.header().encryption_mode;
+                let kdf_high = arc.header().kdf_mem_kib >= 256 * 1024;
+                if mode.is_multi_scope() && !arc.access_scope().map(|s| s.is_master).unwrap_or(false) {
+                    return Err(MizarError::InvalidInput(tr_ui(
+                        "当前为多密码分域子钥匙视图，转换会丢失无权访问的分域文件；请先用管理员主密码解锁后再转换。",
+                        "目前為多密碼分域子金鑰檢視，轉換會遺失無權存取的分域檔案；請先用管理員主密碼解鎖後再轉換。",
+                        "Cannot convert a Multi-Key archive opened with a scoped key because inaccessible compartments would be lost; unlock with the master password first.",
+                        "スコープキーで開かれたマルチキーアーカイブは変換できません（アクセス権のないファイルが失われます）。マスターパスワードで解除してから変換してください。",
+                    )));
+                }
+                if mode.is_encrypted() && preserve_password && pw_ref.is_none() {
+                    return Err(MizarError::PasswordRequired);
+                }
+                arc.extract_all_with_progress(&stage_dir, &guard_opts, Some(&ext_cb))?;
+                (mode.is_encrypted(), mode, kdf_high)
+            } else {
+                extract_legacy_with_progress(&src_pb, &stage_dir, &guard_opts, pw_ref, Some(&ext_cb))?;
+                (src_detected_encrypted, EncryptionMode::FullStealth, false)
+            };
+
+            let transfer_pw: Option<Zeroizing<String>> = if preserve_password && src_was_encrypted {
+                pw_zero.clone()
+            } else {
+                None
+            };
+
+            let pack_cb = |ev: ProgressEvent| {
+                on_prog(ProgressEvent {
+                    phase: ev.phase,
+                    fraction: 0.45 + 0.55 * ev.fraction.clamp(0.0, 1.0),
+                    done_bytes: ev.done_bytes,
+                    total_bytes: ev.total_bytes,
+                    detail: ev.detail,
+                });
+            };
+            let is_empty = std::fs::read_dir(&stage_dir)?.next().is_none();
+
+            let dto = match target_fmt {
+                TargetFmt::Mizar(tier) => {
+                    let target_enc = if transfer_pw.is_some() {
+                        match src_mizar_enc_mode {
+                            EncryptionMode::ContentOnly => EncryptionMode::ContentOnly,
+                            _ => EncryptionMode::FullStealth,
+                        }
+                    } else {
+                        EncryptionMode::None
+                    };
+                    let pack_opts = PackOptions {
+                        tier,
+                        encryption: target_enc,
+                        password: transfer_pw,
+                        kdf_preset: if src_kdf_high {
+                            KdfPreset::High
+                        } else {
+                            KdfPreset::Standard
+                        },
+                        build_index: true,
+                        ..Default::default()
+                    };
+                    let stats = if is_empty {
+                        pack_virtual_entries_with_progress(
+                            Vec::new(),
+                            &out_pb,
+                            &pack_opts,
+                            Some(&pack_cb),
+                        )?
+                    } else {
+                        pack_paths_with_progress(
+                            std::slice::from_ref(&stage_dir),
+                            &out_pb,
+                            &pack_opts,
+                            Some(&pack_cb),
+                        )?
+                    };
+                    PackResultDto {
+                        output_path: stats.output_path.to_string_lossy().into_owned(),
+                        files_packed: stats.file_count,
+                        raw_bytes: stats.raw_bytes,
+                        archive_bytes: stats.archive_bytes,
+                        deduplicated_refs: stats.deduplicated_refs,
+                        elapsed_ms: stats.elapsed_ms as u64,
+                    }
+                }
+                TargetFmt::Legacy(fmt) => {
+                    let stats = pack_legacy_with_options_and_progress(
                         std::slice::from_ref(&stage_dir),
                         &out_pb,
-                        &pack_opts,
+                        fmt,
+                        transfer_pw.as_deref().map(|s| s.as_str()),
+                        zip_enc_for_conv,
                         Some(&pack_cb),
-                    )?
-                };
-                Ok(PackResultDto {
-                    output_path: stats.output_path.to_string_lossy().into_owned(),
-                    files_packed: stats.file_count,
-                    raw_bytes: stats.raw_bytes,
-                    archive_bytes: stats.archive_bytes,
-                    deduplicated_refs: stats.deduplicated_refs,
-                    elapsed_ms: stats.elapsed_ms as u64,
-                })
-            }
-            TargetFmt::Legacy(fmt) => {
-                let stats = pack_legacy_with_password_and_progress(
-                    std::slice::from_ref(&stage_dir),
-                    &out_pb,
-                    fmt,
-                    transfer_pw.as_deref().map(|s| s.as_str()),
-                    Some(&pack_cb),
-                )?;
-                Ok(PackResultDto {
-                    output_path: stats.output_path.to_string_lossy().into_owned(),
-                    files_packed: stats.file_count,
-                    raw_bytes: stats.raw_bytes,
-                    archive_bytes: stats.archive_bytes,
-                    deduplicated_refs: 0,
-                    elapsed_ms: stats.elapsed_ms as u64,
-                })
+                    )?;
+                    PackResultDto {
+                        output_path: stats.output_path.to_string_lossy().into_owned(),
+                        files_packed: stats.file_count,
+                        raw_bytes: stats.raw_bytes,
+                        archive_bytes: stats.archive_bytes,
+                        deduplicated_refs: 0,
+                        elapsed_ms: stats.elapsed_ms as u64,
+                    }
+                }
+            };
+            Ok((dto, src_was_encrypted))
+        })
+        .await
+        .map_err(|e| CmdError::plain(e.to_string()))?
+        .map_err(CmdError::from_mizar)?;
+
+    if src_was_actually_encrypted {
+        if let Some(ref pw) = pw_to_save {
+            state.record_password_if_allowed(pw.as_str(), Some(&src_pb_for_save), remember_pw);
+            if preserve_password {
+                state.record_password_if_allowed(
+                    pw.as_str(),
+                    Some(Path::new(&res.output_path)),
+                    remember_pw,
+                );
             }
         }
-    })
-    .await
-    .map_err(|e| CmdError::plain(e.to_string()))?
-    .map_err(CmdError::from_mizar)?;
+    }
 
     Ok(res)
 }
@@ -684,7 +812,7 @@ pub async fn split_current_archive(
     keep_original: bool,
 ) -> Result<SplitResultDto, CmdError> {
     let part_sz = parse_volume_size(&size_spec).map_err(CmdError::from_mizar)?;
-    let (arc_path, cached_pw) = {
+    let (expected_gen, arc_path, cached_pw, old_mount) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
             return Err(CmdError::loc(
@@ -692,6 +820,14 @@ pub async fn split_current_archive(
                 "遠端壓縮包不支援本機切分分卷",
                 "Remote archives cannot be split locally",
                 "リモートアーカイブは分割できません",
+            ));
+        }
+        if guard.archive.is_none() {
+            return Err(CmdError::loc(
+                "请先打开一个本地 Mizar 压缩包",
+                "請先開啟一個本機 Mizar 壓縮包",
+                "Open a local Mizar archive first",
+                "ローカルの Mizar アーカイブを開いてください",
             ));
         }
         let Some(p) = guard.archive_path.clone() else {
@@ -710,13 +846,20 @@ pub async fn split_current_archive(
                 "このアーカイブはすでに分割されています",
             ));
         }
+        let mut mount = None;
         if !keep_original {
-            guard.unmount_if_active();
+            mount = guard.take_mount_for_unmount();
             guard.archive = None;
             guard.latest_archive = None;
         }
-        (p, guard.archive_password.clone())
+        (guard.session_gen, p, guard.archive_password.clone(), mount)
     };
+    if let Some(mut m) = old_mount {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
     let on_prog = emit_progress_factory(
         app,
         tr_ui("切分分卷", "分割分卷", "Splitting volumes", "ボリューム分割中"),
@@ -742,15 +885,47 @@ pub async fn split_current_archive(
                 .await
                 {
                     let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.latest_archive = Some(arc.clone());
-                    guard.archive = Some(arc);
-                    guard.active_version = snaps;
-                    guard.total_snapshots = snaps;
+                    if guard.session_gen == expected_gen {
+                        guard.latest_archive = Some(arc.clone());
+                        guard.archive = Some(arc);
+                        guard.active_version = snaps;
+                        guard.total_snapshots = snaps;
+                    }
                 }
             }
             return Err(CmdError::from_mizar(e));
         }
     };
+
+    if !keep_original {
+        // Original archive was deleted: either seamlessly reopen Part 1 or clear stale archive_path!
+        if let Some(first_part) = st.part_paths.first().cloned() {
+            let p_open = first_part.clone();
+            let pw_open = cached_pw.clone();
+            let reopened = tauri::async_runtime::spawn_blocking(move || {
+                let a = MizarArchive::open(&p_open, pw_open.as_deref().map(|s| s.as_str()))?;
+                let s = a.list_snapshots().map(|v| v.len()).unwrap_or(1);
+                Ok::<_, MizarError>((Arc::new(a), s))
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+            let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.session_gen == expected_gen {
+                if let Some((arc, snaps)) = reopened {
+                    guard.archive_path = Some(first_part);
+                    guard.latest_archive = Some(arc.clone());
+                    guard.archive = Some(arc);
+                    guard.active_version = snaps;
+                    guard.total_snapshots = snaps;
+                } else {
+                    guard.archive_path = None;
+                    guard.archive_password = None;
+                }
+            }
+        }
+    }
 
     Ok(SplitResultDto {
         part_paths: st

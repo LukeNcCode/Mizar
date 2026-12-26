@@ -1,5 +1,8 @@
+use std::cell::{Cell, RefCell};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Once;
 
@@ -7,9 +10,10 @@ use mizar_core::{
     detect_rich_doc, is_image_file, is_native_office_or_pdf, ArchiveReader, MizarArchive,
     MizarError, RichDocKind, SearchHit, SearchOptions,
 };
+use mizar_format::Codec;
 use zeroize::Zeroizing;
 use windows::core::{PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, FILETIME, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
     GetDeviceCaps, InvalidateRect, ReleaseDC, SetBkColor, SetBrushOrgEx, SetStretchBltMode,
@@ -42,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_PASSWORD, ES_READONLY, GWLP_USERDATA, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, WINDOW_STYLE, WM_APP, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_SETFONT,
     WM_SETREDRAW, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_HSCROLL, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -251,13 +255,55 @@ struct DecodedPreviewImage {
     height: i32,
 }
 
+/// Ref-counted host state stored via `Rc::into_raw` in `GWLP_USERDATA` until `WM_NCDESTROY`.
+/// Holding a stack-local `Rc<PreviewHostData>` in every Win32 callback prevents COM STA
+/// re-entrancy (`IStream::Read` -> `IPreviewHandler::Unload` -> `WM_NCDESTROY`) from freeing
+/// `PreviewHostData` while an outer callback frame still borrows `state`.
+struct PreviewHostData {
+    hwnd_pw_edit: HWND,
+    hwnd_search_edit: HWND,
+    hwnd_status: HWND,
+    hwnd_preview: HWND,
+    font_ui: HFONT,
+    font_mono: HFONT,
+    theme: ThemeColors,
+    brush_host: HBRUSH,
+    brush_surface: HBRUSH,
+    brush_preview: HBRUSH,
+    status_is_error: Arc<AtomicBool>,
+    destroyed: Rc<Cell<bool>>,
+    state: RefCell<PreviewUiState>,
+}
+
+impl Drop for PreviewHostData {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font_ui);
+            let _ = DeleteObject(self.font_mono);
+            let _ = DeleteObject(self.brush_host);
+            let _ = DeleteObject(self.brush_surface);
+            let _ = DeleteObject(self.brush_preview);
+        }
+    }
+}
+
+unsafe fn clone_host_rc(hwnd: HWND) -> Option<Rc<PreviewHostData>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PreviewHostData;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+
 struct PreviewUiState {
     source: ArchiveSource,
     archive: Option<MizarArchive>,
     needs_password: bool,
     showing_search: bool,
     show_preview_box: bool,
-    status_is_error: bool,
+    status_is_error: Arc<AtomicBool>,
+    destroyed: Rc<Cell<bool>>,
     displayed_files: Vec<String>,
     search_hits: Vec<SearchHit>,
     preview_image: Option<DecodedPreviewImage>,
@@ -274,12 +320,8 @@ struct PreviewUiState {
     hwnd_list: HWND,
     hwnd_preview: HWND,
 
-    font_ui: HFONT,
-    font_mono: HFONT,
     lang: PreviewLang,
     theme: ThemeColors,
-    brush_host: HBRUSH,
-    brush_surface: HBRUSH,
     brush_preview: HBRUSH,
     dpi_scale: f32,
 }
@@ -304,6 +346,18 @@ fn get_text(hwnd: HWND) -> String {
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(hwnd, &mut buf);
         String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+fn get_text_secret(hwnd: HWND) -> Zeroizing<String> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return Zeroizing::new(String::new());
+        }
+        let mut buf = Zeroizing::new(vec![0u16; (len + 1) as usize]);
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        Zeroizing::new(String::from_utf16_lossy(&buf[..copied as usize]))
     }
 }
 
@@ -362,9 +416,11 @@ pub unsafe fn is_text_input_hwnd(host_hwnd: HWND, target: HWND) -> bool {
     if host_hwnd.0.is_null() || target.0.is_null() {
         return false;
     }
-    let ptr = GetWindowLongPtrW(host_hwnd, GWLP_USERDATA) as *mut PreviewUiState;
-    if let Some(state) = ptr.as_ref() {
-        target == state.hwnd_pw_edit || target == state.hwnd_search_edit
+    if let Some(host) = clone_host_rc(host_hwnd) {
+        if host.destroyed.get() {
+            return false;
+        }
+        target == host.hwnd_pw_edit || target == host.hwnd_search_edit
     } else {
         false
     }
@@ -609,13 +665,16 @@ pub unsafe fn create_preview_window(
     install_enter_subclass(hwnd_search_edit, IDC_SEARCH_BTN);
     install_enter_subclass(hwnd_pw_edit, IDC_PW_BTN);
 
-    let mut state = Box::new(PreviewUiState {
+    let status_is_error = Arc::new(AtomicBool::new(false));
+    let destroyed = Rc::new(Cell::new(false));
+    let mut state = PreviewUiState {
         source,
         archive: None,
         needs_password: false,
         showing_search: false,
         show_preview_box: false,
-        status_is_error: false,
+        status_is_error: status_is_error.clone(),
+        destroyed: destroyed.clone(),
         displayed_files: Vec::new(),
         search_hits: Vec::new(),
         preview_image: None,
@@ -630,22 +689,33 @@ pub unsafe fn create_preview_window(
         hwnd_status,
         hwnd_list,
         hwnd_preview,
-        font_ui,
-        font_mono,
         lang,
         theme,
-        brush_host,
-        brush_surface,
         brush_preview,
         dpi_scale,
-    });
+    };
 
     state.try_open_archive(None, true);
     state.layout();
 
-    let state_ptr = Box::into_raw(state);
-    SetWindowLongPtrW(hwnd_host, GWLP_USERDATA, state_ptr as isize);
-    // Ownership of hwnd_host + GDI resources has transferred to WM_DESTROY; disarm early-error guard!
+    let host_data = Rc::new(PreviewHostData {
+        hwnd_pw_edit,
+        hwnd_search_edit,
+        hwnd_status,
+        hwnd_preview,
+        font_ui,
+        font_mono,
+        theme,
+        brush_host,
+        brush_surface,
+        brush_preview,
+        status_is_error,
+        destroyed,
+        state: RefCell::new(state),
+    });
+    let host_ptr = Rc::into_raw(host_data);
+    SetWindowLongPtrW(hwnd_host, GWLP_USERDATA, host_ptr as isize);
+    // Ownership of hwnd_host + GDI resources has transferred to WM_NCDESTROY; disarm early-error guard!
     init_guard.armed = false;
     let _ = ShowWindow(hwnd_host, SW_SHOW);
     let _ = UpdateWindow(hwnd_host);
@@ -665,9 +735,12 @@ pub unsafe fn resize_preview_window(hwnd: HWND, rect: RECT) {
         h,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewUiState;
-    if let Some(state) = ptr.as_mut() {
-        state.layout();
+    if let Some(host) = clone_host_rc(hwnd) {
+        if !host.destroyed.get() {
+            if let Ok(mut state) = host.state.try_borrow_mut() {
+                state.layout();
+            }
+        }
     }
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = InvalidateRect(hwnd, None, true);
@@ -675,14 +748,15 @@ pub unsafe fn resize_preview_window(hwnd: HWND, rect: RECT) {
 }
 
 pub unsafe fn focus_preview_window(hwnd: HWND) {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewUiState;
-    if let Some(state) = ptr.as_ref() {
-        let target = if state.needs_password {
-            state.hwnd_pw_edit
-        } else {
-            state.hwnd_search_edit
-        };
-        let _ = SetFocus(target);
+    if let Some(host) = clone_host_rc(hwnd) {
+        if !host.destroyed.get() {
+            let target = match host.state.try_borrow() {
+                Ok(state) if state.needs_password => host.hwnd_pw_edit,
+                Ok(_) => host.hwnd_search_edit,
+                Err(_) => host.hwnd_search_edit,
+            };
+            let _ = SetFocus(target);
+        }
     } else {
         let _ = SetFocus(hwnd);
     }
@@ -736,15 +810,27 @@ unsafe extern "system" fn enter_edit_subclass_proc(
     .unwrap_or_else(|_| DefSubclassProc(hwnd, msg, wparam, lparam))
 }
 
+struct DarkHeaderColors {
+    text_color: u32,
+    bk_color: u32,
+}
+
 unsafe fn install_dark_header_subclass(hwnd_list: HWND, text_color: u32, bk_color: u32) {
-    // Pack both RGB COLORREFs (24-bit each) cleanly into 64-bit `dwrefdata` (zero heap allocation!)
-    let packed = ((bk_color as u64 & 0x00FF_FFFF) << 24) | (text_color as u64 & 0x00FF_FFFF);
-    let _ = SetWindowSubclass(
+    let boxed = Box::new(DarkHeaderColors {
+        text_color,
+        bk_color,
+    });
+    let ptr = Box::into_raw(boxed);
+    if !SetWindowSubclass(
         hwnd_list,
         Some(dark_list_subclass_proc),
         SUBCLASS_ID_DARK_HDR,
-        packed as usize,
-    );
+        ptr as usize,
+    )
+    .as_bool()
+    {
+        drop(Box::from_raw(ptr));
+    }
 }
 
 unsafe extern "system" fn dark_list_subclass_proc(
@@ -757,7 +843,7 @@ unsafe extern "system" fn dark_list_subclass_proc(
 ) -> LRESULT {
     catch_unwind(AssertUnwindSafe(|| {
         match msg {
-            WM_NOTIFY if lparam.0 != 0 => {
+            WM_NOTIFY if lparam.0 != 0 && dwrefdata != 0 => {
                 let nmhdr = &*(lparam.0 as *const NMHDR);
                 if nmhdr.code == NM_CUSTOMDRAW {
                     let nmcd = &*(lparam.0 as *const NMCUSTOMDRAW);
@@ -765,16 +851,18 @@ unsafe extern "system" fn dark_list_subclass_proc(
                         return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
                     }
                     if nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
-                        let text_color = (dwrefdata as u64 & 0x00FF_FFFF) as u32;
-                        let bk_color = ((dwrefdata as u64 >> 24) & 0x00FF_FFFF) as u32;
-                        SetTextColor(nmcd.hdc, COLORREF(text_color));
-                        SetBkColor(nmcd.hdc, COLORREF(bk_color));
+                        let colors = &*(dwrefdata as *const DarkHeaderColors);
+                        SetTextColor(nmcd.hdc, COLORREF(colors.text_color));
+                        SetBkColor(nmcd.hdc, COLORREF(colors.bk_color));
                         return LRESULT(CDRF_DODEFAULT as isize);
                     }
                 }
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(dark_list_subclass_proc), uidsubclass);
+                if dwrefdata != 0 {
+                    drop(Box::from_raw(dwrefdata as *mut DarkHeaderColors));
+                }
             }
             _ => {}
         }
@@ -799,38 +887,54 @@ unsafe fn host_wnd_proc_inner(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewUiState;
+    if msg == WM_NCDESTROY {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PreviewHostData;
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let host = Rc::from_raw(ptr);
+            host.destroyed.set(true);
+            drop(host);
+        }
+        return LRESULT(0);
+    }
+
+    let Some(host) = clone_host_rc(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    if host.destroyed.get() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
 
     match msg {
         WM_SIZE => {
-            if let Some(state) = ptr.as_mut() {
+            if let Ok(mut state) = host.state.try_borrow_mut() {
                 state.layout();
             }
             return LRESULT(0);
         }
         WM_APP_AUTO_PREVIEW => {
-            if let Some(state) = ptr.as_mut() {
+            if let Ok(mut state) = host.state.try_borrow_mut() {
                 if !state.needs_password && state.archive.is_some() && !state.showing_search {
                     state.preview_first_text_file();
-                    state.update_control_visibility();
-                    state.layout();
+                    if !host.destroyed.get() {
+                        state.update_control_visibility();
+                        state.layout();
+                    }
                 }
             }
             return LRESULT(0);
         }
         WM_ERASEBKGND => {
-            if let Some(state) = ptr.as_ref() {
-                let hdc = HDC(wparam.0 as *mut _);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                FillRect(hdc, &rc, state.brush_host);
-                return LRESULT(1);
-            }
+            let hdc = HDC(wparam.0 as *mut _);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            FillRect(hdc, &rc, host.brush_host);
+            return LRESULT(1);
         }
         WM_PAINT => {
-            if let Some(state) = ptr.as_ref() {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Ok(state) = host.state.try_borrow() {
                 if state.show_preview_box {
                     if let Some(ref img) = state.preview_image {
                         let rc = state.image_rect;
@@ -880,56 +984,56 @@ unsafe fn host_wnd_proc_inner(
                         );
                     }
                 }
-                let _ = EndPaint(hwnd, &ps);
-                return LRESULT(0);
             }
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
         }
         WM_CTLCOLOREDIT => {
-            if let Some(state) = ptr.as_ref() {
-                let hdc = HDC(wparam.0 as *mut _);
-                SetTextColor(hdc, COLORREF(state.theme.text_main));
-                SetBkColor(hdc, COLORREF(state.theme.bg_surface));
-                return LRESULT(state.brush_surface.0 as isize);
-            }
+            let hdc = HDC(wparam.0 as *mut _);
+            SetTextColor(hdc, COLORREF(host.theme.text_main));
+            SetBkColor(hdc, COLORREF(host.theme.bg_surface));
+            return LRESULT(host.brush_surface.0 as isize);
         }
         WM_CTLCOLORSTATIC => {
-            if let Some(state) = ptr.as_ref() {
-                let hdc = HDC(wparam.0 as *mut _);
-                let ctrl = HWND(lparam.0 as *mut _);
-                if ctrl == state.hwnd_preview {
-                    SetTextColor(hdc, COLORREF(state.theme.text_main));
-                    SetBkColor(hdc, COLORREF(state.theme.bg_preview));
-                    return LRESULT(state.brush_preview.0 as isize);
-                }
-                if ctrl == state.hwnd_status {
-                    let clr = if state.status_is_error {
-                        state.theme.text_error
-                    } else {
-                        state.theme.text_muted
-                    };
-                    SetTextColor(hdc, COLORREF(clr));
-                    SetBkColor(hdc, COLORREF(state.theme.bg_host));
-                    return LRESULT(state.brush_host.0 as isize);
-                }
-                SetTextColor(hdc, COLORREF(state.theme.text_main));
-                SetBkColor(hdc, COLORREF(state.theme.bg_host));
-                return LRESULT(state.brush_host.0 as isize);
+            let hdc = HDC(wparam.0 as *mut _);
+            let ctrl = HWND(lparam.0 as *mut _);
+            if ctrl == host.hwnd_preview {
+                SetTextColor(hdc, COLORREF(host.theme.text_main));
+                SetBkColor(hdc, COLORREF(host.theme.bg_preview));
+                return LRESULT(host.brush_preview.0 as isize);
             }
+            if ctrl == host.hwnd_status {
+                let clr = if host.status_is_error.load(Ordering::Relaxed) {
+                    host.theme.text_error
+                } else {
+                    host.theme.text_muted
+                };
+                SetTextColor(hdc, COLORREF(clr));
+                SetBkColor(hdc, COLORREF(host.theme.bg_host));
+                return LRESULT(host.brush_host.0 as isize);
+            }
+            SetTextColor(hdc, COLORREF(host.theme.text_main));
+            SetBkColor(hdc, COLORREF(host.theme.bg_host));
+            return LRESULT(host.brush_host.0 as isize);
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as isize;
-            if let Some(state) = ptr.as_mut() {
-                match id {
-                    IDC_PW_BTN => state.handle_unlock(),
-                    IDC_SEARCH_BTN => state.handle_search(),
-                    IDC_CLEAR_BTN => state.handle_clear_search(),
-                    _ => {}
+            let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            // Only act on BN_CLICKED (0) and our Enter-key PostMessageW (high word 0).
+            if notify_code == 0 {
+                if let Ok(mut state) = host.state.try_borrow_mut() {
+                    match id {
+                        IDC_PW_BTN => state.handle_unlock(),
+                        IDC_SEARCH_BTN => state.handle_search(),
+                        IDC_CLEAR_BTN => state.handle_clear_search(),
+                        _ => {}
+                    }
                 }
             }
             return LRESULT(0);
         }
         WM_NOTIFY if lparam.0 != 0 => {
-            if let Some(state) = ptr.as_mut() {
+            if let Ok(mut state) = host.state.try_borrow_mut() {
                 let nmhdr = &*(lparam.0 as *const NMHDR);
                 if nmhdr.idFrom == IDC_LISTVIEW as usize {
                     if nmhdr.code == LVN_ITEMCHANGED {
@@ -958,19 +1062,6 @@ unsafe fn host_wnd_proc_inner(
             }
             return LRESULT(0);
         }
-        WM_DESTROY => {
-            if !ptr.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let state = Box::from_raw(ptr);
-                let _ = DeleteObject(state.font_ui);
-                let _ = DeleteObject(state.font_mono);
-                let _ = DeleteObject(state.brush_host);
-                let _ = DeleteObject(state.brush_surface);
-                let _ = DeleteObject(state.brush_preview);
-                drop(state); // Drops MizarArchive -> zeroizes all encryption keys immediately!
-            }
-            return LRESULT(0);
-        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -982,7 +1073,10 @@ impl PreviewUiState {
     }
 
     fn set_status(&mut self, msg: &str, is_error: bool) {
-        self.status_is_error = is_error;
+        if self.destroyed.get() {
+            return;
+        }
+        self.status_is_error.store(is_error, Ordering::Relaxed);
         set_text(self.hwnd_status, msg);
         unsafe {
             let _ = InvalidateRect(self.hwnd_status, None, true);
@@ -992,6 +1086,9 @@ impl PreviewUiState {
     fn try_open_archive(&mut self, password: Option<&str>, defer_preview: bool) {
         match self.source.open(password) {
             Ok(arc) => {
+                if self.destroyed.get() {
+                    return;
+                }
                 let h = arc.header();
                 let unlocked = !h.encryption_mode.is_encrypted() || password.is_some();
                 self.needs_password = !unlocked;
@@ -1056,7 +1153,7 @@ impl PreviewUiState {
     }
 
     fn handle_unlock(&mut self) {
-        let pw = Zeroizing::new(get_text(self.hwnd_pw_edit));
+        let pw = get_text_secret(self.hwnd_pw_edit);
         if pw.is_empty() {
             self.set_status(
                 self.lang.tr("请输入密码", "請輸入密碼", "Enter a password", "パスワードを入力してください"),
@@ -1101,6 +1198,9 @@ impl PreviewUiState {
         };
         match arc.search(query, &opts) {
             Ok(report) => {
+                if self.destroyed.get() {
+                    return;
+                }
                 let ms = report.elapsed_us as f64 / 1000.0;
                 let msg = match self.lang {
                     PreviewLang::ZhCn => format!(
@@ -1183,9 +1283,12 @@ impl PreviewUiState {
         }
     }
 
-    fn insert_row(&self, row_idx: i32, c0: &str, c1: &str, c2: &str) {
+    fn insert_row(&self, row_idx: i32, cols: &[&str]) {
+        if cols.is_empty() {
+            return;
+        }
         unsafe {
-            let mut w0 = to_wide(c0);
+            let mut w0 = to_wide(cols[0]);
             let item = LVITEMW {
                 mask: LVIF_TEXT,
                 iItem: row_idx,
@@ -1200,48 +1303,41 @@ impl PreviewUiState {
                 LPARAM(&item as *const _ as isize),
             );
 
-            let mut w1 = to_wide(c1);
-            let sub1 = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: row_idx,
-                iSubItem: 1,
-                pszText: PWSTR(w1.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(
-                self.hwnd_list,
-                LVM_SETITEMTEXTW,
-                WPARAM(row_idx as usize),
-                LPARAM(&sub1 as *const _ as isize),
-            );
-
-            let mut w2 = to_wide(c2);
-            let sub2 = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: row_idx,
-                iSubItem: 2,
-                pszText: PWSTR(w2.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(
-                self.hwnd_list,
-                LVM_SETITEMTEXTW,
-                WPARAM(row_idx as usize),
-                LPARAM(&sub2 as *const _ as isize),
-            );
+            for (sub_idx, text) in cols.iter().enumerate().skip(1) {
+                let mut ws = to_wide(text);
+                let sub = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: row_idx,
+                    iSubItem: sub_idx as i32,
+                    pszText: PWSTR(ws.as_mut_ptr()),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_SETITEMTEXTW,
+                    WPARAM(row_idx as usize),
+                    LPARAM(&sub as *const _ as isize),
+                );
+            }
         }
     }
 
     fn populate_file_list(&mut self) {
+        if self.destroyed.get() {
+            return;
+        }
         unsafe {
             SendMessageW(self.hwnd_list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
         }
         self.clear_listview();
         self.showing_search = false;
         self.set_columns(&[
-            (self.lang.tr("文件路径", "檔案路徑", "Path", "パス"), 260, LVCFMT_LEFT.0),
-            (self.lang.tr("大小", "大小", "Size", "サイズ"), 78, LVCFMT_RIGHT.0),
-            (self.lang.tr("类型", "類型", "Type", "種類"), 52, LVCFMT_LEFT.0),
+            (self.lang.tr("文件路径", "檔案路徑", "Path", "パス"), 190, LVCFMT_LEFT.0),
+            (self.lang.tr("原始大小", "原始大小", "Size", "元サイズ"), 76, LVCFMT_RIGHT.0),
+            (self.lang.tr("压缩后", "壓縮後", "Packed", "圧縮後"), 80, LVCFMT_RIGHT.0),
+            (self.lang.tr("修改日期", "修改日期", "Modified", "更新日時"), 116, LVCFMT_LEFT.0),
+            (self.lang.tr("校验值", "校驗值", "BLAKE3", "チェックサム"), 102, LVCFMT_LEFT.0),
+            (self.lang.tr("附加信息", "附加資訊", "Extra", "付加情報"), 148, LVCFMT_LEFT.0),
         ]);
 
         let Some(ref arc) = self.archive else {
@@ -1264,8 +1360,19 @@ impl PreviewUiState {
         let mut paths = Vec::with_capacity(cap);
         for (i, entry) in files.iter().take(cap).enumerate() {
             let size_s = format_bytes(entry.size);
-            let kind = preview_file_type_label(&entry.path, entry.is_text, self.lang);
-            self.insert_row(i as i32, &entry.path, &size_s, kind);
+            let (packed, is_solid) = arc.file_compressed_size(entry);
+            let packed_s = if is_solid {
+                format!("~{}", format_bytes(packed))
+            } else {
+                format_bytes(packed)
+            };
+            let mtime_s = format_local_mtime(entry.mtime);
+            let hash_s = format_blake3_short(&entry.file_blake3);
+            let extra_s = format_preview_extra_info(arc, entry, is_solid, self.lang);
+            self.insert_row(
+                i as i32,
+                &[&entry.path, &size_s, &packed_s, &mtime_s, &hash_s, &extra_s],
+            );
             paths.push(entry.path.clone());
         }
         unsafe {
@@ -1339,7 +1446,7 @@ impl PreviewUiState {
         for (i, h) in hits.iter().enumerate() {
             let line_s = format!("L{}", h.line_number);
             let snippet: String = h.line_text.trim().chars().take(180).collect();
-            self.insert_row(i as i32, &h.path, &line_s, &snippet);
+            self.insert_row(i as i32, &[&h.path, &line_s, &snippet]);
         }
         unsafe {
             SendMessageW(self.hwnd_list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
@@ -1467,17 +1574,32 @@ impl PreviewUiState {
                 self.layout();
             }
         } else if let Some(path) = self.displayed_files.get(row).cloned() {
-            let is_text = self
-                .archive
-                .as_ref()
-                .and_then(|a| a.files().iter().find(|f| f.path == path))
-                .map(|f| f.is_text)
-                .unwrap_or(false);
+            let entry_meta = self.archive.as_ref().and_then(|a| {
+                a.files().iter().find(|f| f.path == path).map(|f| {
+                    let (packed, is_solid) = a.file_compressed_size(f);
+                    let packed_s = if is_solid {
+                        format!("~{}", format_bytes(packed))
+                    } else {
+                        format_bytes(packed)
+                    };
+                    let mtime_s = format_local_mtime(f.mtime);
+                    let hash_s = format_blake3_short(&f.file_blake3);
+                    let extra_s = format_preview_extra_info(a, f, is_solid, self.lang);
+                    (f.is_text, format_bytes(f.size), packed_s, mtime_s, hash_s, extra_s)
+                })
+            });
+            let is_text = entry_meta.as_ref().map(|m| m.0).unwrap_or(false);
             let name = path.rsplit('/').next().unwrap_or(&path);
             if is_text {
                 self.preview_image = None;
                 self.show_preview_box = true;
                 self.load_text_preview(&path, None);
+                if let Some((_, raw_s, packed_s, mtime_s, hash_s, _)) = &entry_meta {
+                    self.set_status(
+                        &format!("{name} · {raw_s} → {packed_s} · {mtime_s} · BLAKE3 {hash_s}"),
+                        false,
+                    );
+                }
             } else if is_image_file(&path) {
                 if self.load_image_preview(&path) {
                     self.show_preview_box = true;
@@ -1512,6 +1634,15 @@ impl PreviewUiState {
             } else {
                 self.preview_image = None;
                 self.show_preview_box = false;
+                if let Some((_, raw_s, packed_s, mtime_s, hash_s, extra_s)) = &entry_meta {
+                    self.set_status(
+                        &format!("{name} · {raw_s} → {packed_s} · {mtime_s} · BLAKE3 {hash_s} · {extra_s}"),
+                        false,
+                    );
+                }
+            }
+            if self.destroyed.get() {
+                return;
             }
             self.update_control_visibility();
             self.layout();
@@ -1562,6 +1693,9 @@ impl PreviewUiState {
         };
         match arc.read_file_prefix(archive_path, PREVIEW_LIMIT) {
             Ok((bytes, total_sz)) => {
+                if self.destroyed.get() {
+                    return;
+                }
                 let text = String::from_utf8_lossy(&bytes);
                 let mut out = String::with_capacity(bytes.len() + 2048);
                 for (idx, line) in text.lines().enumerate() {
@@ -1594,6 +1728,9 @@ impl PreviewUiState {
     }
 
     fn update_control_visibility(&self) {
+        if self.destroyed.get() {
+            return;
+        }
         let pw_cmd = if self.needs_password { SW_SHOW } else { SW_HIDE };
         let search_cmd = if self.archive.is_some() && !self.needs_password {
             SW_SHOW
@@ -1631,17 +1768,31 @@ impl PreviewUiState {
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(1), LPARAM(c1 as isize));
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(2), LPARAM(c2 as isize));
             } else {
-                let c1 = self.px(78);
-                let c2 = self.px(60);
-                let c0 = (usable - c1 - c2).max(self.px(100));
+                let c1 = self.px(74);
+                let c2 = self.px(78);
+                let c3 = self.px(114);
+                let c4 = self.px(100);
+                let c5 = self.px(142);
+                let fixed_all = c1 + c2 + c3 + c4 + c5;
+                let c0 = if usable >= fixed_all + self.px(150) {
+                    usable - fixed_all
+                } else {
+                    (usable - c1 - c2).clamp(self.px(140), self.px(230))
+                };
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(0), LPARAM(c0 as isize));
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(1), LPARAM(c1 as isize));
                 SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(2), LPARAM(c2 as isize));
+                SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(3), LPARAM(c3 as isize));
+                SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(4), LPARAM(c4 as isize));
+                SendMessageW(self.hwnd_list, LVM_SETCOLUMNWIDTH, WPARAM(5), LPARAM(c5 as isize));
             }
         }
     }
 
     fn layout(&mut self) {
+        if self.destroyed.get() {
+            return;
+        }
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd_host, &mut rc);
@@ -1761,4 +1912,103 @@ fn format_bytes(n: u64) -> String {
     } else {
         format!("{v:.2} {}", UNITS[idx])
     }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn FileTimeToSystemTime(lp_file_time: *const FILETIME, lp_system_time: *mut WinSystemTime) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        lp_time_zone_information: *const std::ffi::c_void,
+        lp_universal_time: *const WinSystemTime,
+        lp_local_time: *mut WinSystemTime,
+    ) -> i32;
+}
+
+fn format_local_mtime(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "—".to_string();
+    }
+    let Some(ticks_i128) = (unix_secs as i128)
+        .checked_add(11_644_473_600i128)
+        .and_then(|s| s.checked_mul(10_000_000i128))
+    else {
+        return "—".to_string();
+    };
+    if ticks_i128 < 0 || ticks_i128 > u64::MAX as i128 {
+        return "—".to_string();
+    }
+    let ticks = ticks_i128 as u64;
+    let utc_ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = WinSystemTime::default();
+    let mut local_st = WinSystemTime::default();
+    unsafe {
+        if FileTimeToSystemTime(&utc_ft, &mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) != 0
+        {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local_st.year, local_st.month, local_st.day, local_st.hour, local_st.minute
+            );
+        }
+    }
+    "—".to_string()
+}
+
+fn format_blake3_short(hash: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(15);
+    for &b in &hash[..6] {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s.push('…');
+    s
+}
+
+fn format_preview_extra_info(
+    arc: &MizarArchive,
+    entry: &mizar_format::FileEntry,
+    is_solid: bool,
+    lang: PreviewLang,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(preview_file_type_label(&entry.path, entry.is_text, lang).to_string());
+    let codecs = arc.file_codecs(entry);
+    if !codecs.is_empty() {
+        let names: Vec<&'static str> = codecs
+            .into_iter()
+            .map(|c| match c {
+                Codec::Store => "Store",
+                Codec::Lz4 => "LZ4",
+                Codec::Zstd => "Zstd",
+                Codec::Lzma2 => "LZMA2",
+            })
+            .collect();
+        parts.push(names.join("+"));
+    }
+    if is_solid {
+        parts.push("Solid".to_string());
+    } else if entry.extents.len() > 1 {
+        parts.push(format!("{} chunks", entry.extents.len()));
+    }
+    if arc.header().encryption_mode.is_encrypted() {
+        parts.push("XChaCha20".to_string());
+    }
+    parts.join(" · ")
 }

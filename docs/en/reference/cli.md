@@ -4,36 +4,47 @@ Enable **Add `mizar` CLI to PATH** in the Windows installer, or run `mizar.exe` 
 
 ## Pack & Convert
 
-### `mizar pack` — Create a Mizar Archive
+### `mizar pack` — Create Mizar or Legacy Archives
 
 ```bash
 # Default Balanced tier (.mzb)
 mizar pack ./src ./docs -o backup
 
-# Select tier: fast (.mzf) | balanced (.mzb) | extreme (.mzx)
+# Select Mizar tier: fast (.mzf) | balanced (.mzb) | extreme (.mzx)
 mizar pack ./data -o archive --tier extreme
 
-# Stealth encryption (omit -p to prompt securely without echo)
+# Stealth encryption (omit -p to prompt without echo, or set MIZAR_PASSWORD)
 mizar pack ./secret -o vault --encrypt --kdf-high
+
+# Pack legacy formats (inferred from output extension or explicit -f/--format)
+mizar pack ./docs -o share.zip --encrypt --zip-encryption zipcrypto   # Windows Explorer compatible
+mizar pack ./docs -o secure.zip --encrypt --zip-encryption aes256     # WinZip AES-256
+mizar pack ./docs -o archive.7z --encrypt                             # AES-256-SHA256 with encrypted headers
+mizar pack ./docs -o bundle.tar.gz
 
 # MultiScope per-directory keys (-p is the Master password)
 mizar pack ./project -o shared --encrypt --encrypt-mode multi \
   --scope-key "Finance:fin_pass:finance,public" \
   --scope-key "Eng:dev_pass:src,public"
 
-# Pack with 100 MiB split volumes
-mizar pack ./videos -o media --split 100M
+# Pack with 100 MiB split volumes (supports --json)
+mizar pack ./videos -o media --split 100M --json
 ```
 
-Key flags: `--tier <fast|balanced|extreme>`, `--encrypt`, `--encrypt-mode <stealth|content|multi>`, `--kdf-high`, `--no-index`, `--split <SIZE>`.
+Key flags: `--format <fast|balanced|extreme|zip|7z|tar|tar.gz>`, `--tier <fast|balanced|extreme>`, `--encrypt`, `--encrypt-mode <stealth|content|multi>`, `--zip-encryption <zipcrypto|aes256>`, `--kdf-high`, `--no-index`, `--split <SIZE>`, `--json`.
 
-### `mizar convert` — Stream-Convert Legacy Archives
+### `mizar convert` — Bidirectional Format Conversion
 
-Convert `.zip`, `.7z`, `.rar`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, or common ZIP containers (`.apk`, `.jar`, `.epub`, etc.) into Mizar format with zero temporary files:
+Convert between Mizar (`.mzf / .mzb / .mzx`) and legacy formats (`.zip`, `.7z`, `.rar`, `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.apk`, `.jar`, `.epub`, etc.). Legacy → Mizar runs on a zero-temp streaming pipeline:
 
 ```bash
+# Legacy -> Mizar (zero temporary files)
 mizar convert legacy.zip -o converted --tier balanced
-mizar convert encrypted.7z -o vault --tier extreme --input-password oldpass --encrypt
+mizar convert encrypted.7z -o vault --tier extreme --input-password oldpass --preserve-password
+
+# Mizar -> Legacy (optionally preserving password; encrypted .zip defaults to aes256)
+mizar convert vault.mzb -o share.zip --preserve-password --zip-encryption zipcrypto
+mizar convert vault.mzb -o archive.7z --preserve-password --overwrite --json
 ```
 
 ## Inspect, Search & Extract
@@ -51,8 +62,9 @@ mizar cat archive.mzb docs/readme.md
 mizar cat archive.mzb logs/app.log --lines 100:200 --max-bytes 32768 --json
 mizar cat archive.mzb docs/contract.pdf --lines 1:60 --json
 
-# Extract all or selectively (remote URLs skip unselected chunks; supports --json)
+# Extract all, Smart Extract (--smart), or selectively (remote URLs skip unselected chunks; supports --json)
 mizar extract archive.mzb -d ./out
+mizar extract archive.zip -d ./out --smart
 mizar extract https://nas.example.com/data.mzb -d ./out -s docs/spec.pdf --json
 
 # Override expansion-ratio guard for legitimate sparse data

@@ -1,22 +1,38 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use base64::Engine as _;
+use zeroize::Zeroizing;
+
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_REQ_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
 
 struct ServeState {
     single_file: Option<(String, PathBuf)>,
     root_dir: PathBuf,
-    expected_basic: Option<String>,
+    expected_basic_b64: Option<Zeroizing<String>>,
     throttle_kbps: u64,
-    transferred_per_file: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    transferred_per_file: Mutex<HashMap<PathBuf, Arc<AtomicU64>>>,
+    active_conns: AtomicUsize,
+}
+
+struct ActiveConnGuard(Arc<ServeState>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub fn run_serve(
@@ -50,23 +66,22 @@ pub fn run_serve(
         bail!("path does not exist: {}", target.display());
     };
 
-    let expected_basic = match auth {
-        Some(ref creds) if !creds.trim().is_empty() => {
+    let expected_basic_b64 = match auth.map(Zeroizing::new) {
+        Some(creds) if !creds.trim().is_empty() => {
             if !creds.contains(':') {
                 bail!("--auth must be in 'username:password' format");
             }
             let b64 = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-            Some(format!("Basic {b64}"))
+            Some(Zeroizing::new(b64))
         }
         _ => None,
     };
 
-    let addr = format!("{bind}:{port}");
-    let listener = TcpListener::bind(&addr)?;
+    let listener = TcpListener::bind((bind.as_str(), port))?;
     let actual_addr = listener.local_addr()?;
 
     println!("Mizar HTTP Range Server listening on http://{actual_addr}");
-    if expected_basic.is_some() {
+    if expected_basic_b64.is_some() {
         println!("  Auth     : HTTP Basic Auth ENABLED");
     }
     if throttle_kbps > 0 {
@@ -75,10 +90,11 @@ pub fn run_serve(
     println!("  Security : Only .mzf / .mzb / .mzx archives are served (read-only Range)");
     println!("\nAvailable archive URLs (paste into Mizar GUI '打开远程压缩包' or CLI):");
 
-    let host_display = if bind == "0.0.0.0" {
-        "127.0.0.1".to_string()
-    } else {
-        actual_addr.ip().to_string()
+    let host_display = match actual_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
     };
 
     if let Some((ref name, ref path)) = single_file {
@@ -119,70 +135,183 @@ pub fn run_serve(
     let state = Arc::new(ServeState {
         single_file,
         root_dir,
-        expected_basic,
+        expected_basic_b64,
         throttle_kbps,
         transferred_per_file: Mutex::new(HashMap::new()),
+        active_conns: AtomicUsize::new(0),
     });
 
     for conn in listener.incoming() {
-        let Ok(stream) = conn else {
+        let Ok(mut stream) = conn else {
             continue;
         };
+        let prev = state.active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            state.active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = write_simple(&mut stream, 503, "Service Unavailable", "Too many connections\n", false);
+            continue;
+        }
+        let guard = ActiveConnGuard(state.clone());
         let st = state.clone();
-        thread::spawn(move || {
-            handle_client(stream, st);
-        });
+        if thread::Builder::new()
+            .spawn(move || {
+                let _guard = guard;
+                handle_client(stream, st);
+            })
+            .is_err()
+        {
+            // ActiveConnGuard drop decrements active_conns automatically
+        }
     }
     Ok(())
+}
+
+enum LineReadOutcome {
+    Eof,
+    Line(String),
+    TooLong,
+    IoErr,
+}
+
+fn read_bounded_http_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> LineReadOutcome {
+    let mut buf = Vec::new();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return LineReadOutcome::IoErr,
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return LineReadOutcome::Eof;
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..=pos];
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                reader.consume(pos + 1);
+                return LineReadOutcome::TooLong;
+            }
+            buf.extend_from_slice(chunk);
+            reader.consume(pos + 1);
+            break;
+        }
+        let n = avail.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            return LineReadOutcome::TooLong;
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(n);
+    }
+    LineReadOutcome::Line(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn ct_eq_secret(a: &[u8], b: &[u8]) -> bool {
+    let ha = blake3::hash(a);
+    let hb = blake3::hash(b);
+    let mut diff = 0u8;
+    for (x, y) in ha.as_bytes().iter().zip(hb.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && a.len() == b.len()
+}
+
+fn verify_basic_auth(auth_hdr: Option<&str>, expected_b64: &str) -> bool {
+    let Some(raw) = auth_hdr else {
+        return false;
+    };
+    let Some((scheme, token)) = raw.trim().split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    ct_eq_secret(token.trim().as_bytes(), expected_b64.as_bytes())
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(8192, read_stream);
 
     loop {
-        let mut reader = BufReader::new(match stream.try_clone() {
-            Ok(s) => s,
-            Err(_) => return,
-        });
-        let mut req_line = String::new();
-        match reader.read_line(&mut req_line) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
+        let req_line = match read_bounded_http_line(&mut reader, MAX_REQ_LINE_BYTES) {
+            LineReadOutcome::Line(l) => l,
+            LineReadOutcome::TooLong => {
+                let _ = write_simple(&mut stream, 414, "URI Too Long", "", false);
+                return;
+            }
+            LineReadOutcome::Eof | LineReadOutcome::IoErr => return,
+        };
         let mut parts = req_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let raw_target = parts.next().unwrap_or("/");
+        let version = parts.next().unwrap_or("HTTP/1.1");
 
         let mut headers = HashMap::new();
+        let mut total_hdr_bytes = 0usize;
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let t = line.trim();
-                    if t.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = t.split_once(':') {
-                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-                    }
+            let line = match read_bounded_http_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+                LineReadOutcome::Line(l) => l,
+                LineReadOutcome::TooLong => {
+                    let _ = write_simple(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        "",
+                        false,
+                    );
+                    return;
                 }
+                LineReadOutcome::Eof | LineReadOutcome::IoErr => return,
+            };
+            total_hdr_bytes = total_hdr_bytes.saturating_add(line.len());
+            if total_hdr_bytes > MAX_TOTAL_HEADER_BYTES {
+                let _ = write_simple(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "",
+                    false,
+                );
+                return;
+            }
+            let t = line.trim();
+            if t.is_empty() {
+                break;
+            }
+            if headers.len() >= MAX_HEADER_COUNT {
+                let _ = write_simple(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "",
+                    false,
+                );
+                return;
+            }
+            if let Some((k, v)) = t.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
 
-        let keep_alive = headers
-            .get("connection")
-            .map(|v| !v.eq_ignore_ascii_case("close"))
-            .unwrap_or(true);
+        let default_keep_alive = version.eq_ignore_ascii_case("HTTP/1.1");
+        let keep_alive = match headers.get("connection").map(|v| v.to_ascii_lowercase()) {
+            Some(ref v) if v.split(',').any(|t| t.trim() == "close") => false,
+            Some(ref v) if v.split(',').any(|t| t.trim() == "keep-alive") => true,
+            _ => default_keep_alive,
+        };
 
         if !matches!(method, "GET" | "HEAD") {
             let _ = write_simple(&mut stream, 405, "Method Not Allowed", "", false);
             return;
         }
 
-        if let Some(ref expected) = state.expected_basic {
-            if headers.get("authorization").map(|s| s.as_str()) != Some(expected.as_str()) {
+        if let Some(ref expected_b64) = state.expected_basic_b64 {
+            if !verify_basic_auth(headers.get("authorization").map(String::as_str), expected_b64) {
                 let _ = stream.write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Mizar Range Server\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -201,7 +330,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         };
 
         let Ok(mut file) = File::open(&file_path) else {
-            let _ = write_simple(&mut stream, 404, "Not Found", "Not Found\n", keep_alive);
+            let _ = write_simple(&mut stream, 404, "Not Found", "Not Found\n", false);
             return;
         };
         let Ok(meta) = file.metadata() else {
@@ -228,22 +357,27 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
         }
 
         let (status_line, start, end, extra_hdr) = if let Some(range_hdr) = headers.get("range") {
-            let Some((s, e)) = parse_http_range(range_hdr, total) else {
-                let resp = format!(
-                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                if !keep_alive {
-                    return;
+            match parse_http_range(range_hdr, total) {
+                RangeParse::Single(s, e) => (
+                    "HTTP/1.1 206 Partial Content",
+                    s,
+                    e,
+                    format!("Content-Range: bytes {s}-{e}/{total}\r\n"),
+                ),
+                RangeParse::FallbackFull => {
+                    ("HTTP/1.1 200 OK", 0, total.saturating_sub(1), String::new())
                 }
-                continue;
-            };
-            (
-                "HTTP/1.1 206 Partial Content",
-                s,
-                e,
-                format!("Content-Range: bytes {s}-{e}/{total}\r\n"),
-            )
+                RangeParse::Unsatisfiable => {
+                    let resp = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    if !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            }
         } else {
             ("HTTP/1.1 200 OK", 0, total.saturating_sub(1), String::new())
         };
@@ -286,7 +420,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
                 .transferred_per_file
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            map.entry(display_name.clone())
+            map.entry(file_path.clone())
                 .or_insert_with(|| Arc::new(AtomicU64::new(0)))
                 .clone()
         };
@@ -315,52 +449,90 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServeState>) {
 }
 
 fn resolve_served_file(state: &ServeState, req_rel: &str) -> Option<(String, PathBuf)> {
-    if req_rel.is_empty() || req_rel.contains("..") || req_rel.contains('\\') || req_rel.contains('\0')
-    {
+    if req_rel.is_empty() || req_rel.contains('\\') || req_rel.contains('\0') {
         return None;
     }
+    let rel_path = Path::new(req_rel);
+    let mut normalized_rel = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => normalized_rel.push(seg),
+            _ => return None,
+        }
+    }
+    if normalized_rel.as_os_str().is_empty() {
+        return None;
+    }
+
     if let Some((ref name, ref path)) = state.single_file {
-        if req_rel == name {
+        if normalized_rel == Path::new(name) {
             return Some((name.clone(), path.clone()));
         }
         return None;
     }
-    let joined = state.root_dir.join(req_rel);
+    let joined = state.root_dir.join(&normalized_rel);
     let canon = fs::canonicalize(&joined).ok()?;
     if !canon.starts_with(&state.root_dir) || !canon.is_file() || !is_mizar_ext(&canon) {
         return None;
     }
-    Some((req_rel.to_string(), canon))
+    let display = canon
+        .strip_prefix(&state.root_dir)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| req_rel.to_string());
+    Some((display, canon))
 }
 
-fn parse_http_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
+enum RangeParse {
+    Single(u64, u64),
+    FallbackFull,
+    Unsatisfiable,
+}
+
+fn parse_http_range(hdr: &str, total: u64) -> RangeParse {
+    let trimmed = hdr.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return RangeParse::FallbackFull;
     }
-    let spec = hdr.trim().strip_prefix("bytes=")?;
-    let first = spec.split(',').next()?.trim();
-    let (s_str, e_str) = first.split_once('-')?;
+    if total == 0 {
+        return RangeParse::Unsatisfiable;
+    }
+    let spec = &trimmed[6..];
+    // Per RFC 9110 §14.2, serve full 200 OK instead of partial malformed response for multi-range.
+    if spec.contains(',') {
+        return RangeParse::FallbackFull;
+    }
+    let Some((s_str, e_str)) = spec.trim().split_once('-') else {
+        return RangeParse::Unsatisfiable;
+    };
     if s_str.is_empty() {
-        let suffix = e_str.trim().parse::<u64>().ok()?;
+        let Ok(suffix) = e_str.trim().parse::<u64>() else {
+            return RangeParse::Unsatisfiable;
+        };
         if suffix == 0 {
-            return None;
+            return RangeParse::Unsatisfiable;
         }
         let start = total.saturating_sub(suffix);
-        Some((start, total - 1))
+        RangeParse::Single(start, total - 1)
     } else {
-        let start = s_str.trim().parse::<u64>().ok()?;
+        let Ok(start) = s_str.trim().parse::<u64>() else {
+            return RangeParse::Unsatisfiable;
+        };
         if start >= total {
-            return None;
+            return RangeParse::Unsatisfiable;
         }
         let end = if e_str.trim().is_empty() {
             total - 1
         } else {
-            e_str.trim().parse::<u64>().ok()?.min(total - 1)
+            match e_str.trim().parse::<u64>() {
+                Ok(v) => v.min(total - 1),
+                Err(_) => return RangeParse::Unsatisfiable,
+            }
         };
         if end < start {
-            return None;
+            return RangeParse::Unsatisfiable;
         }
-        Some((start, end))
+        RangeParse::Single(start, end)
     }
 }
 

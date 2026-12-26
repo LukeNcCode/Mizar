@@ -16,7 +16,127 @@ pub const MIZAR_TIER_TYPES: [(&str, &str, &str, u32); 3] = [
     (".mzx", "Mizar.Archive.mzx", "Mizar 高压缩包 (.mzx)", 0),
 ];
 pub const MIZAR_EXTENSIONS: [&str; 3] = [".mzf", ".mzb", ".mzx"];
-pub const LEGACY_EXTENSIONS: [&str; 6] = [".zip", ".7z", ".rar", ".tar", ".gz", ".tgz"];
+pub const LEGACY_EXTENSIONS: [&str; 26] = [
+    ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".txz", ".zst", ".tzst", ".001",
+    ".apk", ".apks", ".aab", ".jar", ".war", ".ear", ".ipa", ".epub", ".cbz", ".cbr", ".xpi",
+    ".crx", ".whl", ".nupkg", ".vsix",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellMenuLang {
+    #[default]
+    ZhCn,
+    ZhTw,
+    En,
+    Ja,
+}
+
+impl ShellMenuLang {
+    fn tr(self, zh_cn: &'static str, zh_tw: &'static str, en: &'static str, ja: &'static str) -> &'static str {
+        match self {
+            Self::ZhCn => zh_cn,
+            Self::ZhTw => zh_tw,
+            Self::En => en,
+            Self::Ja => ja,
+        }
+    }
+}
+
+/// User-customizable Windows Explorer shell integration & right-click context menu configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuConfig {
+    pub lang: ShellMenuLang,
+    pub enable_preview_pane: bool,
+    pub enable_pack_menu: bool,
+    /// When true, applies Windows Shell AQS `AppliesTo` filter so archive files
+    /// (`.mzf/.mzb/.mzx/.zip/.7z/.rar/.tar/.gz/.tgz`) do not show the "Compress with Mizar" menu.
+    pub hide_pack_on_archive: bool,
+    pub enable_extract_menu: bool,
+
+    // Pack submenu items
+    pub pack_to: bool,
+    pub pack_fast: bool,
+    pub pack_balanced: bool,
+    pub pack_extreme: bool,
+    pub pack_zip: bool,
+    pub pack_7z: bool,
+    pub pack_targz: bool,
+    pub pack_dialog: bool,
+
+    // Extract / convert submenu items
+    pub extract_smart: bool,
+    pub extract_here: bool,
+    pub extract_folder: bool,
+    pub extract_to: bool,
+    pub convert_to: bool,
+    pub convert_mzb: bool,
+    pub convert_mzx: bool,
+    pub open_gui: bool,
+}
+
+impl Default for ContextMenuConfig {
+    fn default() -> Self {
+        Self {
+            lang: ShellMenuLang::ZhCn,
+            enable_preview_pane: true,
+            enable_pack_menu: true,
+            hide_pack_on_archive: true,
+            enable_extract_menu: true,
+            pack_to: true,
+            pack_fast: true,
+            pack_balanced: true,
+            pack_extreme: true,
+            pack_zip: true,
+            pack_7z: true,
+            pack_targz: true,
+            pack_dialog: true,
+            extract_smart: true,
+            extract_here: true,
+            extract_folder: true,
+            extract_to: true,
+            convert_to: true,
+            convert_mzb: true,
+            convert_mzx: true,
+            open_gui: true,
+        }
+    }
+}
+
+impl ContextMenuConfig {
+    pub fn has_any_pack_item(&self) -> bool {
+        self.enable_pack_menu
+            && (self.pack_to
+                || self.pack_fast
+                || self.pack_balanced
+                || self.pack_extreme
+                || self.pack_zip
+                || self.pack_7z
+                || self.pack_targz
+                || self.pack_dialog)
+    }
+
+    pub fn has_any_mizar_extract_item(&self) -> bool {
+        self.enable_extract_menu
+            && (self.extract_smart
+                || self.extract_here
+                || self.extract_folder
+                || self.extract_to
+                || self.convert_to
+                || self.open_gui)
+    }
+
+    pub fn has_any_legacy_extract_item(&self) -> bool {
+        self.enable_extract_menu
+            && (self.extract_smart
+                || self.extract_here
+                || self.extract_folder
+                || self.extract_to
+                || self.convert_to
+                || self.convert_mzb
+                || self.convert_mzx
+                || self.open_gui)
+    }
+}
 
 /// Windows Shell AQS `AppliesTo` expression for `*\shell\MizarPack`.
 /// Hides "用 Mizar 压缩" when right-clicking archive files that already have
@@ -36,9 +156,9 @@ pub mod win {
     use super::*;
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
-        KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
     use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
@@ -121,44 +241,44 @@ pub mod win {
 
     fn query_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
         let sub_w = to_wide(subkey);
-        let mut hkey = HKEY::default();
-        let err = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(sub_w.as_ptr()),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
-        if err.0 != 0 {
-            return None;
-        }
         let name_w = value_name.map(to_wide);
         let name_ptr = match &name_w {
             Some(v) => PCWSTR(v.as_ptr()),
             None => PCWSTR::null(),
         };
-        let mut buf = vec![0u16; 1024];
-        let mut byte_len = (buf.len() * 2) as u32;
-        let qerr = unsafe {
-            RegQueryValueExW(
-                hkey,
+        let mut byte_len: u32 = 0;
+        let probe = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
                 name_ptr,
+                RRF_RT_REG_SZ,
                 None,
                 None,
-                Some(buf.as_mut_ptr() as *mut u8),
                 Some(&mut byte_len),
             )
         };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-        if qerr.0 != 0 || byte_len < 2 {
+        if probe.0 != 0 || byte_len < 2 || byte_len > 65_536 {
             return None;
         }
-        let u16_len = (byte_len as usize) / 2;
-        let slice = &buf[..u16_len];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut out_len = (buf.len() * 2) as u32;
+        let qerr = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sub_w.as_ptr()),
+                name_ptr,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut out_len),
+            )
+        };
+        if qerr.0 != 0 || out_len < 2 {
+            return None;
+        }
+        let u16_len = (out_len as usize) / 2;
+        let slice = &buf[..u16_len.min(buf.len())];
         let trimmed = match slice.iter().position(|&c| c == 0) {
             Some(pos) => &slice[..pos],
             None => slice,
@@ -233,30 +353,48 @@ pub mod win {
         }
     }
 
-    /// Registers the Mizar Explorer Preview Pane COM handler for the current user (`HKCU`, zero admin rights needed).
-    /// Uses a content-hashed shadow copy of `mizar_preview.dll` for zero-kill hot-swapping across all open Explorer windows.
-    /// Also optionally associates `.mzf/.mzb/.mzx` open command & cascading context menu with sibling `mizar-gui.exe`.
+    /// Registers Mizar Explorer integration for the current user (`HKCU`, zero admin rights needed)
+    /// using the default context menu configuration.
     pub fn register_current_user(dll_path: &Path, gui_exe_path: Option<&Path>) -> Result<(), String> {
-        let dll_str = stage_shadow_dll(dll_path)?;
+        register_current_user_with_config(dll_path, gui_exe_path, &ContextMenuConfig::default())
+    }
 
-        // 1. Register CLSID under HKCU\Software\Classes\CLSID\{...}
+    /// Registers Mizar Explorer Preview Pane, file associations, and customized right-click context
+    /// menus for the current user (`HKCU`, zero admin rights needed).
+    pub fn register_current_user_with_config(
+        dll_path: &Path,
+        gui_exe_path: Option<&Path>,
+        cfg: &ContextMenuConfig,
+    ) -> Result<(), String> {
+        // 1 & 2. Preview Handler COM registration (only when enable_preview_pane is enabled)
         let clsid_key = format!("Software\\Classes\\CLSID\\{CLSID_MIZAR_PREVIEW_STR}");
-        set_hkcu_sz(&clsid_key, None, "Mizar Archive Preview Handler")?;
-        set_hkcu_sz(&clsid_key, Some("DisplayName"), "Mizar Archive Preview Handler")?;
-        set_hkcu_sz(&clsid_key, Some("AppID"), APPID_PREVHOST_64_STR)?;
+        if cfg.enable_preview_pane {
+            let dll_str = stage_shadow_dll(dll_path)?;
 
-        let inproc_key = format!("{clsid_key}\\InprocServer32");
-        set_hkcu_sz(&inproc_key, None, &dll_str)?;
-        set_hkcu_sz(&inproc_key, Some("ThreadingModel"), "Apartment")?;
+            set_hkcu_sz(&clsid_key, None, "Mizar Archive Preview Handler")?;
+            set_hkcu_sz(&clsid_key, Some("DisplayName"), "Mizar Archive Preview Handler")?;
+            set_hkcu_sz(&clsid_key, Some("AppID"), APPID_PREVHOST_64_STR)?;
 
-        // 2. Register in Windows Explorer's PreviewHandlers allowlist
-        set_hkcu_sz(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
-            Some(CLSID_MIZAR_PREVIEW_STR),
-            "Mizar Archive Preview Handler",
-        )?;
+            let inproc_key = format!("{clsid_key}\\InprocServer32");
+            set_hkcu_sz(&inproc_key, None, &dll_str)?;
+            set_hkcu_sz(&inproc_key, Some("ThreadingModel"), "Apartment")?;
 
-        // 3. Register per-tier ProgIDs + unified Mizar app icon (index 0) + ShellEx preview handler for `.mzf`, `.mzb`, `.mzx`
+            set_hkcu_sz(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+                Some(CLSID_MIZAR_PREVIEW_STR),
+                "Mizar Archive Preview Handler",
+            )?;
+        } else {
+            delete_hkcu_value(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+                CLSID_MIZAR_PREVIEW_STR,
+            );
+            delete_hkcu_tree(&clsid_key);
+            cleanup_shadow_dlls(None);
+        }
+        delete_hkcu_tree(&format!("Software\\Classes\\{PROGID_MIZAR_ARCHIVE}"));
+
+        // 3. Register per-tier ProgIDs + unified Mizar app icon (index 0) + optional ShellEx preview handler
         let gui_str_opt = gui_exe_path.and_then(|gui| {
             let abs_gui = std::fs::canonicalize(gui).unwrap_or_else(|_| gui.to_path_buf());
             let s = strip_verbatim_prefix(&abs_gui);
@@ -271,7 +409,11 @@ pub mod win {
             let prog_key = format!("Software\\Classes\\{prog_id}");
             set_hkcu_sz(&prog_key, None, friendly_desc)?;
             let prog_shellex = format!("{prog_key}\\ShellEx\\{IID_IPREVIEWHANDLER_STR}");
-            set_hkcu_sz(&prog_shellex, None, CLSID_MIZAR_PREVIEW_STR)?;
+            if cfg.enable_preview_pane {
+                set_hkcu_sz(&prog_shellex, None, CLSID_MIZAR_PREVIEW_STR)?;
+            } else {
+                delete_hkcu_tree(&prog_shellex);
+            }
 
             if let Some(ref gui_str) = gui_str_opt {
                 set_hkcu_sz(
@@ -282,19 +424,23 @@ pub mod win {
                 set_hkcu_sz(
                     &format!("{prog_key}\\shell\\open\\command"),
                     None,
-                    &format!("\"{gui_str}\" \"%1\""),
+                    &format!("\"{gui_str}\" --open \"%1\""),
                 )?;
             }
 
             let ext_key = format!("Software\\Classes\\{ext}");
             set_hkcu_sz(&ext_key, None, prog_id)?;
             let ext_shellex = format!("{ext_key}\\ShellEx\\{IID_IPREVIEWHANDLER_STR}");
-            set_hkcu_sz(&ext_shellex, None, CLSID_MIZAR_PREVIEW_STR)?;
+            if cfg.enable_preview_pane {
+                set_hkcu_sz(&ext_shellex, None, CLSID_MIZAR_PREVIEW_STR)?;
+            } else {
+                delete_hkcu_tree(&ext_shellex);
+            }
         }
 
-        // 4. Register cascading right-click Context Menu for files, folders, Mizar archives & legacy archives (HKCU, zero admin!)
+        // 4. Register customized cascading right-click Context Menu (HKCU, zero admin!)
         if let Some(ref gui_str) = gui_str_opt {
-            register_context_menus(gui_str)?;
+            register_context_menus(gui_str, cfg)?;
         }
 
         // Notify Windows Explorer to refresh associations immediately
@@ -312,6 +458,9 @@ pub mod win {
         items: &[(&str, &str, &str)],
     ) -> Result<(), String> {
         delete_hkcu_tree(base_key);
+        if items.is_empty() {
+            return Ok(());
+        }
         set_hkcu_sz(base_key, Some("MUIVerb"), title)?;
         set_hkcu_sz(base_key, Some("Icon"), icon)?;
         set_hkcu_sz(base_key, Some("SubCommands"), "")?;
@@ -327,7 +476,8 @@ pub mod win {
         Ok(())
     }
 
-    fn register_context_menus(gui_str: &str) -> Result<(), String> {
+    fn register_context_menus(gui_str: &str, cfg: &ContextMenuConfig) -> Result<(), String> {
+        let lang = cfg.lang;
         let icon = format!("\"{gui_str}\",0");
         let pack_to = format!("\"{gui_str}\" --pack-to \"%1\"");
         let pack_fast = format!("\"{gui_str}\" --quick-pack fast \"%1\"");
@@ -337,49 +487,165 @@ pub mod win {
         let pack_7z = format!("\"{gui_str}\" --quick-pack-legacy 7z \"%1\"");
         let pack_tgz = format!("\"{gui_str}\" --quick-pack-legacy targz \"%1\"");
         let pack_dlg = format!("\"{gui_str}\" --pack-dialog \"%1\"");
-        let pack_items = [
-            ("00_pack_to", "压缩到...", pack_to.as_str()),
-            ("01_fast", "压缩为 .mzf（最快）", pack_fast.as_str()),
-            ("02_balanced", "压缩为 .mzb（均衡）", pack_bal.as_str()),
-            ("03_extreme", "压缩为 .mzx（最小体积）", pack_ext.as_str()),
-            ("04_zip", "压缩为 .zip", pack_zip.as_str()),
-            ("05_7z", "压缩为 .7z", pack_7z.as_str()),
-            ("06_targz", "压缩为 .tar.gz", pack_tgz.as_str()),
-            ("07_dialog", "高级压缩选项（加密 / 分卷 / 多钥匙）...", pack_dlg.as_str()),
-        ];
 
-        let pack_applies_to = pack_menu_applies_to_aqs();
+        let mut pack_items: Vec<(&str, &str, &str)> = Vec::new();
+        if cfg.enable_pack_menu {
+            if cfg.pack_to {
+                pack_items.push((
+                    "00_pack_to",
+                    lang.tr("压缩到...", "壓縮至...", "Compress To...", "保存先を指定して圧縮..."),
+                    pack_to.as_str(),
+                ));
+            }
+            if cfg.pack_fast {
+                pack_items.push((
+                    "01_fast",
+                    lang.tr(
+                        "压缩为 .mzf（最快）",
+                        "壓縮為 .mzf（最快）",
+                        "Compress to .mzf (Fastest)",
+                        ".mzf に圧縮（最速）",
+                    ),
+                    pack_fast.as_str(),
+                ));
+            }
+            if cfg.pack_balanced {
+                pack_items.push((
+                    "02_balanced",
+                    lang.tr(
+                        "压缩为 .mzb（均衡）",
+                        "壓縮為 .mzb（均衡）",
+                        "Compress to .mzb (Balanced)",
+                        ".mzb に圧縮（標準）",
+                    ),
+                    pack_bal.as_str(),
+                ));
+            }
+            if cfg.pack_extreme {
+                pack_items.push((
+                    "03_extreme",
+                    lang.tr(
+                        "压缩为 .mzx（最小体积）",
+                        "壓縮為 .mzx（最小體積）",
+                        "Compress to .mzx (Smallest)",
+                        ".mzx に圧縮（最小サイズ）",
+                    ),
+                    pack_ext.as_str(),
+                ));
+            }
+            if cfg.pack_zip {
+                pack_items.push((
+                    "04_zip",
+                    lang.tr("压缩为 .zip", "壓縮為 .zip", "Compress to .zip", ".zip に圧縮"),
+                    pack_zip.as_str(),
+                ));
+            }
+            if cfg.pack_7z {
+                pack_items.push((
+                    "05_7z",
+                    lang.tr("压缩为 .7z", "壓縮為 .7z", "Compress to .7z", ".7z に圧縮"),
+                    pack_7z.as_str(),
+                ));
+            }
+            if cfg.pack_targz {
+                pack_items.push((
+                    "06_targz",
+                    lang.tr("压缩为 .tar.gz", "壓縮為 .tar.gz", "Compress to .tar.gz", ".tar.gz に圧縮"),
+                    pack_tgz.as_str(),
+                ));
+            }
+            if cfg.pack_dialog {
+                pack_items.push((
+                    "07_dialog",
+                    lang.tr(
+                        "高级压缩选项（加密 / 分卷 / 多钥匙）...",
+                        "進階壓縮選項（加密 / 分卷 / 多金鑰）...",
+                        "Advanced Compress (Encrypt / Split / Keys)...",
+                        "詳細オプションで圧縮（暗号化 / 分割 / キー）...",
+                    ),
+                    pack_dlg.as_str(),
+                ));
+            }
+        }
+
+        let pack_title = lang.tr("用 Mizar 压缩", "用 Mizar 壓縮", "Compress with Mizar", "Mizar で圧縮");
+        let pack_applies_to = if cfg.hide_pack_on_archive {
+            Some(pack_menu_applies_to_aqs())
+        } else {
+            None
+        };
         register_submenu(
             "Software\\Classes\\*\\shell\\MizarPack",
-            "用 Mizar 压缩",
+            pack_title,
             &icon,
-            Some(&pack_applies_to),
+            pack_applies_to.as_deref(),
             &pack_items,
         )?;
         register_submenu(
             "Software\\Classes\\Directory\\shell\\MizarPack",
-            "用 Mizar 压缩",
+            pack_title,
             &icon,
             None,
             &pack_items,
         )?;
 
+        let ext_smart = format!("\"{gui_str}\" --quick-extract-smart \"%1\"");
         let ext_here = format!("\"{gui_str}\" --quick-extract-here \"%1\"");
         let ext_dir = format!("\"{gui_str}\" --quick-extract-folder \"%1\"");
         let ext_to = format!("\"{gui_str}\" --extract-to \"%1\"");
         let conv_to = format!("\"{gui_str}\" --convert-to \"%1\"");
-        let open_gui = format!("\"{gui_str}\" \"%1\"");
-        let extract_items = [
-            ("01_here", "解压到当前文件夹", ext_here.as_str()),
-            ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
-            ("03_extract_to", "解压到...", ext_to.as_str()),
-            ("04_convert_to", "转换格式...", conv_to.as_str()),
-            ("05_open", "用 Mizar 打开", open_gui.as_str()),
-        ];
+        let open_gui = format!("\"{gui_str}\" --open \"%1\"");
+
+        let mut extract_items: Vec<(&str, &str, &str)> = Vec::new();
+        if cfg.enable_extract_menu {
+            if cfg.extract_smart {
+                extract_items.push((
+                    "00_smart",
+                    lang.tr("智能解压", "智慧解壓", "Smart Extract", "スマート展開"),
+                    ext_smart.as_str(),
+                ));
+            }
+            if cfg.extract_here {
+                extract_items.push((
+                    "01_here",
+                    lang.tr("解压到当前文件夹", "解壓至目前資料夾", "Extract Here", "ここに展開"),
+                    ext_here.as_str(),
+                ));
+            }
+            if cfg.extract_folder {
+                extract_items.push((
+                    "02_folder",
+                    lang.tr("解压到同名文件夹", "解壓至同名資料夾", "Extract to Subfolder", "同名フォルダへ展開"),
+                    ext_dir.as_str(),
+                ));
+            }
+            if cfg.extract_to {
+                extract_items.push((
+                    "03_extract_to",
+                    lang.tr("解压到...", "解壓至...", "Extract To...", "展開先を指定..."),
+                    ext_to.as_str(),
+                ));
+            }
+            if cfg.convert_to {
+                extract_items.push((
+                    "04_convert_to",
+                    lang.tr("转换格式...", "轉換格式...", "Convert Format...", "形式を変換..."),
+                    conv_to.as_str(),
+                ));
+            }
+            if cfg.open_gui {
+                extract_items.push((
+                    "05_open",
+                    lang.tr("用 Mizar 打开", "用 Mizar 開啟", "Open with Mizar", "Mizar で開く"),
+                    open_gui.as_str(),
+                ));
+            }
+        }
+        let extract_title = lang.tr("Mizar 解压 / 转换", "Mizar 解壓 / 轉換", "Mizar Extract / Convert", "Mizar 展開 / 変換");
         for &(_, prog_id, _, _) in &MIZAR_TIER_TYPES {
             register_submenu(
                 &format!("Software\\Classes\\{prog_id}\\shell\\MizarExtract"),
-                "Mizar 解压 / 转换",
+                extract_title,
                 &icon,
                 None,
                 &extract_items,
@@ -388,19 +654,69 @@ pub mod win {
 
         let conv_mzb = format!("\"{gui_str}\" --quick-convert balanced \"%1\"");
         let conv_mzx = format!("\"{gui_str}\" --quick-convert extreme \"%1\"");
-        let legacy_items = [
-            ("01_here", "解压到当前文件夹", ext_here.as_str()),
-            ("02_folder", "解压到同名文件夹", ext_dir.as_str()),
-            ("03_extract_to", "解压到...", ext_to.as_str()),
-            ("04_convert_to", "转换格式...", conv_to.as_str()),
-            ("05_to_mzb", "转为 .mzb（均衡）", conv_mzb.as_str()),
-            ("06_to_mzx", "转为 .mzx（最小体积）", conv_mzx.as_str()),
-            ("07_open", "用 Mizar 打开", open_gui.as_str()),
-        ];
+        let mut legacy_items: Vec<(&str, &str, &str)> = Vec::new();
+        if cfg.enable_extract_menu {
+            if cfg.extract_smart {
+                legacy_items.push((
+                    "00_smart",
+                    lang.tr("智能解压", "智慧解壓", "Smart Extract", "スマート展開"),
+                    ext_smart.as_str(),
+                ));
+            }
+            if cfg.extract_here {
+                legacy_items.push((
+                    "01_here",
+                    lang.tr("解压到当前文件夹", "解壓至目前資料夾", "Extract Here", "ここに展開"),
+                    ext_here.as_str(),
+                ));
+            }
+            if cfg.extract_folder {
+                legacy_items.push((
+                    "02_folder",
+                    lang.tr("解压到同名文件夹", "解壓至同名資料夾", "Extract to Subfolder", "同名フォルダへ展開"),
+                    ext_dir.as_str(),
+                ));
+            }
+            if cfg.extract_to {
+                legacy_items.push((
+                    "03_extract_to",
+                    lang.tr("解压到...", "解壓至...", "Extract To...", "展開先を指定..."),
+                    ext_to.as_str(),
+                ));
+            }
+            if cfg.convert_to {
+                legacy_items.push((
+                    "04_convert_to",
+                    lang.tr("转换格式...", "轉換格式...", "Convert Format...", "形式を変換..."),
+                    conv_to.as_str(),
+                ));
+            }
+            if cfg.convert_mzb {
+                legacy_items.push((
+                    "05_to_mzb",
+                    lang.tr("转为 .mzb（均衡）", "轉為 .mzb（均衡）", "Convert to .mzb (Balanced)", ".mzb へ変換（標準）"),
+                    conv_mzb.as_str(),
+                ));
+            }
+            if cfg.convert_mzx {
+                legacy_items.push((
+                    "06_to_mzx",
+                    lang.tr("转为 .mzx（最小体积）", "轉為 .mzx（最小體積）", "Convert to .mzx (Smallest)", ".mzx へ変換（最小サイズ）"),
+                    conv_mzx.as_str(),
+                ));
+            }
+            if cfg.open_gui {
+                legacy_items.push((
+                    "07_open",
+                    lang.tr("用 Mizar 打开", "用 Mizar 開啟", "Open with Mizar", "Mizar で開く"),
+                    open_gui.as_str(),
+                ));
+            }
+        }
         for ext in LEGACY_EXTENSIONS {
             register_submenu(
                 &format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\MizarLegacy"),
-                "Mizar 解压 / 转换",
+                extract_title,
                 &icon,
                 None,
                 &legacy_items,
@@ -443,6 +759,40 @@ pub mod win {
         Ok(())
     }
 
+    /// Returns true if either the Preview Handler OR any Mizar Explorer context menu is registered in HKCU.
+    pub fn is_shell_integration_registered() -> bool {
+        if registered_dll_path().map(|p| p.exists()).unwrap_or(false) {
+            return true;
+        }
+        if query_hkcu_sz("Software\\Classes\\*\\shell\\MizarPack", Some("MUIVerb")).is_some()
+            || query_hkcu_sz("Software\\Classes\\Directory\\shell\\MizarPack", Some("MUIVerb"))
+                .is_some()
+        {
+            return true;
+        }
+        for &(_, prog_id, _, _) in &MIZAR_TIER_TYPES {
+            if query_hkcu_sz(
+                &format!("Software\\Classes\\{prog_id}\\shell\\MizarExtract"),
+                Some("MUIVerb"),
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+        for ext in LEGACY_EXTENSIONS {
+            if query_hkcu_sz(
+                &format!("Software\\Classes\\SystemFileAssociations\\{ext}\\shell\\MizarLegacy"),
+                Some("MUIVerb"),
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the currently registered DLL path if the Preview Pane handler is registered in HKCU.
     pub fn registered_dll_path() -> Option<PathBuf> {
         let inproc = format!("Software\\Classes\\CLSID\\{CLSID_MIZAR_PREVIEW_STR}\\InprocServer32");
@@ -460,7 +810,9 @@ pub mod win {
 
     fn strip_verbatim_prefix(p: &Path) -> String {
         let s = p.to_string_lossy();
-        if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{unc}")
+        } else if let Some(stripped) = s.strip_prefix("\\\\?\\") {
             stripped.to_string()
         } else {
             s.into_owned()
@@ -486,5 +838,21 @@ mod tests {
         for &(ext, _, _, icon_idx) in &MIZAR_TIER_TYPES {
             assert_eq!(icon_idx, 0, "{ext} should reuse main app icon index 0");
         }
+    }
+
+    #[test]
+    fn context_menu_config_defaults_and_empty_checks() {
+        let mut cfg = ContextMenuConfig::default();
+        assert!(cfg.enable_preview_pane);
+        assert!(cfg.hide_pack_on_archive);
+        assert!(cfg.has_any_pack_item());
+        assert!(cfg.has_any_mizar_extract_item());
+        assert!(cfg.has_any_legacy_extract_item());
+
+        cfg.enable_pack_menu = false;
+        assert!(!cfg.has_any_pack_item());
+        cfg.enable_extract_menu = false;
+        assert!(!cfg.has_any_mizar_extract_item());
+        assert!(!cfg.has_any_legacy_extract_item());
     }
 }

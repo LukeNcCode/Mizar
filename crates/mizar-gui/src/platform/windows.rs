@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use tauri::WebviewWindow;
+use zeroize::Zeroizing;
 
 use crate::i18n_backend::UiLang;
+use crate::window_state::ShellMenuPrefs;
 
 use super::{PlatformCapabilities, PlatformIntegration, ShellToggleOutcome};
 
@@ -14,6 +16,7 @@ impl PlatformIntegration for Platform {
             .with_shell_integration(true)
             .with_virtual_mount(true)
             .with_drag_out(true)
+            .with_secret_storage(true)
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
@@ -78,6 +81,50 @@ impl PlatformIntegration for Platform {
                 );
             }
         }
+    }
+
+    fn system_prefers_dark(&self) -> bool {
+        use std::ffi::c_void;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegGetValueW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut c_void,
+                pcb_data: *mut u32,
+            ) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+        const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+            .encode_utf16()
+            .collect();
+        let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut dword: u32 = 1;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                val.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut dword as *mut u32 as *mut c_void,
+                &mut size,
+            )
+        };
+        rc == 0 && dword == 0
+    }
+
+    fn protect_secret_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        win_dpapi::protect(plaintext)
+    }
+
+    fn unprotect_secret_bytes(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        win_dpapi::unprotect(blob)
     }
 
     fn apply_mark_of_the_web(&self, path: &Path) {
@@ -196,16 +243,23 @@ impl PlatformIntegration for Platform {
     }
 
     fn is_shell_integration_enabled(&self) -> bool {
-        mizar_preview::register::win::registered_dll_path()
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        mizar_preview::register::win::is_shell_integration_registered()
     }
 
-    fn toggle_shell_integration(&self, lang: UiLang) -> Result<ShellToggleOutcome, String> {
-        use mizar_preview::register::win::{register_current_user, unregister_current_user};
-        if self.is_shell_integration_enabled() {
+    fn apply_shell_integration(
+        &self,
+        enabled: bool,
+        prefs: &ShellMenuPrefs,
+        lang: UiLang,
+    ) -> Result<ShellToggleOutcome, String> {
+        use mizar_preview::register::win::{
+            register_current_user_with_config, unregister_current_user,
+        };
+        use mizar_preview::register::{ContextMenuConfig, ShellMenuLang};
+
+        if !enabled {
             unregister_current_user()?;
-            Ok(ShellToggleOutcome {
+            return Ok(ShellToggleOutcome {
                 enabled: false,
                 message: lang
                     .tr(
@@ -215,24 +269,53 @@ impl PlatformIntegration for Platform {
                         "エクスプローラーのプレビューと右クリックメニューを無効にしました",
                     )
                     .to_string(),
-            })
-        } else {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let dir = exe.parent().unwrap_or_else(|| Path::new("."));
-            let dll = dir.join("mizar_preview.dll");
-            register_current_user(&dll, Some(&exe))?;
-            Ok(ShellToggleOutcome {
-                enabled: true,
-                message: lang
-                    .tr(
-                        "已开启系统集成（资源管理器右侧预览窗格 + 右键菜单 + 文件图标）",
-                        "已開啟系統整合（檔案總管右側預覽窗格 + 右鍵選單 + 檔案圖示）",
-                        "Enabled Windows Explorer Preview Pane, context menu, and file icons",
-                        "エクスプローラーのプレビュー、右クリックメニュー、アイコンを有効にしました",
-                    )
-                    .to_string(),
-            })
+            });
         }
+
+        let menu_lang = match lang {
+            UiLang::ZhCn => ShellMenuLang::ZhCn,
+            UiLang::ZhTw => ShellMenuLang::ZhTw,
+            UiLang::En => ShellMenuLang::En,
+            UiLang::Ja => ShellMenuLang::Ja,
+        };
+        let cfg = ContextMenuConfig {
+            lang: menu_lang,
+            enable_preview_pane: prefs.enable_preview_pane,
+            enable_pack_menu: prefs.enable_pack_menu,
+            hide_pack_on_archive: prefs.hide_pack_on_archive,
+            enable_extract_menu: prefs.enable_extract_menu,
+            pack_to: prefs.pack_to,
+            pack_fast: prefs.pack_fast,
+            pack_balanced: prefs.pack_balanced,
+            pack_extreme: prefs.pack_extreme,
+            pack_zip: prefs.pack_zip,
+            pack_7z: prefs.pack_7z,
+            pack_targz: prefs.pack_targz,
+            pack_dialog: prefs.pack_dialog,
+            extract_smart: prefs.extract_smart,
+            extract_here: prefs.extract_here,
+            extract_folder: prefs.extract_folder,
+            extract_to: prefs.extract_to,
+            convert_to: prefs.convert_to,
+            convert_mzb: prefs.convert_mzb,
+            convert_mzx: prefs.convert_mzx,
+            open_gui: prefs.open_gui,
+        };
+        let exe = std::env::current_exe().unwrap_or_default();
+        let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+        let dll = dir.join("mizar_preview.dll");
+        register_current_user_with_config(&dll, Some(&exe), &cfg)?;
+        Ok(ShellToggleOutcome {
+            enabled: true,
+            message: lang
+                .tr(
+                    "已应用系统集成与自定义右键菜单设置",
+                    "已套用系統整合與自訂右鍵選單設定",
+                    "Applied Explorer integration and context menu settings",
+                    "シェル統合と右クリックメニュー設定を適用しました",
+                )
+                .to_string(),
+        })
     }
 
     fn start_native_file_drag(
@@ -241,6 +324,153 @@ impl PlatformIntegration for Platform {
         child_paths: &[PathBuf],
     ) -> Result<bool, String> {
         win_drag::start_shell_drag(parent_dir, child_paths)
+    }
+}
+
+mod win_dpapi {
+    use std::ffi::c_void;
+    use zeroize::{Zeroize, Zeroizing};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+    const ENTROPY: &[u8] = b"Mizar.PasswordVault.v1";
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalBlobGuard {
+        ptr: *mut u8,
+        len: usize,
+        zeroize_on_drop: bool,
+    }
+
+    impl Drop for LocalBlobGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    if self.zeroize_on_drop && self.len > 0 {
+                        let slice = std::slice::from_raw_parts_mut(self.ptr, self.len);
+                        slice.zeroize();
+                    }
+                    let _ = LocalFree(self.ptr as *mut c_void);
+                }
+            }
+        }
+    }
+
+    pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_in = u32::try_from(plaintext.len())
+            .map_err(|_| "DPAPI payload exceeds u32 length".to_string())?;
+        let mut input = Zeroizing::new(plaintext.to_vec());
+        let mut entropy = ENTROPY.to_vec();
+        let in_blob = DataBlob {
+            cb_data: cb_in,
+            pb_data: input.as_mut_ptr(),
+        };
+        let ent_blob = DataBlob {
+            cb_data: entropy.len() as u32,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                &ent_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        let _guard = LocalBlobGuard {
+            ptr: out_blob.pb_data,
+            len: out_blob.cb_data as usize,
+            zeroize_on_drop: false,
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI CryptProtectData failed".to_string());
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        Ok(bytes)
+    }
+
+    pub fn unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let cb_in = u32::try_from(blob.len())
+            .map_err(|_| "DPAPI blob exceeds u32 length".to_string())?;
+        let mut input = blob.to_vec();
+        let mut entropy = ENTROPY.to_vec();
+        let in_blob = DataBlob {
+            cb_data: cb_in,
+            pb_data: input.as_mut_ptr(),
+        };
+        let ent_blob = DataBlob {
+            cb_data: entropy.len() as u32,
+            pb_data: entropy.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                &ent_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        let _guard = LocalBlobGuard {
+            ptr: out_blob.pb_data,
+            len: out_blob.cb_data as usize,
+            zeroize_on_drop: true,
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI CryptUnprotectData failed".to_string());
+        }
+        let bytes = unsafe {
+            Zeroizing::new(
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec(),
+            )
+        };
+        Ok(bytes)
     }
 }
 
@@ -257,7 +487,9 @@ mod win_drag {
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{ILFindLastID, SHCreateDataObject, SHParseDisplayName};
+    use windows::Win32::UI::Shell::{
+        ILFindChild, ILFindLastID, SHCreateDataObject, SHParseDisplayName,
+    };
 
     #[implement(IDropSource)]
     struct SimpleDropSource;
@@ -289,11 +521,15 @@ mod win_drag {
     fn strip_verbatim(p: &Path) -> String {
         let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let s = abs.to_string_lossy();
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        }
     }
 
     /// Starts a native Windows Shell OLE drag-and-drop operation for one or more extracted
-    /// files/folders sharing `parent_dir`, allowing users to drop them directly onto Desktop,
+    /// files/folders beneath `parent_dir`, allowing users to drop them directly onto Desktop,
     /// File Explorer, or other desktop apps. Must be invoked on the UI thread.
     pub fn start_shell_drag(parent_dir: &Path, child_paths: &[PathBuf]) -> Result<bool, String> {
         if child_paths.is_empty() {
@@ -325,8 +561,15 @@ mod win_drag {
                     let cp_w = to_wide(&strip_verbatim(cp));
                     let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                     SHParseDisplayName(PCWSTR(cp_w.as_ptr()), None, &mut full_pidl, 0, None)?;
-                    let last = ILFindLastID(full_pidl);
-                    rel_ptrs.push(last as *const ITEMIDLIST);
+                    // Prefer full relative PIDL beneath `parent_pidl` so nested filtered selections
+                    // preserve subdirectories instead of collapsing to the leaf filename.
+                    let rel = ILFindChild(parent_pidl, full_pidl);
+                    let ptr = if !rel.is_null() {
+                        rel as *const ITEMIDLIST
+                    } else {
+                        ILFindLastID(full_pidl) as *const ITEMIDLIST
+                    };
+                    rel_ptrs.push(ptr);
                     full_child_guards.push(PidlGuard(full_pidl));
                 }
 

@@ -2,13 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use mizar_core::legacy::detect_legacy_format;
-use mizar_format::Tier;
 use tauri::{AppHandle, Manager, State, WebviewWindow, Window};
 
 use crate::dto::{
     ExternalLocaleDto, InitResponse, PickedScopeResult, ScopeCandidateDto, ToggleShellResponse,
 };
 use crate::i18n_backend::UiLang;
+use crate::password_vault::SavedPasswordDto;
 use crate::platform;
 use crate::startup::StartupPayload;
 use crate::state::{
@@ -17,30 +17,67 @@ use crate::state::{
 };
 use crate::window_state::{
     apply_compact_window_layout, apply_full_window_layout, apply_native_window_theme,
-    save_window_prefs,
+    resolve_system_dark, save_window_prefs, ShellMenuPrefs,
 };
 
 #[tauri::command]
-pub fn get_init_state(state: State<'_, AppState>) -> InitResponse {
+pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> InitResponse {
     state.frontend_ready.store(true, Ordering::Relaxed);
     let startup = state
         .startup
         .lock()
         .map(|mut g| std::mem::replace(&mut *g, StartupPayload::None))
         .unwrap_or(StartupPayload::None);
-    let dark = state.prefs.lock().map(|g| g.dark).unwrap_or(false);
+    let (dark, theme_mode, shell_menu, remember_passwords, smart_extract_in_gui) = state
+        .prefs
+        .lock()
+        .map(|g| {
+            let mode = g.effective_theme_mode();
+            let is_dark = if mode == "system" {
+                resolve_system_dark(&window)
+            } else {
+                g.resolve_is_dark()
+            };
+            (
+                is_dark,
+                mode.to_string(),
+                g.shell_menu.clone(),
+                g.remember_passwords,
+                g.smart_extract_in_gui,
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                false,
+                "system".to_string(),
+                ShellMenuPrefs::default(),
+                false,
+                true,
+            )
+        });
+    let saved_password_count = state
+        .vault
+        .lock()
+        .map(|v| v.list_dtos().len())
+        .unwrap_or(0);
     let compact_mode = state.compact_mode.load(Ordering::Relaxed);
     let caps = platform::capabilities();
     InitResponse {
         startup,
         preview_pane_enabled: platform::is_shell_integration_enabled(),
+        shell_menu,
+        remember_passwords: caps.supports_secret_storage && remember_passwords,
+        smart_extract_in_gui,
+        saved_password_count,
         version: env!("CARGO_PKG_VERSION"),
         dark,
+        theme_mode,
         compact_mode,
         platform: caps.platform,
         supports_shell_integration: caps.supports_shell_integration,
         supports_virtual_mount: caps.supports_virtual_mount,
         supports_drag_out: caps.supports_drag_out,
+        supports_secret_storage: caps.supports_secret_storage,
     }
 }
 
@@ -55,9 +92,9 @@ pub fn build_docs_url(subpath: Option<&str>) -> Result<String, String> {
         || raw.contains("..")
         || raw.contains('\\')
         || raw.starts_with("//")
-        || !raw.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '#' | '%')
-        })
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '#'))
     {
         return Err(tr_ui(
             "无效的文档路径",
@@ -86,25 +123,56 @@ pub fn set_window_theme(
     window: WebviewWindow,
     state: State<'_, AppState>,
     dark: bool,
-) -> Result<(), CmdError> {
-    apply_native_window_theme(&window, dark);
+    mode: Option<String>,
+) -> Result<bool, CmdError> {
+    let next_mode_str = match mode.as_deref() {
+        Some("system") => "system",
+        Some("light") => "light",
+        Some("dark") => "dark",
+        _ => if dark { "dark" } else { "light" },
+    };
+    let follow_system = next_mode_str == "system";
+    if follow_system {
+        // Unpin any explicit theme override first so non-Windows `window.theme()`
+        // reports the live OS preference instead of the previously pinned override.
+        let _ = window.set_theme(None);
+    }
+    let resolved_dark = if follow_system {
+        resolve_system_dark(&window)
+    } else {
+        next_mode_str == "dark"
+    };
+    apply_native_window_theme(&window, resolved_dark, follow_system);
     if let Ok(mut prefs) = state.prefs.lock() {
-        if prefs.dark != dark {
-            prefs.dark = dark;
+        let next_mode = Some(next_mode_str.to_string());
+        if prefs.dark != resolved_dark || prefs.theme_mode != next_mode {
+            prefs.dark = resolved_dark;
+            prefs.theme_mode = next_mode;
             save_window_prefs(&prefs);
         }
     }
-    Ok(())
+    Ok(resolved_dark)
 }
 
 #[tauri::command]
 pub fn set_ui_lang(state: State<'_, AppState>, lang: String) {
     let parsed = UiLang::from_code(Some(&lang));
     set_active_ui_lang(parsed);
-    if let Ok(mut prefs) = state.prefs.lock() {
+    let menu_prefs = if let Ok(mut prefs) = state.prefs.lock() {
         if prefs.lang.as_deref() != Some(lang.as_str()) {
             prefs.lang = Some(lang);
             save_window_prefs(&prefs);
+        }
+        Some(prefs.shell_menu.clone())
+    } else {
+        None
+    };
+    // Keep already-registered context menu labels in sync when the user switches UI language!
+    if let Some(menu) = menu_prefs {
+        if platform::capabilities().supports_shell_integration
+            && platform::is_shell_integration_enabled()
+        {
+            let _ = platform::apply_shell_integration(true, &menu, parsed);
         }
     }
 }
@@ -118,8 +186,13 @@ pub fn set_window_mode(
     height: Option<u32>,
 ) -> Result<(), CmdError> {
     if mode == "compact" {
-        state.compact_mode.store(true, Ordering::Relaxed);
-        apply_compact_window_layout(&window, width.unwrap_or(460), height.unwrap_or(210));
+        let was_compact = state.compact_mode.swap(true, Ordering::Relaxed);
+        apply_compact_window_layout(
+            &window,
+            width.unwrap_or(460),
+            height.unwrap_or(210),
+            !was_compact,
+        );
     } else {
         state.compact_mode.store(false, Ordering::Relaxed);
         let prefs = state
@@ -263,8 +336,14 @@ pub fn open_locales_dir() -> Result<String, CmdError> {
 }
 
 #[tauri::command]
-pub fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
-    let outcome = platform::toggle_shell_integration(current_ui_lang()).map_err(CmdError::plain)?;
+pub fn toggle_preview_pane(state: State<'_, AppState>) -> Result<ToggleShellResponse, CmdError> {
+    let menu_prefs = state
+        .prefs
+        .lock()
+        .map(|g| g.shell_menu.clone())
+        .unwrap_or_default();
+    let outcome = platform::toggle_shell_integration(&menu_prefs, current_ui_lang())
+        .map_err(CmdError::plain)?;
     Ok(ToggleShellResponse {
         enabled: outcome.enabled,
         message: outcome.message,
@@ -272,13 +351,115 @@ pub fn toggle_preview_pane() -> Result<ToggleShellResponse, CmdError> {
 }
 
 #[tauri::command]
+pub fn apply_shell_settings(
+    state: State<'_, AppState>,
+    enabled: bool,
+    config: ShellMenuPrefs,
+) -> Result<ToggleShellResponse, CmdError> {
+    let outcome = platform::apply_shell_integration(enabled, &config, current_ui_lang())
+        .map_err(CmdError::plain)?;
+    if let Ok(mut prefs) = state.prefs.lock() {
+        prefs.shell_menu = config;
+        save_window_prefs(&prefs);
+    }
+    Ok(ToggleShellResponse {
+        enabled: outcome.enabled,
+        message: outcome.message,
+    })
+}
+
+#[tauri::command]
+pub fn set_general_prefs(
+    state: State<'_, AppState>,
+    remember_passwords: bool,
+    smart_extract_in_gui: bool,
+) -> Result<(), CmdError> {
+    if let Ok(mut prefs) = state.prefs.lock() {
+        prefs.remember_passwords = remember_passwords;
+        prefs.smart_extract_in_gui = smart_extract_in_gui;
+        save_window_prefs(&prefs);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_saved_passwords(state: State<'_, AppState>) -> Vec<SavedPasswordDto> {
+    state
+        .vault
+        .lock()
+        .map(|v| v.list_dtos())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn reveal_saved_password(state: State<'_, AppState>, id: u64) -> Result<String, CmdError> {
+    let guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .reveal_password(id)
+        .map(|pw| pw.to_string())
+        .ok_or_else(|| {
+            CmdError::loc(
+                "未找到该已保存的密码记录",
+                "找不到該已儲存的密碼記錄",
+                "Saved password entry not found",
+                "保存済みのパスワードが見つかりません",
+            )
+        })
+}
+
+#[tauri::command]
+pub fn add_saved_password(
+    state: State<'_, AppState>,
+    password: String,
+    hint: Option<String>,
+) -> Result<Vec<SavedPasswordDto>, CmdError> {
+    if !platform::capabilities().supports_secret_storage {
+        return Err(CmdError::loc(
+            "当前系统暂未适配安全密码存储",
+            "目前系統暫未適配安全密碼儲存",
+            "Secure OS password storage is not yet available on this platform",
+            "このプラットフォームでは安全なパスワード保存にまだ対応していません",
+        ));
+    }
+    if password.is_empty() {
+        return Err(CmdError::loc(
+            "密码不能为空",
+            "密碼不能為空",
+            "Password cannot be empty",
+            "パスワードを入力してください",
+        ));
+    }
+    let mut guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .record(&password, None, hint.as_deref())
+        .map_err(CmdError::plain)?;
+    Ok(guard.list_dtos())
+}
+
+#[tauri::command]
+pub fn delete_saved_password(
+    state: State<'_, AppState>,
+    id: u64,
+) -> Result<Vec<SavedPasswordDto>, CmdError> {
+    let mut guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+    guard.delete(id).map_err(CmdError::plain)?;
+    Ok(guard.list_dtos())
+}
+
+#[tauri::command]
+pub fn clear_saved_passwords(state: State<'_, AppState>) -> Result<(), CmdError> {
+    let mut guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear().map_err(CmdError::plain)
+}
+
+#[tauri::command]
 pub async fn pick_open_archive() -> Option<String> {
     let title = tr_ui("打开压缩包", "開啟壓縮包", "Open Archive", "アーカイブを開く");
     let f_all = tr_ui(
-        "所有支持的压缩包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
-        "所有支援的壓縮包 (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
-        "Supported Archives (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
-        "対応アーカイブ (*.mzf, *.mzb, *.mzx, *.001, *.zip, *.7z, *.rar, *.tar.gz)",
+        "所有支持的压缩包 (*.mzf, *.mzb, *.mzx, *.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar...)",
+        "所有支援的壓縮包 (*.mzf, *.mzb, *.mzx, *.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar...)",
+        "Supported Archives (*.mzf, *.mzb, *.mzx, *.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar...)",
+        "対応アーカイブ (*.mzf, *.mzb, *.mzx, *.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar...)",
     );
     let f_mizar = tr_ui(
         "Mizar 压缩包与分卷 (*.mzf, *.mzb, *.mzx, *.001)",
@@ -287,10 +468,10 @@ pub async fn pick_open_archive() -> Option<String> {
         "Mizar アーカイブ (*.mzf, *.mzb, *.mzx, *.001)",
     );
     let f_legacy = tr_ui(
-        "传统压缩包 (*.zip, *.7z, *.rar, *.tar.gz)",
-        "傳統壓縮包 (*.zip, *.7z, *.rar, *.tar.gz)",
-        "Legacy Archives (*.zip, *.7z, *.rar, *.tar.gz)",
-        "従来形式 (*.zip, *.7z, *.rar, *.tar.gz)",
+        "传统压缩包与安装包 (*.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar, *.ipa, *.epub, *.cbz...)",
+        "傳統壓縮包與安裝包 (*.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar, *.ipa, *.epub, *.cbz...)",
+        "Standard & Package Archives (*.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar, *.ipa, *.epub, *.cbz...)",
+        "従来形式・パッケージ (*.zip, *.7z, *.rar, *.tar.*, *.apk, *.jar, *.ipa, *.epub, *.cbz...)",
     );
     let f_any = tr_ui("所有文件", "所有檔案", "All Files", "すべてのファイル");
     tauri::async_runtime::spawn_blocking(move || {
@@ -298,10 +479,21 @@ pub async fn pick_open_archive() -> Option<String> {
             .set_title(&title)
             .add_filter(
                 &f_all,
-                &["mzf", "mzb", "mzx", "001", "zip", "7z", "rar", "tar", "gz", "tgz"],
+                &[
+                    "mzf", "mzb", "mzx", "001", "zip", "7z", "rar", "tar", "gz", "tgz", "xz",
+                    "txz", "zst", "tzst", "apk", "apks", "aab", "jar", "war", "ear", "ipa", "xpi",
+                    "epub", "cbz", "cbr", "whl", "nupkg", "vsix", "crx",
+                ],
             )
             .add_filter(&f_mizar, &["mzf", "mzb", "mzx", "001"])
-            .add_filter(&f_legacy, &["zip", "7z", "rar", "tar", "gz", "tgz"])
+            .add_filter(
+                &f_legacy,
+                &[
+                    "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "txz", "zst", "tzst", "apk",
+                    "apks", "aab", "jar", "war", "ear", "ipa", "xpi", "epub", "cbz", "cbr", "whl",
+                    "nupkg", "vsix", "crx",
+                ],
+            )
             .add_filter(&f_any, &["*"])
             .pick_file()
             .map(|p| p.to_string_lossy().into_owned())
@@ -351,21 +543,60 @@ pub async fn pick_pack_folder() -> Option<String> {
     .flatten()
 }
 
+fn format_ext_for_pack_code(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "fast" | "mzf" => "mzf",
+        "balanced" | "mzb" => "mzb",
+        "extreme" | "mzx" => "mzx",
+        "zip" => "zip",
+        "7z" | "7zip" | "sevenz" => "7z",
+        "targz" | "tar.gz" | "tgz" => "tar.gz",
+        _ => "mzb",
+    }
+}
+
+fn replace_pack_output_ext(path: &Path, new_ext: &str) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive");
+    let low = fname.to_ascii_lowercase();
+    let mut stem = fname;
+    for suf in [
+        ".tar.gz", ".tgz", ".mzf", ".mzb", ".mzx", ".zip", ".7z", ".tar",
+    ] {
+        if low.ends_with(suf) && fname.len() > suf.len() {
+            stem = &fname[..fname.len() - suf.len()];
+            break;
+        }
+    }
+    let next_name = format!("{stem}.{new_ext}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(next_name),
+        _ => PathBuf::from(next_name),
+    }
+}
+
 #[tauri::command]
 pub async fn pick_save_archive(tier: String, suggested: Option<String>) -> Option<String> {
-    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
-    let ext = parsed_tier.extension().to_string();
+    let ext = format_ext_for_pack_code(&tier);
+    let filter_ext = if ext == "tar.gz" { "gz" } else { ext };
     let title = tr_ui(
         "选择输出压缩包路径",
         "選擇輸出壓縮包路徑",
         "Save Archive As",
         "アーカイブの保存先",
     );
-    let filter_name = tr_ui("Mizar 压缩包", "Mizar 壓縮包", "Mizar Archive", "Mizar アーカイブ");
+    let filter_name = match ext {
+        "zip" => "ZIP (*.zip)".to_string(),
+        "7z" => "7-Zip (*.7z)".to_string(),
+        "tar.gz" => "TAR.GZ (*.tar.gz)".to_string(),
+        _ => tr_ui("Mizar 压缩包", "Mizar 壓縮包", "Mizar Archive", "Mizar アーカイブ"),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let mut dlg = rfd::FileDialog::new()
             .set_title(&title)
-            .add_filter(&filter_name, &[ext.as_str()]);
+            .add_filter(&filter_name, &[filter_ext]);
         if let Some(ref s) = suggested {
             let p = Path::new(s);
             if let Some(dir) = p.parent() {
@@ -377,8 +608,15 @@ pub async fn pick_save_archive(tier: String, suggested: Option<String>) -> Optio
                 dlg = dlg.set_file_name(name);
             }
         }
-        dlg.save_file()
-            .map(|p| parsed_tier.resolve_output_path(&p).to_string_lossy().into_owned())
+        dlg.save_file().map(|p| {
+            let low = p.to_string_lossy().to_ascii_lowercase();
+            let suffix = format!(".{ext}");
+            if low.ends_with(&suffix) {
+                p.to_string_lossy().into_owned()
+            } else {
+                replace_pack_output_ext(&p, ext).to_string_lossy().into_owned()
+            }
+        })
     })
     .await
     .ok()
@@ -431,8 +669,7 @@ pub async fn pick_folder_in(initial_dir: Option<String>, purpose: Option<String>
 #[tauri::command]
 pub fn default_pack_output(first_input: String, tier: String) -> String {
     let p = Path::new(&first_input);
-    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
-    let ext = parsed_tier.extension();
+    let ext = format_ext_for_pack_code(&tier);
     let stem = if p.is_dir() { p.file_name() } else { p.file_stem() }
         .and_then(|s| s.to_str())
         .unwrap_or("archive");
@@ -446,16 +683,10 @@ pub fn sync_output_tier_ext(current_output: String, tier: String) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let parsed_tier = tier.parse::<Tier>().unwrap_or(Tier::Balanced);
-    let p = PathBuf::from(trimmed);
-    let new_ext = parsed_tier.extension();
-    let replaced = match p.extension().and_then(|e| e.to_str()) {
-        Some(e) if matches!(e.to_ascii_lowercase().as_str(), "mzf" | "mzb" | "mzx") => {
-            p.with_extension(new_ext)
-        }
-        _ => parsed_tier.resolve_output_path(&p),
-    };
-    replaced.to_string_lossy().into_owned()
+    let new_ext = format_ext_for_pack_code(&tier);
+    replace_pack_output_ext(Path::new(trimmed), new_ext)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[tauri::command]

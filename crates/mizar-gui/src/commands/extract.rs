@@ -3,20 +3,22 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use mizar_core::legacy::{
-    extract_legacy_selected_with_progress, extract_legacy_with_progress, read_legacy_file,
+    extract_legacy_selected_with_progress, extract_legacy_with_progress,
+    is_legacy_archive_encrypted, list_legacy, list_legacy_with_meta, read_legacy_file,
 };
 use mizar_core::{ExtractOptions, MizarArchive, MizarError};
 use mizar_format::path_safety::{normalize_archive_path, safe_join_extract_path};
-use mizar_format::FormatError;
+use mizar_format::{EncryptionMode, FormatError};
 use tauri::{AppHandle, State};
 use zeroize::Zeroizing;
 
 use crate::commands::window::pick_extract_dir;
-use crate::dto::{ExtractRequest, ExtractResultDto};
+use crate::dto::{remote_display_name, ExtractRequest, ExtractResultDto};
 use crate::platform;
 use crate::state::{
-    create_private_dir_all, emit_progress_factory, is_mizar_file, strip_archive_stem, tr_ui,
-    unique_output_path, AppState, CmdError,
+    create_private_dir_all, emit_progress_factory, is_auth_err, is_mizar_file,
+    probe_legacy_candidates, probe_mizar_candidates, strip_archive_stem, tr_ui, unique_dir_path,
+    AppState, CmdError,
 };
 
 #[tauri::command]
@@ -131,7 +133,14 @@ pub async fn start_drag_out(
         return Ok(false);
     }
 
+    struct DragFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for DragFlagGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
     state.is_dragging_out.store(true, Ordering::SeqCst);
+    let _drag_guard = DragFlagGuard(&state.is_dragging_out);
     let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
     let p_clone = parent_dir.clone();
     let c_clone = child_paths.clone();
@@ -140,14 +149,17 @@ pub async fn start_drag_out(
         let _ = tx.send(res);
     });
     let drag_result = match dispatch_res {
-        Ok(()) => tauri::async_runtime::spawn_blocking(move || {
+        Ok(()) => match tauri::async_runtime::spawn_blocking(move || {
             rx.recv().unwrap_or_else(|e| Err(e.to_string()))
         })
         .await
-        .map_err(|e| CmdError::plain(e.to_string()))?,
+        {
+            Ok(r) => r,
+            Err(e) => Err(e.to_string()),
+        },
         Err(e) => Err(e.to_string()),
     };
-    state.is_dragging_out.store(false, Ordering::SeqCst);
+    drop(_drag_guard);
 
     match drag_result {
         Ok(true) => Ok(true),
@@ -162,16 +174,69 @@ pub async fn start_drag_out(
     }
 }
 
+/// Smart Extract destination rule:
+/// - Empty archive or single top-level item (1 single file OR 1 single top-level folder) -> extract directly into target folder (returns `false`)
+/// - 2+ distinct top-level items -> create a subfolder named after the archive stem (returns `true`)
+pub fn smart_extract_needs_subfolder<S: AsRef<str>>(entry_paths: &[S]) -> bool {
+    let mut first_top: Option<&str> = None;
+    for raw in entry_paths {
+        let trimmed = raw.as_ref().trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let top = trimmed.split('/').next().unwrap_or(trimmed);
+        if top.is_empty() {
+            continue;
+        }
+        match first_top {
+            None => first_top = Some(top),
+            Some(prev) if prev != top => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+fn resolve_dest_dir(base_dir: &Path, arc_path: &Path, use_subfolder: bool, overwrite: bool) -> PathBuf {
+    if use_subfolder {
+        let stem = strip_archive_stem(arc_path);
+        let sub = base_dir.join(&stem);
+        let safe_sub = if sub.parent() == Some(base_dir) {
+            sub
+        } else {
+            base_dir.join("archive")
+        };
+        if overwrite {
+            safe_sub
+        } else {
+            unique_dir_path(&safe_sub)
+        }
+    } else {
+        base_dir.to_path_buf()
+    }
+}
+
 #[tauri::command]
 pub async fn extract_archive(
     app: AppHandle,
     state: State<'_, AppState>,
     req: ExtractRequest,
 ) -> Result<ExtractResultDto, CmdError> {
-    // Mode 1: Quick extract (or "Extract To...") launched from Explorer context menu
+    // Mode 1: Quick extract / Smart Extract / "Extract To..." launched from Explorer context menu
     if let Some(qpath) = req.quick_archive {
         let arc_pb = PathBuf::from(qpath);
-        let to_sub = req.quick_to_subfolder.unwrap_or(true);
+        let mode = match req.extract_mode.as_deref() {
+            Some("smart") => "smart",
+            Some("here") => "here",
+            Some("subfolder") => "subfolder",
+            _ => {
+                if req.quick_to_subfolder.unwrap_or(true) {
+                    "subfolder"
+                } else {
+                    "here"
+                }
+            }
+        };
         let overwrite = req.overwrite.unwrap_or(false);
         let base_dir = req
             .dest_dir
@@ -180,47 +245,133 @@ pub async fn extract_archive(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| arc_pb.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
-        let dest = if to_sub {
-            let sub = base_dir.join(strip_archive_stem(&arc_pb));
-            if overwrite {
-                sub
-            } else {
-                unique_output_path(&sub)
-            }
+        let user_pw = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
+        let is_mizar = is_mizar_file(&arc_pb);
+        let candidates = if user_pw.is_none() {
+            state.password_candidates(&arc_pb, if is_mizar { 3 } else { 10 })
         } else {
-            base_dir
+            Vec::new()
         };
-        let pw_zero = req.password.filter(|s| !s.is_empty()).map(Zeroizing::new);
-        let title = if to_sub {
-            tr_ui("解压到文件夹", "解壓至資料夾", "Extracting to folder", "フォルダへ展開中")
-        } else {
-            tr_ui("解压到选定文件夹", "解壓至選定資料夾", "Extracting to folder", "指定フォルダへ展開中")
+        let title = match mode {
+            "smart" => tr_ui("智能解压", "智慧解壓", "Smart Extracting", "スマート展開中"),
+            "subfolder" => tr_ui("解压到文件夹", "解壓至資料夾", "Extracting to folder", "フォルダへ展開中"),
+            _ => tr_ui("解压到选定文件夹", "解壓至選定資料夾", "Extracting to folder", "指定フォルダへ展開中"),
         };
         let on_prog = emit_progress_factory(app, title, Instant::now());
+        let arc_for_task = arc_pb.clone();
+        let user_pw_clone = user_pw.clone();
 
-        let (stats, final_dest) = tauri::async_runtime::spawn_blocking(move || {
-            let opts = ExtractOptions {
-                overwrite,
-                ..Default::default()
-            };
-            if is_mizar_file(&arc_pb) {
-                let arc = MizarArchive::open(&arc_pb, pw_zero.as_deref().map(|s| s.as_str()))?;
-                let st = arc.extract_all_with_progress(&dest, &opts, Some(&on_prog))?;
-                Ok::<_, MizarError>((st, dest))
-            } else {
-                let st = extract_legacy_with_progress(
-                    &arc_pb,
-                    &dest,
-                    &opts,
-                    pw_zero.as_deref().map(|s| s.as_str()),
-                    Some(&on_prog),
-                )?;
-                Ok((st, dest))
-            }
-        })
+        let (stats, final_dest, used_pw, auto_unlocked) = tauri::async_runtime::spawn_blocking(
+            move || -> Result<_, MizarError> {
+                let opts = ExtractOptions {
+                    overwrite,
+                    ..Default::default()
+                };
+                if is_mizar {
+                    let (arc, resolved_pw, auto_ok) = if let Some(ref pw) = user_pw_clone {
+                        (MizarArchive::open(&arc_for_task, Some(pw.as_str()))?, user_pw_clone, false)
+                    } else {
+                        match MizarArchive::open(&arc_for_task, None) {
+                            Ok(arc) if arc.header().encryption_mode == EncryptionMode::ContentOnly => {
+                                match probe_mizar_candidates(&arc_for_task, &candidates)? {
+                                    Some((a, pw)) => (a, Some(pw), true),
+                                    None => (arc, None, false),
+                                }
+                            }
+                            Ok(arc) => (arc, None, false),
+                            Err(err) if is_auth_err(&err) && !candidates.is_empty() => {
+                                match probe_mizar_candidates(&arc_for_task, &candidates)? {
+                                    Some((a, pw)) => (a, Some(pw), true),
+                                    None => return Err(err),
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
+
+                    let use_sub = match mode {
+                        "smart" => {
+                            let paths: Vec<&str> = arc.files().iter().map(|f| f.path.as_str()).collect();
+                            smart_extract_needs_subfolder(&paths)
+                        }
+                        "subfolder" => true,
+                        _ => false,
+                    };
+                    let dest = resolve_dest_dir(&base_dir, &arc_for_task, use_sub, overwrite);
+                    let st = arc.extract_all_with_progress(&dest, &opts, Some(&on_prog))?;
+                    Ok((st, dest, resolved_pw, auto_ok))
+                } else {
+                    // Legacy archive: resolve saved password if encrypted and no password supplied
+                    let mut resolved_pw = user_pw_clone;
+                    let mut auto_ok = false;
+                    let mut cached_entries = None;
+
+                    if resolved_pw.is_none() && !candidates.is_empty() {
+                        match list_legacy_with_meta(&arc_for_task, None) {
+                            Ok(lst) => {
+                                if is_legacy_archive_encrypted(&arc_for_task) {
+                                    if let Some((_, ok_pw)) = probe_legacy_candidates(
+                                        &arc_for_task,
+                                        Some(&lst),
+                                        &candidates,
+                                    )? {
+                                        resolved_pw = Some(ok_pw);
+                                        auto_ok = true;
+                                    }
+                                }
+                                cached_entries = Some(lst.entries);
+                            }
+                            Err(err) if is_auth_err(&err) => {
+                                if let Some((ok_lst, ok_pw)) =
+                                    probe_legacy_candidates(&arc_for_task, None, &candidates)?
+                                {
+                                    resolved_pw = Some(ok_pw);
+                                    auto_ok = true;
+                                    cached_entries = Some(ok_lst.entries);
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+
+                    let use_sub = match mode {
+                        "smart" => {
+                            let entries = match cached_entries {
+                                Some(e) => e,
+                                None => list_legacy(
+                                    &arc_for_task,
+                                    resolved_pw.as_deref().map(|s| s.as_str()),
+                                )?,
+                            };
+                            let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+                            smart_extract_needs_subfolder(&paths)
+                        }
+                        "subfolder" => true,
+                        _ => false,
+                    };
+                    let dest = resolve_dest_dir(&base_dir, &arc_for_task, use_sub, overwrite);
+                    let st = extract_legacy_with_progress(
+                        &arc_for_task,
+                        &dest,
+                        &opts,
+                        resolved_pw.as_deref().map(|s| s.as_str()),
+                        Some(&on_prog),
+                    )?;
+                    Ok((st, dest, resolved_pw, auto_ok))
+                }
+            },
+        )
         .await
         .map_err(|e| CmdError::plain(e.to_string()))?
         .map_err(CmdError::from_mizar)?;
+
+        if let Some(ref pw) = used_pw {
+            if auto_unlocked {
+                state.record_password_if_allowed(pw.as_str(), Some(&arc_pb), None);
+            } else {
+                state.record_password_if_allowed(pw.as_str(), Some(&arc_pb), req.remember_password);
+            }
+        }
 
         return Ok(ExtractResultDto {
             dest_dir: final_dest.to_string_lossy().into_owned(),
@@ -231,7 +382,49 @@ pub async fn extract_archive(
     }
 
     // Mode 2: Interactive extract of currently open archive
-    let dest_dir = match req.dest_dir {
+    let (arc_opt, leg_opt, open_arc_path, open_remote_url, has_mizar_pw) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.archive.clone(),
+            guard.legacy.clone(),
+            guard.archive_path.clone(),
+            guard.remote_url.clone(),
+            guard.archive_password.is_some(),
+        )
+    };
+
+    // Fail fast BEFORE popping the OS folder picker if the open archive is still locked!
+    if let Some(ref leg) = leg_opt {
+        if leg.password.is_none() {
+            let needs_pw = if req.selected_paths.is_empty() {
+                leg.entries.iter().any(|e| e.is_encrypted) || is_legacy_archive_encrypted(&leg.path)
+            } else {
+                leg.entries.iter().any(|e| {
+                    e.is_encrypted
+                        && req.selected_paths.iter().any(|sel| {
+                            let s = sel.trim_matches('/');
+                            e.path == s || e.path.starts_with(&format!("{s}/"))
+                        })
+                })
+            };
+            if needs_pw {
+                return Err(CmdError::from_mizar(MizarError::PasswordRequired));
+            }
+        }
+    } else if let Some(ref arc) = arc_opt {
+        if arc.header().encryption_mode.is_encrypted() && !has_mizar_pw {
+            return Err(CmdError::from_mizar(MizarError::PasswordRequired));
+        }
+    } else {
+        return Err(CmdError::loc(
+            "请先打开一个压缩包",
+            "請先開啟一個壓縮包",
+            "Open an archive first",
+            "先にアーカイブを開いてください",
+        ));
+    }
+
+    let base_dest_dir = match req.dest_dir {
         Some(d) if !d.trim().is_empty() => PathBuf::from(d),
         _ => {
             let picked = pick_extract_dir().await;
@@ -244,14 +437,40 @@ pub async fn extract_archive(
             PathBuf::from(d)
         }
     };
-
-    let (arc_opt, leg_opt) = {
-        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.archive.clone(), guard.legacy.clone())
+    let gui_overwrite = req.overwrite.unwrap_or(false);
+    let gui_mode = if !req.selected_paths.is_empty() {
+        "here"
+    } else {
+        match req.extract_mode.as_deref() {
+            Some("smart") => "smart",
+            Some("subfolder") => "subfolder",
+            Some("here") => "here",
+            _ => {
+                if state
+                    .prefs
+                    .lock()
+                    .map(|p| p.smart_extract_in_gui)
+                    .unwrap_or(true)
+                {
+                    "smart"
+                } else {
+                    "here"
+                }
+            }
+        }
     };
 
     if let Some(leg) = leg_opt {
         let selected = req.selected_paths;
+        let use_sub = match gui_mode {
+            "subfolder" => true,
+            "smart" => {
+                let paths: Vec<&str> = leg.entries.iter().map(|e| e.path.as_str()).collect();
+                smart_extract_needs_subfolder(&paths)
+            }
+            _ => false,
+        };
+        let dest_dir = resolve_dest_dir(&base_dest_dir, &leg.path, use_sub, gui_overwrite);
         let title = if !selected.is_empty() {
             tr_ui(
                 &format!("提取 {} 项", selected.len()),
@@ -270,7 +489,10 @@ pub async fn extract_archive(
         let on_prog = emit_progress_factory(app, title, Instant::now());
         let dest_clone = dest_dir.clone();
         let stats = tauri::async_runtime::spawn_blocking(move || {
-            let opts = ExtractOptions::default();
+            let opts = ExtractOptions {
+                overwrite: gui_overwrite,
+                ..Default::default()
+            };
             let pw = leg.password.as_deref().map(|s| s.as_str());
             if selected.is_empty() {
                 extract_legacy_with_progress(&leg.path, &dest_clone, &opts, pw, Some(&on_prog))
@@ -307,6 +529,23 @@ pub async fn extract_archive(
     };
 
     let selected = req.selected_paths;
+    let use_sub = match gui_mode {
+        "subfolder" => true,
+        "smart" => {
+            let paths: Vec<&str> = arc.files().iter().map(|f| f.path.as_str()).collect();
+            smart_extract_needs_subfolder(&paths)
+        }
+        _ => false,
+    };
+    let remote_pb = open_remote_url
+        .as_deref()
+        .map(|u| PathBuf::from(remote_display_name(u)));
+    let fallback_pb = PathBuf::from("archive.mzb");
+    let arc_ref = open_arc_path
+        .as_deref()
+        .or(remote_pb.as_deref())
+        .unwrap_or(&fallback_pb);
+    let dest_dir = resolve_dest_dir(&base_dest_dir, arc_ref, use_sub, gui_overwrite);
     let title = if !selected.is_empty() {
         let n = selected.len();
         tr_ui(
@@ -322,7 +561,10 @@ pub async fn extract_archive(
     let dest_clone = dest_dir.clone();
 
     let stats = tauri::async_runtime::spawn_blocking(move || {
-        let opts = ExtractOptions::default();
+        let opts = ExtractOptions {
+            overwrite: gui_overwrite,
+            ..Default::default()
+        };
         if selected.is_empty() {
             arc.extract_all_with_progress(&dest_clone, &opts, Some(&on_prog))
         } else {
@@ -346,6 +588,41 @@ pub async fn extract_single_file(
     state: State<'_, AppState>,
     archive_path: String,
 ) -> Result<String, CmdError> {
+    let (arc_opt, leg_opt, has_mizar_pw) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.archive.clone(),
+            guard.legacy.clone(),
+            guard.archive_password.is_some(),
+        )
+    };
+
+    // Fail fast BEFORE popping the Save-As dialog if the target entry requires unlocking!
+    if let Some(ref leg) = leg_opt {
+        if leg.password.is_none() {
+            let entry_enc = leg
+                .entries
+                .iter()
+                .find(|e| e.path == archive_path)
+                .map(|e| e.is_encrypted)
+                .unwrap_or_else(|| is_legacy_archive_encrypted(&leg.path));
+            if entry_enc {
+                return Err(CmdError::from_mizar(MizarError::PasswordRequired));
+            }
+        }
+    } else if let Some(ref arc) = arc_opt {
+        if arc.header().encryption_mode.is_encrypted() && !has_mizar_pw {
+            return Err(CmdError::from_mizar(MizarError::PasswordRequired));
+        }
+    } else {
+        return Err(CmdError::loc(
+            "当前未打开压缩包",
+            "目前未開啟壓縮包",
+            "No archive is currently open",
+            "アーカイブが開かれていません",
+        ));
+    }
+
     let default_name = Path::new(&archive_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -367,11 +644,6 @@ pub async fn extract_single_file(
             code: "CANCELLED",
             message: tr_ui("已取消保存", "已取消儲存", "Save cancelled", "保存をキャンセルしました"),
         });
-    };
-
-    let (arc_opt, leg_opt) = {
-        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        (guard.archive.clone(), guard.legacy.clone())
     };
 
     let out_path = save_to.clone();
@@ -400,4 +672,24 @@ pub async fn extract_single_file(
     .map_err(CmdError::from_mizar)?;
 
     Ok(save_to.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_extract_rule_handles_single_and_multiple_top_level_entries() {
+        let empty: [&str; 0] = [];
+        assert!(!smart_extract_needs_subfolder(&empty));
+        assert!(!smart_extract_needs_subfolder(&["readme.txt"]));
+        assert!(!smart_extract_needs_subfolder(&[
+            "project/Cargo.toml",
+            "project/src/main.rs",
+            "project/src/lib.rs",
+        ]));
+        assert!(smart_extract_needs_subfolder(&["a.txt", "b.txt"]));
+        assert!(smart_extract_needs_subfolder(&["project/a.txt", "README.md"]));
+        assert!(smart_extract_needs_subfolder(&["dir1/a.txt", "dir2/b.txt"]));
+    }
 }

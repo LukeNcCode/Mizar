@@ -175,100 +175,128 @@ pub async fn remove_selected(
 }
 
 #[tauri::command]
-pub fn list_snapshots(state: State<'_, AppState>) -> Result<SnapshotListDto, CmdError> {
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::loc(
-            "当前未打开 Mizar 压缩包",
-            "目前未開啟 Mizar 壓縮包",
-            "No Mizar archive is currently open",
-            "Mizar アーカイブが開かれていません",
-        ));
+pub async fn list_snapshots(state: State<'_, AppState>) -> Result<SnapshotListDto, CmdError> {
+    let (arc, active_version) = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref arc) = guard.latest_archive else {
+            return Err(CmdError::loc(
+                "当前未打开 Mizar 压缩包",
+                "目前未開啟 Mizar 壓縮包",
+                "No Mizar archive is currently open",
+                "Mizar アーカイブが開かれていません",
+            ));
+        };
+        (arc.clone(), guard.active_version)
     };
-    let snaps = arc
-        .list_snapshots()
-        .map_err(CmdError::from_mizar)?
-        .into_iter()
-        .map(|s| SnapshotDto {
-            version: s.version,
-            file_count: s.file_count,
-            raw_bytes: s.raw_bytes,
-            chunk_count: s.chunk_count,
+    let snaps = tauri::async_runtime::spawn_blocking(move || {
+        arc.list_snapshots().map(|list| {
+            list.into_iter()
+                .map(|s| SnapshotDto {
+                    version: s.version,
+                    file_count: s.file_count,
+                    raw_bytes: s.raw_bytes,
+                    chunk_count: s.chunk_count,
+                })
+                .collect::<Vec<_>>()
         })
-        .collect();
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
     Ok(SnapshotListDto {
         snapshots: snaps,
-        active_version: guard.active_version,
+        active_version,
     })
 }
 
 #[tauri::command]
-pub fn diff_snapshots(
+pub async fn diff_snapshots(
     state: State<'_, AppState>,
     from_ver: usize,
     to_ver: usize,
 ) -> Result<Vec<DiffEntryDto>, CmdError> {
-    let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref arc) = guard.latest_archive else {
-        return Err(CmdError::loc(
-            "当前未打开 Mizar 压缩包",
-            "目前未開啟 Mizar 壓縮包",
-            "No Mizar archive is currently open",
-            "Mizar アーカイブが開かれていません",
-        ));
+    let arc = {
+        let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref arc) = guard.latest_archive else {
+            return Err(CmdError::loc(
+                "当前未打开 Mizar 压缩包",
+                "目前未開啟 Mizar 壓縮包",
+                "No Mizar archive is currently open",
+                "Mizar アーカイブが開かれていません",
+            ));
+        };
+        arc.clone()
     };
-    let diffs = arc
-        .diff_snapshots(from_ver, to_ver)
-        .map_err(CmdError::from_mizar)?
-        .into_iter()
-        .map(|d| DiffEntryDto {
-            kind: match d.kind {
-                DiffKind::Added => "added",
-                DiffKind::Modified => "modified",
-                DiffKind::Removed => "removed",
-            },
-            path: d.path,
-            old_size: d.old_size,
-            new_size: d.new_size,
+    let diffs = tauri::async_runtime::spawn_blocking(move || {
+        arc.diff_snapshots(from_ver, to_ver).map(|list| {
+            list.into_iter()
+                .map(|d| DiffEntryDto {
+                    kind: match d.kind {
+                        DiffKind::Added => "added",
+                        DiffKind::Modified => "modified",
+                        DiffKind::Removed => "removed",
+                    },
+                    path: d.path,
+                    old_size: d.old_size,
+                    new_size: d.new_size,
+                })
+                .collect::<Vec<_>>()
         })
-        .collect();
+    })
+    .await
+    .map_err(|e| CmdError::plain(e.to_string()))?
+    .map_err(CmdError::from_mizar)?;
     Ok(diffs)
 }
 
 #[tauri::command]
-pub fn switch_snapshot(
+pub async fn switch_snapshot(
     state: State<'_, AppState>,
     version: usize,
 ) -> Result<ArchivePayload, CmdError> {
-    let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(latest) = guard.latest_archive.clone() else {
-        return Err(CmdError::loc(
-            "当前未打开 Mizar 压缩包",
-            "目前未開啟 Mizar 壓縮包",
-            "No Mizar archive is currently open",
-            "Mizar アーカイブが開かれていません",
-        ));
+    let (expected_gen, latest, has_pw, display_path, display_name, total, old_mount) = {
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(latest) = guard.latest_archive.clone() else {
+            return Err(CmdError::loc(
+                "当前未打开 Mizar 压缩包",
+                "目前未開啟 Mizar 壓縮包",
+                "No Mizar archive is currently open",
+                "Mizar アーカイブが開かれていません",
+            ));
+        };
+        let (display_path, display_name) = if let Some(ref url) = guard.remote_url {
+            (url.clone(), remote_display_name(url))
+        } else {
+            let p = guard
+                .archive_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("archive.mzb"));
+            let n = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive")
+                .to_string();
+            (p.to_string_lossy().into_owned(), n)
+        };
+        let total = guard.total_snapshots;
+        let has_pw = guard.archive_password.is_some();
+        let m = guard.take_mount_for_unmount();
+        (guard.session_gen, latest, has_pw, display_path, display_name, total, m)
     };
-    let (display_path, display_name) = if let Some(ref url) = guard.remote_url {
-        (url.clone(), remote_display_name(url))
-    } else {
-        let p = guard
-            .archive_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("archive.mzb"));
-        let n = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive")
-            .to_string();
-        (p.to_string_lossy().into_owned(), n)
-    };
-    let total = guard.total_snapshots;
-    guard.unmount_if_active();
+
+    if let Some(mut m) = old_mount {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
 
     if version >= total {
-        guard.archive = Some(latest.clone());
-        guard.active_version = total;
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.session_gen == expected_gen {
+            guard.archive = Some(latest.clone());
+            guard.active_version = total;
+        }
         Ok(build_mizar_payload_named(
             display_path,
             display_name,
@@ -276,11 +304,20 @@ pub fn switch_snapshot(
             total,
             total,
             true,
+            has_pw,
         ))
     } else {
-        let hist = Arc::new(latest.open_snapshot(version).map_err(CmdError::from_mizar)?);
-        guard.archive = Some(hist.clone());
-        guard.active_version = version;
+        let latest_c = latest.clone();
+        let hist = tauri::async_runtime::spawn_blocking(move || latest_c.open_snapshot(version))
+            .await
+            .map_err(|e| CmdError::plain(e.to_string()))?
+            .map_err(CmdError::from_mizar)?;
+        let hist = Arc::new(hist);
+        let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.session_gen == expected_gen {
+            guard.archive = Some(hist.clone());
+            guard.active_version = version;
+        }
         Ok(build_mizar_payload_named(
             display_path,
             display_name,
@@ -288,6 +325,7 @@ pub fn switch_snapshot(
             version,
             total,
             false,
+            has_pw,
         ))
     }
 }
@@ -298,7 +336,7 @@ pub async fn compact_archive(
     state: State<'_, AppState>,
 ) -> Result<CompactResultDto, CmdError> {
     // Release open file handles before atomic replacement on Windows!
-    let (arc_path, pw) = {
+    let (expected_gen, arc_path, pw, old_mount) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
             return Err(CmdError::loc(
@@ -306,6 +344,14 @@ pub async fn compact_archive(
                 "網路直讀壓縮包為唯讀檢視，不支援整理瘦身",
                 "Remote archives are read-only and cannot be compacted",
                 "リモートアーカイブは読み取り専用のため最適化できません",
+            ));
+        }
+        if guard.archive.is_none() {
+            return Err(CmdError::loc(
+                "当前未打开 Mizar 压缩包",
+                "目前未開啟 Mizar 壓縮包",
+                "No Mizar archive is currently open",
+                "Mizar アーカイブが開かれていません",
             ));
         }
         let Some(p) = guard.archive_path.clone() else {
@@ -324,11 +370,17 @@ pub async fn compact_archive(
                 "最適化する前に分割ボリュームを結合してください",
             ));
         }
-        guard.unmount_if_active();
+        let m = guard.take_mount_for_unmount();
         guard.archive = None;
         guard.latest_archive = None;
-        (p, guard.archive_password.clone())
+        (guard.session_gen, p, guard.archive_password.clone(), m)
     };
+    if let Some(mut m) = old_mount {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
 
     let p_clone = arc_path.clone();
     let pw_clone = pw.clone();
@@ -357,15 +409,17 @@ pub async fn compact_archive(
 
     if let Ok((ref arc, snaps)) = reopened {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.latest_archive = Some(arc.clone());
-        guard.archive = Some(arc.clone());
-        guard.active_version = snaps;
-        guard.total_snapshots = snaps;
+        if guard.session_gen == expected_gen {
+            guard.latest_archive = Some(arc.clone());
+            guard.archive = Some(arc.clone());
+            guard.active_version = snaps;
+            guard.total_snapshots = snaps;
+        }
     }
 
     let stats = compact_res.map_err(CmdError::from_mizar)?;
     let (arc, snaps) = reopened.map_err(CmdError::from_mizar)?;
-    let payload = build_mizar_payload(&arc_path, &arc, snaps, snaps, true);
+    let payload = build_mizar_payload(&arc_path, &arc, snaps, snaps, true, pw.is_some());
 
     Ok(CompactResultDto {
         old_archive_bytes: stats.old_archive_bytes,

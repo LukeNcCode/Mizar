@@ -1,18 +1,51 @@
 /* Mizar GUI — actions.js */
-import { THEME_KEY, applyCompactMode, calcSavedPct, currentSiblingImages, formatBytes, formatEncryption, formatTier, i18n, invoke, isSecurityAlertError, packFormatExt, parseErr, recordRecent, state, stripArchiveStemJs, syncWindowTitle, t } from './state.js';
+import { DEFAULT_SHELL_MENU, THEME_KEY, THEME_MODE_KEY, applyCompactMode, calcSavedPct, currentSiblingImages, formatBytes, formatEncryption, formatTier, i18n, invoke, isSecurityAlertError, packFormatExt, parseErr, recordRecent, resolveThemeMode, state, stripArchiveStemJs, syncWindowTitle, t } from './state.js';
 import { enterDir, refreshInspector, renderAll, renderCommandBar, renderWorkspace, setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
 
 /* ---------------- Theme Sync ---------------- */
 
-export async function applyTheme(theme) {
-  state.theme = theme;
-  document.documentElement.dataset.theme = theme;
+export async function applyTheme(modeOrTheme) {
+  const mode = (modeOrTheme === 'system' || modeOrTheme === 'dark' || modeOrTheme === 'light')
+    ? modeOrTheme
+    : 'system';
+  let effective = resolveThemeMode(mode);
+  state.themeMode = mode;
+  state.theme = effective;
+  document.documentElement.dataset.theme = effective;
   try {
-    localStorage.setItem(THEME_KEY, theme);
+    const resolvedDark = await invoke('set_window_theme', { dark: effective === 'dark', mode });
+    if (typeof resolvedDark === 'boolean') {
+      effective = resolvedDark ? 'dark' : 'light';
+      state.theme = effective;
+      document.documentElement.dataset.theme = effective;
+    }
   } catch {}
   try {
-    await invoke('set_window_theme', { dark: theme === 'dark' });
+    localStorage.setItem(THEME_MODE_KEY, mode);
+    localStorage.setItem(THEME_KEY, effective);
+  } catch {}
+  renderAll();
+}
+
+export async function syncSystemThemeIfNeeded(explicitDark = null) {
+  if (state.themeMode !== 'system') return;
+  let next = typeof explicitDark === 'boolean'
+    ? (explicitDark ? 'dark' : 'light')
+    : resolveThemeMode('system');
+  if (explicitDark === null) {
+    try {
+      const resolvedDark = await invoke('set_window_theme', { dark: next === 'dark', mode: 'system' });
+      if (typeof resolvedDark === 'boolean') {
+        next = resolvedDark ? 'dark' : 'light';
+      }
+    } catch {}
+  }
+  if (next === state.theme) return;
+  state.theme = next;
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem(THEME_KEY, next);
   } catch {}
   renderAll();
 }
@@ -51,10 +84,8 @@ export async function doDragOutRows(dragPaths) {
   } catch (e) {
     const err = parseErr(e);
     if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
-      openPasswordModal({
-        mode: state.archive.is_remote ? 'open_remote' : 'open',
-        targetPath: state.archive.path,
-        errorMsg: t('pw.errExtract'),
+      promptUnlockThen(t('pw.errExtract'), () => {
+        setStatus(t('status.unlockedDragHint'), 'success');
       });
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: state.archive ? state.archive.path : '' });
@@ -135,26 +166,62 @@ export async function closeAppAfterQuickAction() {
 
 /* ---------------- Core Backend Actions ---------------- */
 
-export async function doOpenArchive(path, password = null) {
-  if (!path) return;
-  state.busy = true;
-  setStatus(t('status.opening', { path }), 'normal');
-  renderCommandBar();
-  try {
-    const arc = await invoke('open_archive', { path, password });
-    state.archive = arc;
-    state.mountedDrive = null;
+export function isArchiveLocked() {
+  return !!(state.archive && state.archive.is_encrypted && !state.archive.is_unlocked);
+}
+
+function promptUnlockThen(errorMsg, onUnlocked) {
+  if (!state.archive) return;
+  openPasswordModal({
+    mode: state.archive.is_remote ? 'open_remote' : 'open',
+    targetPath: state.archive.path,
+    errorMsg,
+    onUnlocked,
+  });
+}
+
+function applyOpenedArchive(arc) {
+  const sameArchive = !!(state.archive && state.archive.path === arc.path);
+  state.archive = arc;
+  state.mountedDrive = null;
+  if (sameArchive) {
+    const validKeys = new Set();
+    const validDirs = new Set(['']);
+    for (const f of arc.files || []) {
+      validKeys.add(f.path);
+      const parts = f.path.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const d = parts.slice(0, i).join('/');
+        validKeys.add(d);
+        validDirs.add(d);
+      }
+    }
+    if (!validDirs.has(state.curDir)) state.curDir = '';
+    state.expandedDirs = new Set(Array.from(state.expandedDirs).filter((d) => validDirs.has(d)));
+    state.expandedDirs.add('');
+    state.selected = new Set(Array.from(state.selected).filter((k) => validKeys.has(k)));
+    if (state.focusedKey && !validKeys.has(state.focusedKey)) state.focusedKey = null;
+    state.searchReport = null;
+  } else {
     state.curDir = '';
     state.expandedDirs = new Set(['']);
     state.selected.clear();
     state.focusedKey = null;
     state.searchQuery = '';
     state.searchReport = null;
-    if (arc.kind === 'legacy') {
-      state.searchContent = false;
-    } else {
-      state.searchContent = true;
-    }
+  }
+  state.searchContent = arc.kind === 'mizar';
+}
+
+export async function doOpenArchive(path, password = null, rememberPassword = null, opts = {}) {
+  if (!path) return false;
+  state.busy = true;
+  setStatus(t('status.opening', { path }), 'normal');
+  renderCommandBar();
+  let ok = false;
+  try {
+    const arc = await invoke('open_archive', { path, password, rememberPassword });
+    applyOpenedArchive(arc);
     if (state.modal && state.modal.type === 'password') {
       state.modal = null;
     }
@@ -163,12 +230,14 @@ export async function doOpenArchive(path, password = null) {
     const snapTag = arc.total_snapshots > 1 ? t('status.tagSnapshots', { count: arc.total_snapshots }) : '';
     const volTag = arc.volume_count > 1 ? t('status.tagVolumes', { count: arc.volume_count }) : '';
     const keyTag = arc.is_multi_scope && arc.access_label ? t('status.tagKey', { label: arc.access_label }) : '';
+    const unlockTag = arc.auto_unlocked ? t('status.autoUnlockedTag') : '';
     setStatus(
       arc.kind === 'legacy'
-        ? t('status.openedLegacy', { tier: formatTier(arc), name: arc.name, count: arc.files.length })
-        : t('status.openedMizar', { name: arc.name, count: arc.files.length, tier: formatTier(arc), volTag, snapTag, keyTag }),
-      'normal'
+        ? `${t('status.openedLegacy', { tier: formatTier(arc), name: arc.name, count: arc.files.length })}${unlockTag}`
+        : `${t('status.openedMizar', { name: arc.name, count: arc.files.length, tier: formatTier(arc), volTag, snapTag, keyTag })}${unlockTag}`,
+      arc.auto_unlocked ? 'success' : 'normal'
     );
+    ok = true;
   } catch (e) {
     const err = parseErr(e);
     if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
@@ -176,6 +245,7 @@ export async function doOpenArchive(path, password = null) {
         mode: 'open',
         targetPath: path,
         errorMsg: err.message,
+        onUnlocked: opts.onUnlocked || null,
       });
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: path });
@@ -185,6 +255,7 @@ export async function doOpenArchive(path, password = null) {
     state.busy = false;
     renderAll();
   }
+  return ok;
 }
 
 
@@ -200,10 +271,11 @@ export async function refreshRemoteStats() {
 
 export async function doOpenRemote(opts) {
   const url = (opts && opts.url || '').trim();
-  if (!url) return;
+  if (!url) return false;
   state.busy = true;
   setStatus(t('status.connectingRemote', { url }), 'normal');
   renderCommandBar();
+  let ok = false;
   try {
     const arc = await invoke('open_remote_archive', {
       req: {
@@ -216,15 +288,7 @@ export async function doOpenRemote(opts) {
         reuse_session_auth: !!opts.reuseSessionAuth,
       },
     });
-    state.archive = arc;
-    state.mountedDrive = null;
-    state.curDir = '';
-    state.expandedDirs = new Set(['']);
-    state.selected.clear();
-    state.focusedKey = null;
-    state.searchQuery = '';
-    state.searchReport = null;
-    state.searchContent = true;
+    applyOpenedArchive(arc);
     if (state.modal && (state.modal.type === 'remote' || state.modal.type === 'password')) {
       state.modal = null;
     }
@@ -236,6 +300,7 @@ export async function doOpenRemote(opts) {
       : '';
     const keyTag = arc.is_multi_scope && arc.access_label ? t('status.tagKey', { label: arc.access_label }) : '';
     setStatus(t('status.connectedRemote', { name: arc.name, count: arc.files.length, keyTag, netTag }), 'success');
+    ok = true;
   } catch (e) {
     const err = parseErr(e);
     if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
@@ -243,6 +308,7 @@ export async function doOpenRemote(opts) {
         mode: 'open_remote',
         targetPath: url,
         errorMsg: err.message,
+        onUnlocked: opts.onUnlocked || null,
       });
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: url });
@@ -256,6 +322,7 @@ export async function doOpenRemote(opts) {
     state.busy = false;
     renderAll();
   }
+  return ok;
 }
 
 export async function doPickAndOpen() {
@@ -265,9 +332,30 @@ export async function doPickAndOpen() {
   }
 }
 
-export async function doExtract(selectedOnly = false) {
+export async function doExtract(selectedOnly = false, explicitDestDir = null, explicitSelectedPaths = null) {
   if (!state.archive || state.busy) return;
-  const selectedPaths = selectedOnly ? Array.from(state.selected) : [];
+  const selectedPaths = Array.isArray(explicitSelectedPaths)
+    ? [...explicitSelectedPaths]
+    : (selectedOnly ? Array.from(state.selected) : []);
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errExtract'), () => doExtract(selectedOnly, explicitDestDir, selectedPaths));
+    return;
+  }
+  let destDir = explicitDestDir;
+  if (!destDir) {
+    state.busy = true;
+    renderCommandBar();
+    try {
+      destDir = await invoke('pick_extract_dir');
+    } finally {
+      state.busy = false;
+    }
+    if (!destDir) {
+      setStatus(t('status.extractCancelled'), 'normal');
+      renderCommandBar();
+      return;
+    }
+  }
   state.busy = true;
   showProgressModal(
     selectedPaths.length > 0
@@ -277,7 +365,7 @@ export async function doExtract(selectedOnly = false) {
   try {
     const res = await invoke('extract_archive', {
       req: {
-        dest_dir: null,
+        dest_dir: destDir,
         selected_paths: selectedPaths,
         quick_archive: null,
         quick_to_subfolder: null,
@@ -299,11 +387,7 @@ export async function doExtract(selectedOnly = false) {
     if (err.code === 'CANCELLED') {
       setStatus(t('status.extractCancelled'), 'normal');
     } else if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
-      openPasswordModal({
-        mode: state.archive.is_remote ? 'open_remote' : 'open',
-        targetPath: state.archive.path,
-        errorMsg: t('pw.errExtract'),
-      });
+      promptUnlockThen(t('pw.errExtract'), () => doExtract(selectedOnly, destDir, selectedPaths));
       setStatus(err.message, 'error');
     } else {
       setStatus(t('status.extractFailed', { msg: err.message }), 'error');
@@ -324,11 +408,20 @@ export async function doQuickExtract(
   password = null,
   autoClose = false,
   destDir = null,
-  overwrite = false
+  overwrite = false,
+  extractMode = null,
+  rememberPassword = null
 ) {
+  const mode = extractMode || (toSubfolder ? 'subfolder' : 'here');
   state.busy = true;
   state.modal = null;
-  showProgressModal(toSubfolder ? t('prog.quickExtractSub') : t('prog.quickExtractHere'));
+  showProgressModal(
+    mode === 'smart'
+      ? t('prog.quickExtractSmart')
+      : mode === 'subfolder'
+        ? t('prog.quickExtractSub')
+        : t('prog.quickExtractHere')
+  );
   let shouldAutoClose = false;
   try {
     const res = await invoke('extract_archive', {
@@ -336,8 +429,10 @@ export async function doQuickExtract(
         dest_dir: destDir || null,
         selected_paths: [],
         quick_archive: archivePath,
-        quick_to_subfolder: toSubfolder,
+        quick_to_subfolder: mode === 'subfolder',
+        extract_mode: mode,
         password,
+        remember_password: rememberPassword,
         overwrite: !!overwrite,
       },
     });
@@ -361,7 +456,8 @@ export async function doQuickExtract(
       openPasswordModal({
         mode: 'quick_extract',
         targetPath: archivePath,
-        toSubfolder,
+        toSubfolder: mode === 'subfolder',
+        extractMode: mode,
         destDir: destDir || null,
         overwrite: !!overwrite,
         autoClose,
@@ -516,7 +612,7 @@ export async function doConvertLegacy(tier, inputPath = null, autoClose = false,
   }
 }
 
-export async function doConvertArchiveTo(inputPath, outputPath, targetFormat, password = null, overwrite = false, autoClose = false, preservePassword = true) {
+export async function doConvertArchiveTo(inputPath, outputPath, targetFormat, password = null, overwrite = false, autoClose = false, preservePassword = true, rememberPassword = null) {
   if (state.busy) return;
   state.modal = null;
   state.busy = true;
@@ -529,6 +625,7 @@ export async function doConvertArchiveTo(inputPath, outputPath, targetFormat, pa
         output_path: outputPath,
         target_format: targetFormat,
         password: password || null,
+        remember_password: rememberPassword,
         overwrite: !!overwrite,
         preserve_password: !!preservePassword,
       },
@@ -580,7 +677,11 @@ export async function doConvertArchiveTo(inputPath, outputPath, targetFormat, pa
 }
 
 export async function doExtractSingle(archivePath) {
-  if (state.busy) return;
+  if (!state.archive || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errExtract'), () => doExtractSingle(archivePath));
+    return;
+  }
   state.busy = true;
   setStatus(t('status.extractingSingle', { path: archivePath }), 'normal');
   try {
@@ -591,8 +692,9 @@ export async function doExtractSingle(archivePath) {
     const err = parseErr(e);
     if (err.code === 'CANCELLED') {
       setStatus(t('status.extractSingleCancelled'), 'normal');
-    } else if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: err.message });
+    } else if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errExtract'), () => doExtractSingle(archivePath));
+      setStatus(err.message, 'error');
     } else {
       setStatus(t('status.extractSingleFailed', { msg: err.message }), 'error');
       if (isSecurityAlertError(err)) {
@@ -605,14 +707,20 @@ export async function doExtractSingle(archivePath) {
   }
 }
 
-export async function doAppend(asFolder) {
+export async function doAppend(asFolder, explicitInputs = null) {
   if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
-  let inputs = [];
-  if (asFolder) {
-    const folder = await invoke('pick_pack_folder');
-    if (folder) inputs = [folder];
-  } else {
-    inputs = await invoke('pick_pack_files');
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errAppend'), () => doAppend(asFolder, explicitInputs));
+    return;
+  }
+  let inputs = Array.isArray(explicitInputs) ? [...explicitInputs] : [];
+  if (inputs.length === 0) {
+    if (asFolder) {
+      const folder = await invoke('pick_pack_folder');
+      if (folder) inputs = [folder];
+    } else {
+      inputs = await invoke('pick_pack_files');
+    }
   }
   if (!inputs || inputs.length === 0) return;
 
@@ -632,8 +740,8 @@ export async function doAppend(asFolder) {
     setStatus(msg, 'success');
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errAppend') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errAppend'), () => doAppend(asFolder, inputs));
     }
     setStatus(t('status.appendFailed', { msg: err.message }), 'error');
   } finally {
@@ -645,8 +753,12 @@ export async function doAppend(asFolder) {
 
 export async function doRemoveSelected(explicitTargets = null) {
   if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
-  const targets = explicitTargets || Array.from(state.selected);
+  const targets = explicitTargets ? [...explicitTargets] : Array.from(state.selected);
   if (targets.length === 0) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errRemove'), () => doRemoveSelected(targets));
+    return;
+  }
 
   state.busy = true;
   showProgressModal(t('prog.remove'));
@@ -663,10 +775,50 @@ export async function doRemoveSelected(explicitTargets = null) {
     setStatus(msg, 'success');
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: 'open', targetPath: state.archive.path, errorMsg: t('pw.errRemove') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errRemove'), () => doRemoveSelected(targets));
     }
     setStatus(t('status.removeFailed', { msg: err.message }), 'error');
+  } finally {
+    state.busy = false;
+    hideProgressModal();
+    renderAll();
+  }
+}
+
+export async function doCompactArchive() {
+  if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errCompact'), () => doCompactArchive());
+    return;
+  }
+  state.modal = null;
+  state.busy = true;
+  showProgressModal(t('prog.compact'));
+  try {
+    const res = await invoke('compact_archive');
+    state.archive = res.archive;
+    state.curDir = '';
+    state.selected.clear();
+    state.searchReport = null;
+    setStatus(
+      t('status.compactDone', {
+        oldSize: formatBytes(res.old_archive_bytes),
+        newSize: formatBytes(res.new_archive_bytes),
+        reclaimed: formatBytes(res.bytes_reclaimed),
+        kept: res.chunks_kept_raw,
+        repacked: res.chunks_repacked,
+        dropped: res.chunks_dropped,
+        ms: res.elapsed_ms,
+      }),
+      'success'
+    );
+  } catch (e) {
+    const err = parseErr(e);
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errCompact'), () => doCompactArchive());
+    }
+    setStatus(t('status.compactFailed', { msg: err.message }), 'error');
   } finally {
     state.busy = false;
     hideProgressModal();
@@ -683,6 +835,10 @@ export async function reloadCurrentArchive() {
 
 export async function doVerify() {
   if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errVerify'), () => doVerify());
+    return;
+  }
   state.busy = true;
   setStatus(t('status.verifying'), 'normal');
   renderCommandBar();
@@ -701,8 +857,8 @@ export async function doVerify() {
     );
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errVerify') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errVerify'), () => doVerify());
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: state.archive ? state.archive.path : '' });
     }
@@ -724,6 +880,10 @@ export async function doSearch() {
   if (!state.searchContent || state.archive.kind !== 'mizar') {
     state.searchReport = null;
     renderWorkspace();
+    return;
+  }
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errSearch'), () => doSearch());
     return;
   }
   state.busy = true;
@@ -751,8 +911,8 @@ export async function doSearch() {
     );
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errSearch') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errSearch'), () => doSearch());
     }
     setStatus(t('status.searchFailed', { msg: err.message }), 'error');
   } finally {
@@ -762,7 +922,11 @@ export async function doSearch() {
 }
 
 export async function doOpenNative(archivePath) {
-  if (state.busy) return;
+  if (!state.archive || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errOpen'), () => doOpenNative(archivePath));
+    return;
+  }
   state.busy = true;
   setStatus(t('status.openingNative', { path: archivePath }), 'normal');
   try {
@@ -771,8 +935,8 @@ export async function doOpenNative(archivePath) {
     setStatus(t('status.openedNative', { path: archivePath }), 'success');
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errOpen') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errOpen'), () => doOpenNative(archivePath));
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: archivePath });
     }
@@ -784,7 +948,11 @@ export async function doOpenNative(archivePath) {
 }
 
 export async function doPreviewText(archivePath, highlightLine = null) {
-  if (state.busy) return;
+  if (!state.archive || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errPreview'), () => doPreviewText(archivePath, highlightLine));
+    return;
+  }
   state.busy = true;
   setStatus(t('status.readingText', { path: archivePath }), 'normal');
   try {
@@ -794,8 +962,8 @@ export async function doPreviewText(archivePath, highlightLine = null) {
     setStatus(t('status.previewTextOk', { path: archivePath }), 'success');
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errPreview') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errPreview'), () => doPreviewText(archivePath, highlightLine));
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: archivePath });
     }
@@ -807,8 +975,12 @@ export async function doPreviewText(archivePath, highlightLine = null) {
 }
 
 export async function doPreviewImage(archivePath, siblings = null) {
-  if (state.busy) return;
+  if (!state.archive || state.busy) return;
   const sibs = siblings || currentSiblingImages();
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errImg'), () => doPreviewImage(archivePath, sibs));
+    return;
+  }
   state.busy = true;
   setStatus(t('status.decodingImg', { path: archivePath }), 'normal');
   try {
@@ -826,8 +998,8 @@ export async function doPreviewImage(archivePath, siblings = null) {
     );
   } catch (e) {
     const err = parseErr(e);
-    if (err.code === 'PASSWORD_REQUIRED') {
-      openPasswordModal({ mode: state.archive.is_remote ? 'open_remote' : 'open', targetPath: state.archive.path, errorMsg: t('pw.errImg') });
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errImg'), () => doPreviewImage(archivePath, sibs));
     } else if (isSecurityAlertError(err)) {
       openSecurityAlertModal(err, { targetPath: archivePath });
     }
@@ -838,19 +1010,77 @@ export async function doPreviewImage(archivePath, siblings = null) {
   }
 }
 
-export async function doToggleShell() {
-  if (state.shellBusy) return;
+export async function doApplyShellSettings(enabled, config) {
+  if (state.shellBusy) return null;
   state.shellBusy = true;
   try {
-    const res = await invoke('toggle_preview_pane');
+    const merged = { ...DEFAULT_SHELL_MENU, ...(config || {}) };
+    const res = await invoke('apply_shell_settings', { enabled: !!enabled, config: merged });
     state.previewPaneEnabled = !!res.enabled;
-    setStatus(state.previewPaneEnabled ? t('status.shellToggleOn') : t('status.shellToggleOff'), state.previewPaneEnabled ? 'success' : 'normal');
+    state.shellMenu = merged;
+    setStatus(
+      res.message || (state.previewPaneEnabled ? t('status.shellToggleOn') : t('status.shellToggleOff')),
+      state.previewPaneEnabled ? 'success' : 'normal'
+    );
     renderCommandBar();
     refreshInspector();
+    return res;
   } catch (e) {
-    setStatus(t('status.shellToggleFailed', { msg: parseErr(e).message }), 'error');
+    const msg = parseErr(e).message;
+    setStatus(t('status.shellToggleFailed', { msg }), 'error');
+    throw e;
   } finally {
     state.shellBusy = false;
+  }
+}
+
+export async function doSaveGeneralPrefs(rememberPasswords, smartExtractInGui) {
+  state.rememberPasswords = !!rememberPasswords;
+  state.smartExtractInGui = !!smartExtractInGui;
+  try {
+    await invoke('set_general_prefs', {
+      rememberPasswords: state.rememberPasswords,
+      smartExtractInGui: state.smartExtractInGui,
+    });
+  } catch (e) {
+    setStatus(parseErr(e).message, 'error');
+  }
+}
+
+export async function openSettingsModal(initialTab = 'general') {
+  const validTab = initialTab === 'shell' && state.supportsShellIntegration
+    ? 'shell'
+    : (initialTab === 'passwords' ? 'passwords' : 'general');
+  const m = {
+    type: 'settings',
+    tab: validTab,
+    shellEnabled: !!state.previewPaneEnabled,
+    draftMenu: { ...DEFAULT_SHELL_MENU, ...(state.shellMenu || {}) },
+    dirty: false,
+    saving: false,
+    savedPasswords: null,
+    loadingPasswords: false,
+    newPwInput: '',
+    newPwHint: '',
+    revealedSecrets: {},
+    okMsg: null,
+    errorMsg: null,
+  };
+  state.modal = m;
+  renderModal();
+  if (validTab === 'passwords') {
+    m.loadingPasswords = true;
+    renderModal();
+    try {
+      const list = await invoke('list_saved_passwords');
+      m.savedPasswords = Array.isArray(list) ? list : [];
+      state.savedPasswordCount = m.savedPasswords.length;
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+    } finally {
+      m.loadingPasswords = false;
+      if (state.modal === m) renderModal();
+    }
   }
 }
 
@@ -920,6 +1150,7 @@ export async function openPackModal(initialInputs = [], opts = {}) {
     splitCustom: '',
     enableEncrypt: false,
     encMode: 'stealth', // 'stealth' | 'content' | 'multi'
+    zipEncMode: 'zipcrypto', // 'zipcrypto' | 'aes256'
     kdfHigh: false,
     password: '',
     passwordConfirm: '',
@@ -943,6 +1174,10 @@ export async function openPackModal(initialInputs = [], opts = {}) {
 
 export async function doMountDrive(driveLetter = null) {
   if (!state.archive || state.archive.kind !== 'mizar' || state.busy) return;
+  if (isArchiveLocked()) {
+    promptUnlockThen(t('pw.errOpen'), () => doMountDrive(driveLetter));
+    return;
+  }
   state.busy = true;
   setStatus(t('status.mounting'), 'normal');
   renderCommandBar();
@@ -956,7 +1191,9 @@ export async function doMountDrive(driveLetter = null) {
     );
   } catch (e) {
     const err = parseErr(e);
-    if (state.modal && state.modal.type === 'mount_pick') {
+    if (err.code === 'PASSWORD_REQUIRED' || err.code === 'WRONG_PASSWORD') {
+      promptUnlockThen(t('pw.errOpen'), () => doMountDrive(driveLetter));
+    } else if (state.modal && state.modal.type === 'mount_pick') {
       state.modal.errorMsg = err.message;
     }
     setStatus(t('status.mountFailed', { msg: err.message }), 'error');
@@ -1137,6 +1374,7 @@ export function openPasswordModal(opts) {
     hint: opts.hint || null,
     targetPath: opts.targetPath || '',
     toSubfolder: !!opts.toSubfolder,
+    extractMode: opts.extractMode || null,
     destDir: opts.destDir || null,
     outputPath: opts.outputPath || null,
     targetFormat: opts.targetFormat || null,
@@ -1144,11 +1382,13 @@ export function openPasswordModal(opts) {
     preservePassword: opts.preservePassword !== false,
     autoClose: !!opts.autoClose,
     password: '',
+    rememberPassword: !!(state.rememberPasswords && state.supportsSecretStorage),
     showPassword: false,
     errorMsg: opts.errorMsg || null,
+    onUnlocked: typeof opts.onUnlocked === 'function' ? opts.onUnlocked : null,
   };
   if (state.compactMode) {
-    applyCompactMode(true, 460, 275);
+    applyCompactMode(true, 460, 295);
   }
   renderModal();
   setTimeout(() => {
@@ -1163,12 +1403,13 @@ export function openExtractToModal(archive, defaultDir, folderName) {
     archive: archive || '',
     destDir: defaultDir || '',
     folderName: folderName || 'extracted',
+    extractMode: 'smart', // 'smart' | 'subfolder' | 'here'
     toSubfolder: true,
     overwrite: false,
     errorMsg: null,
   };
   if (state.compactMode) {
-    applyCompactMode(true, 510, 420);
+    applyCompactMode(true, 510, 465);
   }
   renderModal();
   setTimeout(() => {
@@ -1183,10 +1424,14 @@ export function openPackToModal(paths, defaultDir, defaultName) {
     destDir: defaultDir || '',
     fileName: defaultName || 'archive',
     format: 'balanced', // 'balanced' | 'fast' | 'extreme' | 'zip' | '7z' | 'targz'
+    enableEncrypt: false,
+    zipEncMode: 'zipcrypto', // 'zipcrypto' | 'aes256'
+    password: '',
+    passwordConfirm: '',
     errorMsg: null,
   };
   if (state.compactMode) {
-    applyCompactMode(true, 530, 480);
+    applyCompactMode(true, 530, 520);
   }
   renderModal();
   setTimeout(() => {

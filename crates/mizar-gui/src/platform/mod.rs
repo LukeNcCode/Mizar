@@ -13,8 +13,10 @@
 use std::path::{Path, PathBuf};
 
 use tauri::WebviewWindow;
+use zeroize::Zeroizing;
 
 use crate::i18n_backend::UiLang;
+use crate::window_state::ShellMenuPrefs;
 
 #[cfg(windows)]
 mod windows;
@@ -37,6 +39,7 @@ pub struct PlatformCapabilities {
     pub supports_shell_integration: bool,
     pub supports_virtual_mount: bool,
     pub supports_drag_out: bool,
+    pub supports_secret_storage: bool,
 }
 
 impl PlatformCapabilities {
@@ -49,6 +52,7 @@ impl PlatformCapabilities {
             supports_shell_integration: false,
             supports_virtual_mount: false,
             supports_drag_out: false,
+            supports_secret_storage: false,
         }
     }
 
@@ -67,6 +71,12 @@ impl PlatformCapabilities {
     #[allow(dead_code)]
     pub const fn with_drag_out(mut self, enabled: bool) -> Self {
         self.supports_drag_out = enabled;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub const fn with_secret_storage(mut self, enabled: bool) -> Self {
+        self.supports_secret_storage = enabled;
         self
     }
 }
@@ -89,6 +99,15 @@ pub trait PlatformIntegration {
     fn is_process_alive(&self, pid: u32) -> bool;
 
     fn apply_titlebar_theme(&self, _window: &WebviewWindow, _dark: bool) {}
+    fn system_prefers_dark(&self) -> bool {
+        false
+    }
+    fn protect_secret_bytes(&self, _plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Err("Secure OS password storage is not implemented on this platform".to_string())
+    }
+    fn unprotect_secret_bytes(&self, _blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        Err("Secure OS password storage is not implemented on this platform".to_string())
+    }
     fn apply_mark_of_the_web(&self, _path: &Path) {}
     fn schedule_delete_on_reboot(&self, _path: &Path) {}
 
@@ -96,7 +115,12 @@ pub trait PlatformIntegration {
         false
     }
 
-    fn toggle_shell_integration(&self, lang: UiLang) -> Result<ShellToggleOutcome, String> {
+    fn apply_shell_integration(
+        &self,
+        _enabled: bool,
+        _prefs: &ShellMenuPrefs,
+        lang: UiLang,
+    ) -> Result<ShellToggleOutcome, String> {
         Err(lang
             .tr(
                 "当前平台暂未适配系统集成",
@@ -105,6 +129,15 @@ pub trait PlatformIntegration {
                 "このプラットフォームではシェル統合が未実装です",
             )
             .to_string())
+    }
+
+    fn toggle_shell_integration(
+        &self,
+        prefs: &ShellMenuPrefs,
+        lang: UiLang,
+    ) -> Result<ShellToggleOutcome, String> {
+        let next = !self.is_shell_integration_enabled();
+        self.apply_shell_integration(next, prefs, lang)
     }
 
     fn start_native_file_drag(
@@ -130,6 +163,18 @@ pub fn apply_titlebar_theme(window: &WebviewWindow, dark: bool) {
     CURRENT.apply_titlebar_theme(window, dark)
 }
 
+pub fn system_prefers_dark() -> bool {
+    CURRENT.system_prefers_dark()
+}
+
+pub fn protect_secret_bytes(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    CURRENT.protect_secret_bytes(plaintext)
+}
+
+pub fn unprotect_secret_bytes(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    CURRENT.unprotect_secret_bytes(blob)
+}
+
 pub fn apply_mark_of_the_web(path: &Path) {
     CURRENT.apply_mark_of_the_web(path)
 }
@@ -150,8 +195,19 @@ pub fn is_shell_integration_enabled() -> bool {
     CURRENT.is_shell_integration_enabled()
 }
 
-pub fn toggle_shell_integration(lang: UiLang) -> Result<ShellToggleOutcome, String> {
-    CURRENT.toggle_shell_integration(lang)
+pub fn apply_shell_integration(
+    enabled: bool,
+    prefs: &ShellMenuPrefs,
+    lang: UiLang,
+) -> Result<ShellToggleOutcome, String> {
+    CURRENT.apply_shell_integration(enabled, prefs, lang)
+}
+
+pub fn toggle_shell_integration(
+    prefs: &ShellMenuPrefs,
+    lang: UiLang,
+) -> Result<ShellToggleOutcome, String> {
+    CURRENT.toggle_shell_integration(prefs, lang)
 }
 
 pub fn start_native_file_drag(parent_dir: &Path, child_paths: &[PathBuf]) -> Result<bool, String> {

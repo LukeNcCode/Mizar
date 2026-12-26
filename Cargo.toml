@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 license = "LGPL-3.0-or-later"
 authors = ["Mizar Contributors"]
@@ -47,6 +47,9 @@ tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }
 windows = "0.58"
 windows-core = "0.58"
+aes = { version = "0.8", features = ["zeroize"] }
+cbc = { version = "0.1", features = ["zeroize"] }
+sha2 = "0.10"
 zip = { version = "2.2", default-features = false, features = ["deflate", "bzip2", "zstd", "aes-crypto"] }
 tar = "0.4"
 flate2 = "1.0"

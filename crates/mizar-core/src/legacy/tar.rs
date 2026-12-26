@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufWriter, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression as GzCompression;
+use liblzma::bufread::XzDecoder;
 use mizar_chunk::is_incompressible_extension;
 use mizar_format::path_safety::{
     normalize_archive_path, safe_join_extract_path, verify_no_symlink_escape,
@@ -17,11 +19,47 @@ use crate::{
 };
 
 use super::{
-    check_legacy_ratio, effective_legacy_max_bytes, guess_text_by_ext, map_stream_io_err,
-    matches_selected_filter, read_bounded_vec, sniff_file_signature, LegacyFileEntry,
+    check_extract_path_collision, check_legacy_ratio, effective_legacy_max_bytes,
+    guess_text_by_ext, map_stream_io_err, matches_selected_filter, read_bounded_vec,
+    sniff_file_signature, CountingLimitReader, LegacyFileEntry, SafeExtractFile,
 };
 
-pub(super) fn open_targz_decoder(path: &Path) -> Result<GzDecoder<File>, MizarError> {
+/// Maximum RAM allowed for a single XZ stream decoder (128 MiB, matching Mizar's own LZMA2 decoder).
+const MAX_XZ_DECODER_MEM: u64 = 128 * 1024 * 1024;
+
+fn map_tar_err(ctx: &str, e: io::Error) -> MizarError {
+    let msg = e.to_string();
+    if msg.contains("exceeded safety limit") {
+        return MizarError::ZipBombDetected(msg);
+    }
+    if e.kind() == io::ErrorKind::Other {
+        return MizarError::InvalidArchive(format!("{ctx}: {msg}"));
+    }
+    map_stream_io_err(ctx, e)
+}
+
+/// Strips harmless leading `./` prefix commonly emitted by `tar -czf archive.tar.gz .` while
+/// strictly preserving absolute-path and `..` rejection inside `normalize_archive_path`.
+fn normalize_tar_path(raw: &str) -> Result<String, mizar_format::path_safety::PathSafetyError> {
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return normalize_archive_path(raw);
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return normalize_archive_path(raw);
+    }
+    let mut s = raw;
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix(".\\")) {
+        s = rest;
+    }
+    normalize_archive_path(s)
+}
+
+fn is_tar_regular_file(et: tar::EntryType) -> bool {
+    et.is_file() || et.is_contiguous() || et.is_gnu_sparse()
+}
+
+pub(super) fn open_targz_decoder(path: &Path) -> Result<MultiGzDecoder<File>, MizarError> {
     let sig = sniff_file_signature(path);
     if sig != Some("GZIP (.gz)") {
         let hint = match sig {
@@ -32,7 +70,43 @@ pub(super) fn open_targz_decoder(path: &Path) -> Result<GzDecoder<File>, MizarEr
             "TAR.GZ parse failed: {hint}"
         )));
     }
-    Ok(GzDecoder::new(File::open(path)?))
+    Ok(MultiGzDecoder::new(File::open(path)?))
+}
+
+pub(super) fn open_tarxz_decoder(path: &Path) -> Result<XzDecoder<BufReader<File>>, MizarError> {
+    let sig = sniff_file_signature(path);
+    if sig != Some("XZ (.xz)") {
+        let hint = match sig {
+            Some(actual) => format!("file header is {actual}, not XZ (.tar.xz)"),
+            None => "missing XZ header (file may be corrupted or not a .tar.xz archive)".into(),
+        };
+        return Err(MizarError::InvalidArchive(format!(
+            "TAR.XZ parse failed: {hint}"
+        )));
+    }
+    let stream = liblzma::stream::Stream::new_stream_decoder(
+        MAX_XZ_DECODER_MEM,
+        liblzma::stream::CONCATENATED,
+    )
+    .map_err(|e| MizarError::InvalidArchive(format!("TAR.XZ decoder init failed: {e}")))?;
+    Ok(XzDecoder::new_stream(BufReader::new(File::open(path)?), stream))
+}
+
+pub(super) fn open_tarzst_decoder(
+    path: &Path,
+) -> Result<zstd::stream::read::Decoder<'static, BufReader<File>>, MizarError> {
+    let sig = sniff_file_signature(path);
+    if sig != Some("Zstandard (.zst)") {
+        let hint = match sig {
+            Some(actual) => format!("file header is {actual}, not Zstandard (.tar.zst)"),
+            None => "missing Zstd header (file may be corrupted or not a .tar.zst archive)".into(),
+        };
+        return Err(MizarError::InvalidArchive(format!(
+            "TAR.ZST parse failed: {hint}"
+        )));
+    }
+    zstd::stream::read::Decoder::new(File::open(path)?)
+        .map_err(|e| map_stream_io_err("TAR.ZST init failed", e))
 }
 
 
@@ -68,6 +142,8 @@ pub(super) fn write_tar(
         }
     }
     tb.finish()?;
+    let mut writer = tb.into_inner()?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -80,7 +156,7 @@ pub(super) fn write_targz(
 ) -> Result<(), MizarError> {
     let file_count = items.len();
     let mut done_bytes = 0u64;
-    let f = BufWriter::with_capacity(2 * 1024 * 1024, File::create(&tmp_path)?);
+    let f = BufWriter::with_capacity(2 * 1024 * 1024, File::create(tmp_path)?);
     let gz = GzEncoder::new(f, GzCompression::default());
     let mut tb = tar::Builder::new(gz);
     for (idx, (disk_path, arc_path, sz)) in items.iter().enumerate() {
@@ -103,36 +179,65 @@ pub(super) fn write_targz(
         }
     }
     let gz = tb.into_inner()?;
-    gz.finish()?;
+    let mut writer = gz.finish()?;
+    writer.flush()?;
     Ok(())
 }
 
-pub(super) fn list_tar<R: Read>(reader: R) -> Result<Vec<LegacyFileEntry>, MizarError> {
-    let mut ar = tar::Archive::new(reader);
+pub(super) fn list_tar<R: Read>(
+    reader: R,
+    stream_label: Option<&'static str>,
+    scan_cap: u64,
+) -> Result<Vec<LegacyFileEntry>, MizarError> {
+    let is_stream = stream_label.is_some();
+    let bounded = CountingLimitReader::new(reader, scan_cap.saturating_add(16 * 1024 * 1024));
+    let mut ar = tar::Archive::new(bounded);
     let mut entries = Vec::new();
-    for entry_res in ar.entries().map_err(|e| map_stream_io_err("TAR parse failed", e))? {
-        let entry = entry_res.map_err(|e| map_stream_io_err("TAR parse failed", e))?;
-        if !entry.header().entry_type().is_file() {
+    for entry_res in ar.entries().map_err(|e| map_tar_err("TAR parse failed", e))? {
+        let entry = entry_res.map_err(|e| map_tar_err("TAR parse failed", e))?;
+        if !is_tar_regular_file(entry.header().entry_type()) {
             continue;
         }
         let path_str = entry
             .path()
-            .map_err(|e| map_stream_io_err("TAR entry path error", e))?
+            .map_err(|e| map_tar_err("TAR entry path error", e))?
             .to_string_lossy()
             .into_owned();
-        if let Ok(norm) = normalize_archive_path(&path_str) {
-            let size = entry
-                .header()
-                .size()
-                .map_err(|e| map_stream_io_err("TAR header size error", e))?;
+        if let Ok(norm) = normalize_tar_path(&path_str) {
+            let size = entry.size();
             let mtime = entry.header().mtime().unwrap_or(0) as i64;
             let is_text = !is_incompressible_extension(&norm) && guess_text_by_ext(&norm);
+            let mut extra_parts = vec![stream_label.unwrap_or("TAR").to_string()];
+            if let Ok(mode) = entry.header().mode() {
+                let perm = mode & 0o7777;
+                if perm != 0 {
+                    extra_parts.push(format!("{perm:04o}"));
+                }
+            }
+            if let Ok(Some(uname)) = entry.header().username() {
+                if !uname.is_empty() {
+                    let gname = entry.header().groupname().ok().flatten().unwrap_or("");
+                    if !gname.is_empty() {
+                        extra_parts.push(format!("{uname}:{gname}"));
+                    } else {
+                        extra_parts.push(uname.to_string());
+                    }
+                }
+            }
             entries.push(LegacyFileEntry {
                 path: norm,
                 size,
-                compressed_size: size,
+                compressed_size: if is_stream { None } else { Some(size) },
+                compressed_is_solid: is_stream,
                 mtime,
+                mtime_local: None,
+                crc32: None,
+                checksum_hex: None,
+                checksum_algo: None,
+                comment: None,
+                extra_info: Some(extra_parts.join(" · ")),
                 is_text,
+                is_encrypted: false,
             });
         }
     }
@@ -145,29 +250,42 @@ pub(super) fn read_tar_file<R: Read>(
     target: &str,
     max_bytes: u64,
     allow_truncate: bool,
+    scan_cap: u64,
 ) -> Result<(Vec<u8>, u64), MizarError> {
-    let mut ar = tar::Archive::new(reader);
-    for entry_res in ar.entries()? {
-        let mut entry = entry_res?;
-        if !entry.header().entry_type().is_file() {
+    let bounded = CountingLimitReader::new(reader, scan_cap.saturating_add(16 * 1024 * 1024));
+    let mut ar = tar::Archive::new(bounded);
+    for entry_res in ar.entries().map_err(|e| map_tar_err("TAR parse failed", e))? {
+        let mut entry = entry_res.map_err(|e| map_tar_err("TAR parse failed", e))?;
+        if !is_tar_regular_file(entry.header().entry_type()) {
             continue;
         }
-        let path_str = entry.path()?.to_string_lossy().into_owned();
-        if let Ok(norm) = normalize_archive_path(&path_str) {
+        let path_str = entry
+            .path()
+            .map_err(|e| map_tar_err("TAR entry path error", e))?
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(norm) = normalize_tar_path(&path_str) {
             if norm == target {
-                let declared = entry.header().size().unwrap_or(0);
+                let declared = entry.size();
                 let buf = if allow_truncate {
                     let mut out =
                         Vec::with_capacity(declared.min(max_bytes).min(1024 * 1024) as usize);
-                    (&mut entry).take(max_bytes).read_to_end(&mut out)?;
+                    (&mut entry)
+                        .take(max_bytes)
+                        .read_to_end(&mut out)
+                        .map_err(|e| map_tar_err("TAR stream error", e))?;
                     out
                 } else {
-                    read_bounded_vec(
+                    match read_bounded_vec(
                         &mut entry,
                         max_bytes,
                         declared.min(64 * 1024 * 1024) as usize,
                         "legacy tar entry",
-                    )?
+                    ) {
+                        Ok(b) => b,
+                        Err(MizarError::Io(io_e)) => return Err(map_tar_err("TAR stream error", io_e)),
+                        Err(e) => return Err(e),
+                    }
                 };
                 let total = declared.max(buf.len() as u64);
                 return Ok((buf, total));
@@ -189,41 +307,40 @@ pub(super) fn extract_tar<R: Read>(
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), MizarError> {
     let effective_cap = effective_legacy_max_bytes(archive_file_size, opts);
-    let mut ar = tar::Archive::new(reader);
-    for entry_res in ar.entries().map_err(|e| map_stream_io_err("TAR parse failed", e))? {
-        let mut entry = entry_res.map_err(|e| map_stream_io_err("TAR parse failed", e))?;
-        if !entry.header().entry_type().is_file() {
+    // Cap total decompressed stream bytes (including skipped non-file / filtered / PAX entries!)
+    let stream_cap = effective_cap.saturating_add(16 * 1024 * 1024);
+    let mut ar = tar::Archive::new(CountingLimitReader::new(reader, stream_cap));
+    let mut seen_paths = HashSet::new();
+    for entry_res in ar.entries().map_err(|e| map_tar_err("TAR parse failed", e))? {
+        let mut entry = entry_res.map_err(|e| map_tar_err("TAR parse failed", e))?;
+        if !is_tar_regular_file(entry.header().entry_type()) {
             continue;
         }
         let path_str = entry
             .path()
-            .map_err(|e| map_stream_io_err("TAR entry path error", e))?
+            .map_err(|e| map_tar_err("TAR entry path error", e))?
             .to_string_lossy()
             .into_owned();
-        let norm = normalize_archive_path(&path_str).map_err(FormatError::from)?;
+        let norm = normalize_tar_path(&path_str).map_err(FormatError::from)?;
         if !matches_selected_filter(&norm, selected_filter) {
             continue;
         }
+        check_extract_path_collision(&mut seen_paths, &norm)?;
         let out_path = safe_join_extract_path(dest_dir, &norm).map_err(FormatError::from)?;
         verify_no_symlink_escape(dest_dir, &out_path).map_err(FormatError::from)?;
-        if !opts.overwrite && out_path.exists() {
-            return Err(MizarError::FileAlreadyExists(out_path.display().to_string()));
-        }
         if let Some(p) = out_path.parent() {
             rollback.create_dir_all(p)?;
         }
-        rollback.track_file_if_new(&out_path);
+        let mut safe_f = SafeExtractFile::open(&out_path, opts.overwrite, rollback)?;
         let rem = effective_cap.saturating_sub(*bytes_extracted);
-        let mut out_f = File::create(&out_path)?;
         let mut limited = (&mut entry).take(rem.saturating_add(1));
-        let copied = match io::copy(&mut limited, &mut out_f) {
+        let copied = match io::copy(&mut limited, safe_f.writer()) {
             Ok(n) => n,
             Err(e) => {
-                drop(out_f);
-                return Err(map_stream_io_err("TAR stream error", e));
+                drop(safe_f);
+                return Err(map_tar_err("TAR stream error", e));
             }
         };
-        drop(out_f);
         *bytes_extracted = bytes_extracted.saturating_add(copied);
         if *bytes_extracted > opts.max_total_bytes {
             return Err(MizarError::ZipBombDetected("tar extracted size exceeded cap".into()));
@@ -235,6 +352,7 @@ pub(super) fn extract_tar<R: Read>(
                 *bytes_extracted
             )));
         }
+        safe_f.commit()?;
         *files_extracted += 1;
         if let Some(cb) = progress {
             cb(ProgressEvent {
@@ -259,17 +377,23 @@ pub(super) fn collect_tar_virtual<R: Read>(
     guard_opts: &ExtractOptions,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<bool, MizarError> {
-    let mut ar = tar::Archive::new(reader);
-    for entry_res in ar.entries()? {
-        let mut entry = entry_res?;
-        if !entry.header().entry_type().is_file() {
+    let stream_cap = effective_legacy_max_bytes(archive_file_size, guard_opts)
+        .min(ram_limit.saturating_add(64 * 1024 * 1024));
+    let mut ar = tar::Archive::new(CountingLimitReader::new(reader, stream_cap));
+    for entry_res in ar.entries().map_err(|e| map_tar_err("TAR parse failed", e))? {
+        let mut entry = entry_res.map_err(|e| map_tar_err("TAR parse failed", e))?;
+        if !is_tar_regular_file(entry.header().entry_type()) {
             continue;
         }
-        let path_str = entry.path()?.to_string_lossy().into_owned();
-        let norm = normalize_archive_path(&path_str).map_err(FormatError::from)?;
+        let path_str = entry
+            .path()
+            .map_err(|e| map_tar_err("TAR entry path error", e))?
+            .to_string_lossy()
+            .into_owned();
+        let norm = normalize_tar_path(&path_str).map_err(FormatError::from)?;
         let mtime = entry.header().mtime().unwrap_or(0) as i64;
         let rem = ram_limit.saturating_sub(*read_total);
-        let hint = entry.header().size().unwrap_or(0).min(64 * 1024 * 1024) as usize;
+        let hint = entry.size().min(64 * 1024 * 1024) as usize;
         let data = match read_bounded_vec(&mut entry, rem, hint, "tar conversion entry") {
             Ok(d) => d,
             Err(MizarError::ZipBombDetected(_)) => {
@@ -280,6 +404,7 @@ pub(super) fn collect_tar_virtual<R: Read>(
                 )?;
                 return Ok(true);
             }
+            Err(MizarError::Io(io_e)) => return Err(map_tar_err("TAR stream error", io_e)),
             Err(e) => return Err(e),
         };
         *read_total = read_total.saturating_add(data.len() as u64);

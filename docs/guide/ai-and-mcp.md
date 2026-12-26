@@ -88,7 +88,9 @@ mizar extract https://nas.example.com/data.mzb -s docs/contract.pdf -d ./out --j
 | `archive_history` | 只读 | 列出 Mizar 压缩包全部历史快照版本 |
 | `archive_diff` | 只读 | 对比两个历史快照的新增 / 修改 / 删除文件清单 |
 | `archive_verify` | 只读 | 逐块校验 AEAD 认证标签与文件完整性哈希 |
-| `archive_extract` | 按需开启 | 仅在启动时指定 `--allow-extract` 及 `--extract-root`（或 `--root`）沙箱目录时才启用 |
+| `archive_extract` | 按需开启 | 仅在指定 `--allow-extract` 及 `--extract-root`（或 `--root`）沙箱目录时启用（支持 `smart` 智能解压） |
+| `archive_pack` | 按需开启 | 仅在同时指定 `--allow-write`、`--root`（输入目录沙箱）与 `--write-root`（或复用 `--root`）时启用，支持打包 `.mzf/.mzb/.mzx/.zip/.7z/.tar/.tar.gz`（含加密） |
+| `archive_convert` | 按需开启 | 仅在指定 `--allow-write` 及 `--write-root`（或 `--root`）时启用，支持双向格式转换与保留原密码 |
 
 ### 客户端配置示例
 
@@ -173,6 +175,8 @@ mizar extract https://nas.example.com/data.mzb -s docs/contract.pdf -d ./out --j
 | `--allow-remote` | 允许访问任意远程 `http(s)://` 归档（默认关闭防 SSRF；若 `--archive` 为 URL 则仅放行该 URL） |
 | `--allow-extract` | 显式启用 `archive_extract` 工具（必须配合 `--extract-root` 或 `--root`） |
 | `--extract-root <DIR>` | 限制 `archive_extract` 的目标输出目录沙箱（可重复） |
+| `--allow-write` | 显式启用 `archive_pack` 与 `archive_convert` 工具（必须配合 `--write-root` 或 `--root`） |
+| `--write-root <DIR>` | 限制 `archive_pack` / `archive_convert` 的输出目录沙箱（可重复） |
 | `--max-sessions <N>` | 内存 LRU 会话缓存上限（默认 `8`，范围 `1..=32`） |
 | `-p, --password <PW>` | 默认归档密码或 MultiScope 子钥匙（强烈推荐改用 `MIZAR_PASSWORD` 环境变量） |
 | `--http-user / --http-pass / --http-token / --proxy` | 远程归档鉴权与代理参数（支持 `MIZAR_HTTP_PASS` / `MIZAR_HTTP_TOKEN`） |

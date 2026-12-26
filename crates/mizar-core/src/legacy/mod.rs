@@ -5,7 +5,9 @@ mod tar;
 #[cfg(test)]
 mod tests;
 mod zip;
+mod zipcrypto_writer;
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,123 @@ use crate::{
 };
 
 pub use convert::convert_legacy_to_mizar_with_progress;
+
+/// Wraps a streaming decompressor and aborts immediately if total decompressed bytes exceed `max_bytes`.
+/// Prevents Zip-Bomb bypasses via skipped non-file TAR entries or oversized PAX/GNU metadata headers.
+pub(super) struct CountingLimitReader<R> {
+    inner: R,
+    read_bytes: u64,
+    max_bytes: u64,
+}
+
+impl<R> CountingLimitReader<R> {
+    pub(super) fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for CountingLimitReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed stream exceeded safety limit ({} bytes)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Checks whether `norm` collides with an already-extracted path (case-insensitively on Windows/macOS).
+pub(super) fn check_extract_path_collision(
+    seen: &mut HashSet<String>,
+    norm: &str,
+) -> Result<(), MizarError> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let key = norm.to_ascii_lowercase();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let key = norm.to_string();
+    if !seen.insert(key) {
+        return Err(MizarError::InvalidArchive(format!(
+            "duplicate or case-colliding archive entry path: {norm}"
+        )));
+    }
+    Ok(())
+}
+
+/// Helper to safely write an extracted file without corrupting a pre-existing file if streaming aborts.
+/// When `overwrite && out_path.exists()`, writes to a unique sibling temp file and atomically replaces
+/// `out_path` only on `commit()`. Otherwise writes directly to `out_path` (tracked by `rollback`).
+pub(super) struct SafeExtractFile {
+    target: PathBuf,
+    temp_path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl SafeExtractFile {
+    pub(super) fn open(
+        out_path: &Path,
+        overwrite: bool,
+        rollback: &ExtractRollbackGuard,
+    ) -> Result<Self, MizarError> {
+        if out_path.exists() {
+            if !overwrite {
+                return Err(MizarError::FileAlreadyExists(out_path.display().to_string()));
+            }
+            let salt = mizar_crypto::generate_salt();
+            let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+            let mut tmp_os = out_path.as_os_str().to_os_string();
+            tmp_os.push(format!(".mizar_ext_{}_{:016x}", std::process::id(), nonce));
+            let tmp_path = PathBuf::from(tmp_os);
+            let f = File::create(&tmp_path)?;
+            Ok(Self {
+                target: out_path.to_path_buf(),
+                temp_path: Some(tmp_path),
+                file: Some(f),
+            })
+        } else {
+            rollback.track_file_if_new(out_path);
+            let f = File::create(out_path)?;
+            Ok(Self {
+                target: out_path.to_path_buf(),
+                temp_path: None,
+                file: Some(f),
+            })
+        }
+    }
+
+    pub(super) fn writer(&mut self) -> &mut File {
+        self.file.as_mut().expect("SafeExtractFile already finalized")
+    }
+
+    pub(super) fn commit(mut self) -> Result<(), MizarError> {
+        if let Some(f) = self.file.take() {
+            drop(f);
+        }
+        if let Some(tmp) = self.temp_path.take() {
+            crate::atomic_replace_file(&tmp, &self.target)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SafeExtractFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if let Some(tmp) = self.temp_path.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
 
 /// Hard upper bound (512 MiB) when reading a single legacy entry directly into RAM.
 pub(super) const MAX_SINGLE_LEGACY_READ_BYTES: u64 = 512 * 1024 * 1024;
@@ -127,6 +246,8 @@ pub enum LegacyFormat {
     Zip,
     Tar,
     TarGz,
+    TarXz,
+    TarZst,
     SevenZ,
     Rar,
 }
@@ -137,6 +258,8 @@ impl LegacyFormat {
             Self::Zip => "ZIP",
             Self::Tar => "TAR",
             Self::TarGz => "TAR.GZ",
+            Self::TarXz => "TAR.XZ",
+            Self::TarZst => "TAR.ZST",
             Self::SevenZ => "7-Zip",
             Self::Rar => "RAR",
         }
@@ -147,6 +270,8 @@ impl LegacyFormat {
             Self::Zip => "zip",
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
+            Self::TarXz => "tar.xz",
+            Self::TarZst => "tar.zst",
             Self::SevenZ => "7z",
             Self::Rar => "rar",
         }
@@ -158,10 +283,47 @@ impl LegacyFormat {
             "7z" | "7zip" | "sevenz" => Some(Self::SevenZ),
             "tar" => Some(Self::Tar),
             "targz" | "tar.gz" | "tgz" => Some(Self::TarGz),
+            "tarxz" | "tar.xz" | "txz" => Some(Self::TarXz),
+            "tarzst" | "tar.zst" | "tzst" => Some(Self::TarZst),
             "rar" => Some(Self::Rar),
             _ => None,
         }
     }
+}
+
+/// ZIP-compatible archive and package container extensions supported for preview, extraction, and conversion.
+pub const ZIP_CONTAINER_EXTENSIONS: &[&str] = &[
+    ".zip", ".apk", ".apks", ".aab", ".jar", ".war", ".ear", ".ipa", ".xpi", ".epub", ".cbz",
+    ".whl", ".nupkg", ".vsix", ".crx",
+];
+
+/// Returns a human-friendly container label for display (e.g. `"APK"` for `.apk`, `"JAR"` for `.jar`,
+/// `"CBR"` for `.cbr`, or `fmt.display_name()` for standard archive extensions).
+pub fn detect_legacy_display_name(path: &Path, fmt: LegacyFormat) -> String {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let low = ext.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "apk"
+                | "apks"
+                | "aab"
+                | "jar"
+                | "war"
+                | "ear"
+                | "ipa"
+                | "xpi"
+                | "epub"
+                | "cbz"
+                | "cbr"
+                | "whl"
+                | "nupkg"
+                | "vsix"
+                | "crx"
+        ) {
+            return low.to_ascii_uppercase();
+        }
+    }
+    fmt.display_name().to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +336,27 @@ pub struct LegacyPackStats {
     pub elapsed_ms: u128,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZipEncryptionMode {
+    /// Traditional PKWARE ZipCrypto — compatible with built-in Windows File Explorer,
+    /// macOS Archive Utility, 7-Zip, Bandizip, WinRAR, and Mizar (weaker legacy cipher).
+    #[default]
+    ZipCrypto,
+    /// WinZip AES-256 — strong modern encryption supported by Mizar, 7-Zip, Bandizip,
+    /// and WinRAR (not supported by built-in Windows File Explorer).
+    Aes256,
+}
+
+impl ZipEncryptionMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zipcrypto" | "legacy" | "traditional" | "compat" => Some(Self::ZipCrypto),
+            "aes256" | "aes-256" | "aes" => Some(Self::Aes256),
+            _ => None,
+        }
+    }
+}
+
 /// Packs one or more files or directories into a traditional `.zip`, `.7z`, `.tar.gz`, or `.tar` archive
 /// using atomic temporary-file write + rename and real-time progress reporting.
 pub fn pack_legacy_with_progress(
@@ -182,11 +365,19 @@ pub fn pack_legacy_with_progress(
     fmt: LegacyFormat,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<LegacyPackStats, MizarError> {
-    pack_legacy_with_password_and_progress(inputs, output, fmt, None, progress)
+    pack_legacy_with_options_and_progress(
+        inputs,
+        output,
+        fmt,
+        None,
+        ZipEncryptionMode::default(),
+        progress,
+    )
 }
 
 /// Packs one or more files or directories into a `.zip`, `.7z`, `.tar.gz`, or `.tar` archive,
-/// optionally applying standard AES-256 password encryption (supported for `.zip` and `.7z`).
+/// optionally applying password encryption (defaulting to Windows-Explorer-compatible ZipCrypto
+/// for `.zip`, and AES-256 for `.7z`).
 pub fn pack_legacy_with_password_and_progress(
     inputs: &[PathBuf],
     output: &Path,
@@ -194,11 +385,33 @@ pub fn pack_legacy_with_password_and_progress(
     password: Option<&str>,
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<LegacyPackStats, MizarError> {
+    pack_legacy_with_options_and_progress(
+        inputs,
+        output,
+        fmt,
+        password,
+        ZipEncryptionMode::default(),
+        progress,
+    )
+}
+
+/// Packs one or more files or directories into a `.zip`, `.7z`, `.tar.gz`, or `.tar` archive,
+/// allowing callers to choose `ZipEncryptionMode::ZipCrypto` (Windows File Explorer compatible)
+/// or `ZipEncryptionMode::Aes256` (strong WinZip AES-256) when encrypting `.zip` archives.
+pub fn pack_legacy_with_options_and_progress(
+    inputs: &[PathBuf],
+    output: &Path,
+    fmt: LegacyFormat,
+    password: Option<&str>,
+    zip_encryption: ZipEncryptionMode,
+    progress: Option<ProgressCallback<'_>>,
+) -> Result<LegacyPackStats, MizarError> {
     let pw_opt = password.filter(|s| !s.is_empty());
-    if fmt == LegacyFormat::Rar {
-        return Err(MizarError::InvalidInput(
-            "RAR creation is not supported (read/extract only)".into(),
-        ));
+    if matches!(fmt, LegacyFormat::Rar | LegacyFormat::TarXz | LegacyFormat::TarZst) {
+        return Err(MizarError::InvalidInput(format!(
+            "{} creation is not supported (read/extract/convert only)",
+            fmt.display_name()
+        )));
     }
     if pw_opt.is_some() && matches!(fmt, LegacyFormat::Tar | LegacyFormat::TarGz) {
         return Err(MizarError::InvalidInput(
@@ -210,8 +423,9 @@ pub fn pack_legacy_with_password_and_progress(
     }
     let start = Instant::now();
 
-    // 1. Collect source files matching Mizar's archive path rules
+    // 1. Collect source files matching Mizar's archive path rules (with duplicate-path detection & UTF-8 check)
     let mut items: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     let single_input = inputs.len() == 1;
     for inp in inputs {
         if !inp.exists() {
@@ -224,15 +438,24 @@ pub fn pack_legacy_with_password_and_progress(
             let name = inp
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| MizarError::InvalidInput("无效文件名".into()))?;
+                .ok_or_else(|| MizarError::InvalidInput("无效文件名（非有效 UTF-8）".into()))?;
             let norm = normalize_archive_path(name).map_err(FormatError::from)?;
+            if !seen_paths.insert(norm.clone()) {
+                return Err(MizarError::InvalidInput(format!(
+                    "存在重复的归档文件路径：{norm}"
+                )));
+            }
             let sz = fs::metadata(inp)?.len();
             items.push((inp.clone(), norm, sz));
         } else if inp.is_dir() {
             let root_prefix = if single_input {
                 None
             } else {
-                inp.file_name().and_then(|n| n.to_str()).map(ToString::to_string)
+                let name = inp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| MizarError::InvalidInput("无效目录名（非有效 UTF-8）".into()))?;
+                Some(name.to_string())
             };
             for ent in WalkDir::new(inp).follow_links(false) {
                 let ent = ent.map_err(|e| MizarError::Io(io::Error::other(e)))?;
@@ -243,12 +466,25 @@ pub fn pack_legacy_with_password_and_progress(
                     .path()
                     .strip_prefix(inp)
                     .map_err(|e| MizarError::InvalidInput(e.to_string()))?;
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let rel_utf8 = rel
+                    .to_str()
+                    .ok_or_else(|| {
+                        MizarError::InvalidInput(format!(
+                            "路径包含非 UTF-8 字符：{}",
+                            ent.path().display()
+                        ))
+                    })?;
+                let rel_str = rel_utf8.replace('\\', "/");
                 let combined = match &root_prefix {
                     Some(p) => format!("{p}/{rel_str}"),
                     None => rel_str,
                 };
                 let norm = normalize_archive_path(&combined).map_err(FormatError::from)?;
+                if !seen_paths.insert(norm.clone()) {
+                    return Err(MizarError::InvalidInput(format!(
+                        "存在重复的归档文件路径：{norm}"
+                    )));
+                }
                 let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
                 items.push((ent.path().to_path_buf(), norm, sz));
             }
@@ -263,34 +499,46 @@ pub fn pack_legacy_with_password_and_progress(
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp_path = output.with_extension(format!(
-        "{}.mizar_tmp_{}",
-        fmt.extension(),
-        std::process::id()
-    ));
+    let salt = mizar_crypto::generate_salt();
+    let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+    let mut tmp_os = output.as_os_str().to_os_string();
+    tmp_os.push(format!(".mizar_tmp_{}_{:016x}", std::process::id(), nonce));
+    let tmp_path = PathBuf::from(tmp_os);
+    struct TempFileGuard(Option<PathBuf>);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
     let phase_name = format!("压缩为传统 {}", fmt.display_name());
 
-    let write_res: Result<(), MizarError> = (|| {
-        match fmt {
-            LegacyFormat::Zip => {
-                zip::write_zip(&items, &tmp_path, total_raw, pw_opt, &phase_name, progress)?;
-            }
-            LegacyFormat::Tar => {
-                tar::write_tar(&items, &tmp_path, total_raw, &phase_name, progress)?;
-            }
-            LegacyFormat::TarGz => {
-                tar::write_targz(&items, &tmp_path, total_raw, &phase_name, progress)?;
-            }
-            LegacyFormat::SevenZ => {
-                sevenz::write_7z(&items, &tmp_path, total_raw, pw_opt, &phase_name, progress)?;
-            }
-            LegacyFormat::Rar => unreachable!("RAR creation rejected above"),
+    match fmt {
+        LegacyFormat::Zip => {
+            zip::write_zip(
+                &items,
+                &tmp_path,
+                total_raw,
+                pw_opt,
+                zip_encryption,
+                &phase_name,
+                progress,
+            )?;
         }
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+        LegacyFormat::Tar => {
+            tar::write_tar(&items, &tmp_path, total_raw, &phase_name, progress)?;
+        }
+        LegacyFormat::TarGz => {
+            tar::write_targz(&items, &tmp_path, total_raw, &phase_name, progress)?;
+        }
+        LegacyFormat::SevenZ => {
+            sevenz::write_7z(&items, &tmp_path, total_raw, pw_opt, &phase_name, progress)?;
+        }
+        LegacyFormat::Rar | LegacyFormat::TarXz | LegacyFormat::TarZst => {
+            unreachable!("unsupported pack format rejected above")
+        }
     }
 
     if output.exists() {
@@ -298,6 +546,7 @@ pub fn pack_legacy_with_password_and_progress(
     } else {
         crate::atomic_rename_new_file(&tmp_path, output)?;
     }
+    tmp_guard.0 = None;
     let archive_bytes = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
 
     if let Some(cb) = progress {
@@ -324,12 +573,60 @@ pub fn pack_legacy_with_password_and_progress(
 pub struct LegacyFileEntry {
     pub path: String,
     pub size: u64,
-    pub compressed_size: u64,
+    pub compressed_size: Option<u64>,
+    pub compressed_is_solid: bool,
     pub mtime: i64,
+    pub mtime_local: Option<String>,
+    pub crc32: Option<u32>,
+    pub checksum_hex: Option<String>,
+    pub checksum_algo: Option<&'static str>,
+    pub comment: Option<String>,
+    pub extra_info: Option<String>,
     pub is_text: bool,
+    pub is_encrypted: bool,
 }
 
-/// Detects whether a file path is a supported legacy archive format (`.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` / `.tgz`).
+#[derive(Debug, Clone)]
+pub struct LegacyArchiveListing {
+    pub entries: Vec<LegacyFileEntry>,
+    pub archive_comment: Option<String>,
+}
+
+pub(super) fn hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Converts a Gregorian civil date/time (UTC or naive wall-clock) into seconds since 1970-01-01.
+pub(super) fn civil_datetime_to_unix(
+    year: i64,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> i64 {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64)
+}
+
+/// Detects whether a file path is a supported legacy archive or package container format
+/// (`.zip`, `.apk`, `.jar`, `.ipa`, `.epub`, `.cbz`, `.xpi`, `.whl`, `.nupkg`, `.vsix`,
+/// `.7z`, `.rar`, `.cbr`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`).
 pub fn detect_legacy_format(path: &Path) -> Option<LegacyFormat> {
     let lower = path
         .file_name()
@@ -337,11 +634,15 @@ pub fn detect_legacy_format(path: &Path) -> Option<LegacyFormat> {
         .map(|s| s.to_ascii_lowercase())?;
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         Some(LegacyFormat::TarGz)
-    } else if lower.ends_with(".zip") {
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        Some(LegacyFormat::TarXz)
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        Some(LegacyFormat::TarZst)
+    } else if ZIP_CONTAINER_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
         Some(LegacyFormat::Zip)
     } else if lower.ends_with(".7z") {
         Some(LegacyFormat::SevenZ)
-    } else if lower.ends_with(".rar") {
+    } else if lower.ends_with(".rar") || lower.ends_with(".cbr") {
         Some(LegacyFormat::Rar)
     } else if lower.ends_with(".tar") {
         Some(LegacyFormat::Tar)
@@ -350,15 +651,42 @@ pub fn detect_legacy_format(path: &Path) -> Option<LegacyFormat> {
     }
 }
 
-/// Lists files inside a legacy `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` archive with Zip-Slip path sanitization.
+/// Lists files inside a legacy archive with Zip-Slip path sanitization.
 pub fn list_legacy(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFileEntry>, MizarError> {
+    Ok(list_legacy_with_meta(path, password)?.entries)
+}
+
+/// Lists files and archive-level metadata (such as archive comment) from a legacy archive.
+pub fn list_legacy_with_meta(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<LegacyArchiveListing, MizarError> {
     let fmt = detect_legacy_format(path)
         .ok_or_else(|| MizarError::InvalidInput(format!("unsupported legacy format: {}", path.display())))?;
+    let archive_size = fs::metadata(path)?.len();
+    let scan_cap = effective_legacy_max_bytes(archive_size, &ExtractOptions::default());
     match fmt {
         LegacyFormat::Zip => zip::list_zip(path, password),
-        LegacyFormat::Tar => tar::list_tar(File::open(path)?),
-        LegacyFormat::TarGz => tar::list_tar(tar::open_targz_decoder(path)?),
-        LegacyFormat::SevenZ => sevenz::list_7z(path, password),
+        LegacyFormat::Tar => Ok(LegacyArchiveListing {
+            entries: tar::list_tar(File::open(path)?, None, scan_cap)?,
+            archive_comment: None,
+        }),
+        LegacyFormat::TarGz => Ok(LegacyArchiveListing {
+            entries: tar::list_tar(tar::open_targz_decoder(path)?, Some("GZIP Stream"), scan_cap)?,
+            archive_comment: None,
+        }),
+        LegacyFormat::TarXz => Ok(LegacyArchiveListing {
+            entries: tar::list_tar(tar::open_tarxz_decoder(path)?, Some("XZ Stream"), scan_cap)?,
+            archive_comment: None,
+        }),
+        LegacyFormat::TarZst => Ok(LegacyArchiveListing {
+            entries: tar::list_tar(tar::open_tarzst_decoder(path)?, Some("Zstd Stream"), scan_cap)?,
+            archive_comment: None,
+        }),
+        LegacyFormat::SevenZ => Ok(LegacyArchiveListing {
+            entries: sevenz::list_7z(path, password)?,
+            archive_comment: None,
+        }),
         LegacyFormat::Rar => rar::list_rar(path, password),
     }
 }
@@ -394,10 +722,14 @@ fn read_legacy_file_bounded(
     let target = normalize_archive_path(archive_path).map_err(FormatError::from)?;
     let fmt = detect_legacy_format(path)
         .ok_or_else(|| MizarError::InvalidInput(format!("unsupported legacy format: {}", path.display())))?;
+    let archive_size = fs::metadata(path)?.len();
+    let scan_cap = effective_legacy_max_bytes(archive_size, &ExtractOptions::default());
     match fmt {
         LegacyFormat::Zip => zip::read_zip_file_bounded(path, &target, password, max_bytes, allow_truncate),
-        LegacyFormat::Tar => tar::read_tar_file(File::open(path)?, &target, max_bytes, allow_truncate),
-        LegacyFormat::TarGz => tar::read_tar_file(tar::open_targz_decoder(path)?, &target, max_bytes, allow_truncate),
+        LegacyFormat::Tar => tar::read_tar_file(File::open(path)?, &target, max_bytes, allow_truncate, scan_cap),
+        LegacyFormat::TarGz => tar::read_tar_file(tar::open_targz_decoder(path)?, &target, max_bytes, allow_truncate, scan_cap),
+        LegacyFormat::TarXz => tar::read_tar_file(tar::open_tarxz_decoder(path)?, &target, max_bytes, allow_truncate, scan_cap),
+        LegacyFormat::TarZst => tar::read_tar_file(tar::open_tarzst_decoder(path)?, &target, max_bytes, allow_truncate, scan_cap),
         LegacyFormat::SevenZ => sevenz::read_7z_file_bounded(path, &target, password, max_bytes, allow_truncate),
         LegacyFormat::Rar => rar::read_rar_file_bounded(path, &target, password, max_bytes, allow_truncate),
     }
@@ -537,6 +869,36 @@ fn extract_legacy_filtered_with_progress(
                 progress,
             )?;
         }
+        LegacyFormat::TarXz => {
+            let reader = tar::open_tarxz_decoder(path)?;
+            rollback.create_dir_all(dest_dir)?;
+            tar::extract_tar(
+                reader,
+                dest_dir,
+                selected_filter,
+                archive_file_size,
+                opts,
+                &rollback,
+                &mut files_extracted,
+                &mut bytes_extracted,
+                progress,
+            )?;
+        }
+        LegacyFormat::TarZst => {
+            let reader = tar::open_tarzst_decoder(path)?;
+            rollback.create_dir_all(dest_dir)?;
+            tar::extract_tar(
+                reader,
+                dest_dir,
+                selected_filter,
+                archive_file_size,
+                opts,
+                &rollback,
+                &mut files_extracted,
+                &mut bytes_extracted,
+                progress,
+            )?;
+        }
         LegacyFormat::SevenZ => {
             sevenz::extract_7z(
                 path,
@@ -599,7 +961,7 @@ pub fn is_legacy_archive_encrypted(path: &Path) -> bool {
         LegacyFormat::Zip => zip::is_zip_encrypted(path),
         LegacyFormat::SevenZ => sevenz::is_7z_encrypted(path),
         LegacyFormat::Rar => rar::is_rar_encrypted(path),
-        LegacyFormat::Tar | LegacyFormat::TarGz => false,
+        LegacyFormat::Tar | LegacyFormat::TarGz | LegacyFormat::TarXz | LegacyFormat::TarZst => false,
     }
 }
 

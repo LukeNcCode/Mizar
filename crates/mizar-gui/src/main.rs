@@ -3,6 +3,7 @@
 mod commands;
 mod dto;
 mod i18n_backend;
+mod password_vault;
 mod platform;
 mod startup;
 mod state;
@@ -19,7 +20,7 @@ use crate::startup::{parse_startup_payload, StartupPayload};
 use crate::state::{set_active_ui_lang, sweep_stale_ephemeral_roots, AppState};
 use crate::window_state::{
     apply_compact_window_layout, apply_full_window_layout, apply_native_window_theme,
-    load_window_prefs, save_window_prefs,
+    load_window_prefs, resolve_system_dark, save_window_prefs,
 };
 
 fn main() {
@@ -31,8 +32,8 @@ fn main() {
         | StartupPayload::QuickPack { .. }
         | StartupPayload::QuickPackLegacy { .. }
         | StartupPayload::QuickConvert { .. } => Some((460, 215)),
-        StartupPayload::ExtractToDialog { .. } => Some((510, 420)),
-        StartupPayload::PackToDialog { .. } => Some((530, 480)),
+        StartupPayload::ExtractToDialog { .. } => Some((510, 465)),
+        StartupPayload::PackToDialog { .. } => Some((530, 520)),
         StartupPayload::ConvertToDialog { source_encrypted, .. } => {
             Some((530, if source_encrypted { 548 } else { 515 }))
         }
@@ -47,15 +48,21 @@ fn main() {
         .manage(AppState::new(startup, prefs, is_compact))
         .setup(move |app| {
             if let Some(win) = app.get_webview_window("main") {
-                apply_native_window_theme(&win, initial_prefs.dark);
+                let follow_sys = initial_prefs.effective_theme_mode() == "system";
+                let init_dark = if follow_sys {
+                    resolve_system_dark(&win)
+                } else {
+                    initial_prefs.resolve_is_dark()
+                };
+                apply_native_window_theme(&win, init_dark, follow_sys);
                 if let Some((cw, ch)) = compact_dims {
-                    apply_compact_window_layout(&win, cw, ch);
+                    apply_compact_window_layout(&win, cw, ch, true);
                 } else {
                     apply_full_window_layout(&win, &initial_prefs);
                 }
                 let _ = win.show();
                 // Re-apply DWM attributes once visible so Windows 11 commits the exact caption bar color
-                apply_native_window_theme(&win, initial_prefs.dark);
+                apply_native_window_theme(&win, init_dark, follow_sys);
             }
             Ok(())
         })
@@ -133,6 +140,32 @@ fn main() {
                         }
                     }
                 }
+                WindowEvent::ThemeChanged(theme) => {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        let is_dark = matches!(theme, tauri::Theme::Dark);
+                        let follow_sys = st
+                            .prefs
+                            .lock()
+                            .map(|mut p| {
+                                if p.effective_theme_mode() == "system" {
+                                    p.dark = is_dark;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if follow_sys {
+                            if let Some(w) = window.app_handle().get_webview_window(window.label()) {
+                                platform::apply_titlebar_theme(&w, is_dark);
+                            }
+                            let _ = window.emit(
+                                "mizar-os-theme-changed",
+                                serde_json::json!({ "dark": is_dark }),
+                            );
+                        }
+                    }
+                }
                 WindowEvent::CloseRequested { .. } => {
                     if let Some(st) = window.try_state::<AppState>() {
                         if !st.compact_mode.load(Ordering::Relaxed) {
@@ -157,6 +190,13 @@ fn main() {
             commands::window::list_external_locales,
             commands::window::open_locales_dir,
             commands::window::toggle_preview_pane,
+            commands::window::apply_shell_settings,
+            commands::window::set_general_prefs,
+            commands::window::list_saved_passwords,
+            commands::window::reveal_saved_password,
+            commands::window::add_saved_password,
+            commands::window::delete_saved_password,
+            commands::window::clear_saved_passwords,
             commands::window::pick_open_archive,
             commands::window::pick_pack_files,
             commands::window::pick_pack_folder,
@@ -387,6 +427,7 @@ mod locale_tests {
             "macro.xlsm",
             "macro.pptm",
             "page.html",
+            "config.xml",
             "vector.svg",
             "disk.iso",
             "lib.dll",
@@ -426,6 +467,7 @@ mod locale_tests {
             "javascript:alert(1)",
             "//evil.example.com",
             "../secret",
+            "guide/%2e%2e/secret",
             "guide/remote?x=1&cmd=calc",
             "guide/remote\" & calc",
         ] {

@@ -27,6 +27,7 @@ dependencies = [
  "cfg-if",
  "cipher 0.4.4",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -2875,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-chunk"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "cc",
@@ -2888,27 +2889,35 @@ dependencies = [
 
 [[package]]
 name = "mizar-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "blake3",
  "clap",
  "mizar-core",
  "mizar-crypto",
  "mizar-format",
  "mizar-preview",
  "rpassword",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
  "zeroize",
 ]
 
 [[package]]
 name = "mizar-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
+ "aes 0.8.4",
  "base64 0.22.1",
  "blake3",
+ "cbc 0.1.2",
  "crc32fast",
  "flate2",
+ "liblzma",
  "lopdf",
  "mizar-chunk",
  "mizar-crypto",
@@ -2918,6 +2927,7 @@ dependencies = [
  "rayon",
  "regex",
  "sevenz-rust",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2929,11 +2939,12 @@ dependencies = [
  "windows-core 0.58.0",
  "zeroize",
  "zip",
+ "zstd",
 ]
 
 [[package]]
 name = "mizar-crypto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "blake3",
@@ -2946,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-format"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
@@ -2954,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-gui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2962,6 +2973,7 @@ dependencies = [
  "mizar-crypto",
  "mizar-format",
  "mizar-preview",
+ "regex",
  "rfd",
  "serde",
  "serde_json",
@@ -2974,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-index"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rayon",
  "regex",
@@ -2985,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-preview"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "blake3",
  "image",

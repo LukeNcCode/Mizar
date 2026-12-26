@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::path::Path;
 
 use mizar_chunk::is_incompressible_extension;
@@ -11,9 +12,88 @@ use mizar_format::FormatError;
 use crate::{ExtractOptions, ExtractRollbackGuard, MizarError, ProgressCallback, ProgressEvent};
 
 use super::{
-    check_legacy_ratio, guess_text_by_ext, map_stream_io_err, matches_selected_filter,
-    read_bounded_vec, sniff_file_signature, LegacyFileEntry,
+    check_extract_path_collision, check_legacy_ratio, effective_legacy_max_bytes,
+    guess_text_by_ext, hex_upper, matches_selected_filter, sniff_file_signature,
+    LegacyArchiveListing, LegacyFileEntry, SafeExtractFile,
 };
+
+const RAR_LIMIT_EXCEEDED_SENTINEL: &str = "__mizar_rar_budget_exceeded__";
+const RAR_PREFIX_DONE_SENTINEL: &str = "__mizar_rar_prefix_done__";
+const MAX_RAR_DICT_BYTES: u64 = 128 * 1024 * 1024;
+
+pub(super) fn rar_limits_for(max_unpacked_bytes: u64) -> unrar_rs::Limits {
+    let mut limits = unrar_rs::Limits::default();
+    limits.max_unpacked_size = max_unpacked_bytes;
+    limits.max_dict_size = MAX_RAR_DICT_BYTES;
+    limits
+}
+
+/// Streaming writer passed to `unrar_rs::Entry::copy_to` so RAR members decode directly to the
+/// destination without `unrar_rs::Entry::read`'s 500 GiB `%TEMP%` spool!
+pub(super) struct RarBudgetWriter<W: Write> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+    allow_truncate: bool,
+    pub(super) exceeded: bool,
+    pub(super) truncated: bool,
+}
+
+impl<W: Write> RarBudgetWriter<W> {
+    pub(super) fn new(inner: W, max_bytes: u64, allow_truncate: bool) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes,
+            allow_truncate,
+            exceeded: false,
+            truncated: false,
+        }
+    }
+
+    pub(super) fn written(&self) -> u64 {
+        self.written
+    }
+
+    pub(super) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for RarBudgetWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.max_bytes.saturating_sub(self.written);
+        if self.allow_truncate {
+            if rem == 0 {
+                self.truncated = true;
+                return Err(io::Error::other(RAR_PREFIX_DONE_SENTINEL));
+            }
+            let take = (buf.len() as u64).min(rem) as usize;
+            self.inner.write_all(&buf[..take])?;
+            self.written = self.written.saturating_add(take as u64);
+            if take < buf.len() || self.written >= self.max_bytes {
+                self.truncated = true;
+                return Err(io::Error::other(RAR_PREFIX_DONE_SENTINEL));
+            }
+            Ok(buf.len())
+        } else {
+            if (buf.len() as u64) > rem {
+                self.exceeded = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    RAR_LIMIT_EXCEEDED_SENTINEL,
+                ));
+            }
+            self.inner.write_all(buf)?;
+            self.written = self.written.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 pub(super) fn is_rar_encrypted(path: &Path) -> bool {
     match open_rar_archive(path, None) {
@@ -26,11 +106,15 @@ pub(super) fn is_rar_encrypted(path: &Path) -> bool {
 
 pub(super) fn open_rar_archive(path: &Path, password: Option<&str>) -> Result<unrar_rs::RarArchive, MizarError> {
     let f = File::open(path)?;
+    let archive_size = f.metadata()?.len();
+    let default_cap = effective_legacy_max_bytes(archive_size, &ExtractOptions::default());
     let res = match password.filter(|s| !s.is_empty()) {
         Some(pw) => unrar_rs::RarArchive::open_with_password(f, pw),
         None => unrar_rs::RarArchive::open(f),
     };
-    res.map_err(|e| map_rar_err(path, e))
+    let mut rar = res.map_err(|e| map_rar_err(path, e))?;
+    rar.set_limits(rar_limits_for(default_cap));
+    Ok(rar)
 }
 
 pub(super) fn map_rar_err(path: &Path, e: unrar_rs::RarError) -> MizarError {
@@ -69,39 +153,6 @@ pub(super) fn map_rar_err(path: &Path, e: unrar_rs::RarError) -> MizarError {
     }
 }
 
-pub(super) fn map_rar_io_err(path: &Path, e: io::Error) -> MizarError {
-    if let Some(inner) = e.get_ref().and_then(|err| err.downcast_ref::<unrar_rs::RarError>()) {
-        let msg = inner.to_string();
-        let low = msg.to_ascii_lowercase();
-        if low.contains("wrong password") || low.contains("invalid password") {
-            return MizarError::Crypto(mizar_crypto::CryptoError::DecryptionFailed);
-        }
-        if low.contains("encrypted") {
-            return MizarError::PasswordRequired;
-        }
-        if low.contains("crc mismatch") || low.contains("blake2 hash mismatch") {
-            return MizarError::IntegrityFailed(msg);
-        }
-        if low.contains("resource limit") || low.contains("dictionary size") {
-            return MizarError::ZipBombDetected(msg);
-        }
-        return MizarError::InvalidArchive(format!("RAR stream error: {msg}"));
-    }
-    let msg = e.to_string();
-    let low = msg.to_ascii_lowercase();
-    if low.contains("wrong password") || low.contains("invalid password") {
-        return MizarError::Crypto(mizar_crypto::CryptoError::DecryptionFailed);
-    }
-    if low.contains("is encrypted") {
-        return MizarError::PasswordRequired;
-    }
-    if low.contains("crc mismatch") || low.contains("blake2") {
-        return MizarError::IntegrityFailed(msg);
-    }
-    let _ = path;
-    map_stream_io_err("RAR stream error", e)
-}
-
 pub(super) fn check_rar_declared_bomb(
     rar: &unrar_rs::RarArchive,
     archive_file_size: u64,
@@ -128,9 +179,19 @@ pub(super) fn check_rar_declared_bomb(
     Ok(total_raw)
 }
 
-pub(super) fn list_rar(path: &Path, password: Option<&str>) -> Result<Vec<LegacyFileEntry>, MizarError> {
-    let rar = open_rar_archive(path, password)?;
+pub(super) fn list_rar(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<LegacyArchiveListing, MizarError> {
+    let mut rar = open_rar_archive(path, password)?;
+    let archive_comment = rar
+        .comment()
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut entries = Vec::new();
+    let mut probe_encrypted_target: Option<(String, u64)> = None;
     for info in rar.entries() {
         if info.is_directory || info.is_symlink || info.is_hardlink {
             continue;
@@ -142,17 +203,80 @@ pub(super) fn list_rar(path: &Path, password: Option<&str>) -> Result<Vec<Legacy
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
+            let (crc32, checksum_hex, checksum_algo) = if let Some(c) = info.crc32 {
+                (Some(c), Some(format!("{c:08X}")), Some("CRC-32"))
+            } else if let Some(unrar_rs::FileHash::Blake2sp(digest)) = info.hash {
+                (None, Some(hex_upper(&digest)), Some("BLAKE2sp"))
+            } else {
+                (None, None, None)
+            };
+
+            let fmt_lbl = match info.compression.format {
+                unrar_rs::ArchiveFormat::Rar5 => "RAR5",
+                unrar_rs::ArchiveFormat::Rar4 => "RAR4",
+                unrar_rs::ArchiveFormat::Rar14 => "RAR1.4",
+            };
+            let method_lbl = match info.compression.method {
+                unrar_rs::CompressionMethod::Store => "Store",
+                unrar_rs::CompressionMethod::Fastest => "Fastest",
+                unrar_rs::CompressionMethod::Fast => "Fast",
+                unrar_rs::CompressionMethod::Normal => "Normal",
+                unrar_rs::CompressionMethod::Good => "Good",
+                unrar_rs::CompressionMethod::Best => "Best",
+                unrar_rs::CompressionMethod::Unknown(_) => "RAR",
+            };
+            let mut extra_parts = vec![format!("{fmt_lbl}/{method_lbl}")];
+            if info.compression.solid {
+                extra_parts.push("Solid".to_string());
+            }
+            if info.is_encrypted {
+                extra_parts.push("Encrypted".to_string());
+            }
+            match info.host_os {
+                unrar_rs::HostOs::Windows => extra_parts.push("Windows".to_string()),
+                unrar_rs::HostOs::Unix => extra_parts.push("Unix".to_string()),
+                unrar_rs::HostOs::Darwin => extra_parts.push("macOS".to_string()),
+                unrar_rs::HostOs::Unknown(_) => {}
+            }
+            let sz = info.unpacked_size.unwrap_or(0);
+            if info.is_encrypted && sz > 0 {
+                let better = probe_encrypted_target
+                    .as_ref()
+                    .map(|(_, best)| sz < *best)
+                    .unwrap_or(true);
+                if better {
+                    probe_encrypted_target = Some((norm.clone(), sz));
+                }
+            }
+
             entries.push(LegacyFileEntry {
                 path: norm,
-                size: info.unpacked_size.unwrap_or(0),
-                compressed_size: info.compressed_size,
+                size: sz,
+                compressed_size: Some(info.compressed_size),
+                compressed_is_solid: info.compression.solid,
                 mtime,
+                mtime_local: None,
+                crc32,
+                checksum_hex,
+                checksum_algo,
+                comment: None,
+                extra_info: Some(extra_parts.join(" · ")),
                 is_text,
+                is_encrypted: info.is_encrypted,
             });
         }
     }
+    drop(rar);
+    if let (Some(pw), Some((target_path, _))) =
+        (password.filter(|s| !s.is_empty()), probe_encrypted_target)
+    {
+        let _ = read_rar_file_bounded(path, &target_path, Some(pw), 4096, true)?;
+    }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+    Ok(LegacyArchiveListing {
+        entries,
+        archive_comment,
+    })
 }
 
 pub(super) fn read_rar_file_bounded(
@@ -163,6 +287,9 @@ pub(super) fn read_rar_file_bounded(
     allow_truncate: bool,
 ) -> Result<(Vec<u8>, u64), MizarError> {
     let mut rar = open_rar_archive(path, password)?;
+    if !allow_truncate {
+        rar.set_limits(rar_limits_for(max_bytes));
+    }
     let members: Vec<_> = rar.entries().collect();
     for (i, info) in members.into_iter().enumerate() {
         if info.is_directory || info.is_symlink || info.is_hardlink {
@@ -177,26 +304,20 @@ pub(super) fn read_rar_file_bounded(
             if let Some(pw) = password.filter(|s| !s.is_empty()) {
                 entry = entry.with_password(pw);
             }
-            let buf = if allow_truncate {
-                let mut out =
-                    Vec::with_capacity(declared.min(max_bytes).min(1024 * 1024) as usize);
-                (&mut entry)
-                    .take(max_bytes)
-                    .read_to_end(&mut out)
-                    .map_err(|e| map_rar_io_err(path, e))?;
-                out
-            } else {
-                match read_bounded_vec(
-                    &mut entry,
-                    max_bytes,
-                    declared.min(64 * 1024 * 1024) as usize,
-                    "legacy rar entry",
-                ) {
-                    Ok(b) => b,
-                    Err(MizarError::Io(io_e)) => return Err(map_rar_io_err(path, io_e)),
-                    Err(e) => return Err(e),
+            let cap_hint = declared.min(max_bytes).min(1024 * 1024) as usize;
+            let mut writer =
+                RarBudgetWriter::new(Vec::with_capacity(cap_hint), max_bytes, allow_truncate);
+            match entry.copy_to(&mut writer) {
+                Ok(_) => {}
+                Err(_) if writer.truncated => {}
+                Err(_) if writer.exceeded => {
+                    return Err(MizarError::ZipBombDetected(format!(
+                        "legacy rar entry exceeded safety limit ({max_bytes} bytes)"
+                    )));
                 }
-            };
+                Err(e) => return Err(map_rar_err(path, e)),
+            }
+            let buf = writer.into_inner();
             let total = declared.max(buf.len() as u64);
             return Ok((buf, total));
         } else if rar.is_solid() {
@@ -229,11 +350,13 @@ pub(super) fn extract_rar(
     progress: Option<ProgressCallback<'_>>,
 ) -> Result<(), MizarError> {
     let mut rar = open_rar_archive(path, password)?;
+    rar.set_limits(rar_limits_for(effective_cap));
     let total_raw = check_rar_declared_bomb(&rar, archive_file_size, opts)?;
     let members: Vec<_> = rar.entries().collect();
     let total_entries = members.len();
     rollback.create_dir_all(dest_dir)?;
 
+    let mut seen_paths = HashSet::new();
     for (i, info) in members.into_iter().enumerate() {
         if info.is_directory {
             continue;
@@ -258,32 +381,36 @@ pub(super) fn extract_rar(
             }
             continue;
         }
+        check_extract_path_collision(&mut seen_paths, &norm)?;
         let out_path = safe_join_extract_path(dest_dir, &norm).map_err(FormatError::from)?;
         verify_no_symlink_escape(dest_dir, &out_path).map_err(FormatError::from)?;
-        if !opts.overwrite && out_path.exists() {
-            return Err(MizarError::FileAlreadyExists(out_path.display().to_string()));
-        }
         if let Some(p) = out_path.parent() {
             rollback.create_dir_all(p)?;
         }
-        rollback.track_file_if_new(&out_path);
+        let mut safe_f = SafeExtractFile::open(&out_path, opts.overwrite, rollback)?;
         let rem = effective_cap.saturating_sub(*bytes_extracted);
         let mut entry = rar.by_index(i).map_err(|e| map_rar_err(path, e))?;
         if let Some(pw) = password.filter(|s| !s.is_empty()) {
             entry = entry.with_password(pw);
         }
-        let mut out_f = File::create(&out_path)?;
-        let mut limited = (&mut entry).take(rem.saturating_add(1));
-        let copied = match io::copy(&mut limited, &mut out_f) {
-            Ok(n) => n,
-            Err(e) => {
-                drop(out_f);
-                return Err(map_rar_io_err(path, e));
-            }
-        };
-        drop(out_f);
+        let mut writer = RarBudgetWriter::new(safe_f.writer(), rem, false);
+        let copy_res = entry.copy_to(&mut writer);
+        let copied = writer.written();
+        let exceeded = writer.exceeded;
+        drop(writer);
+        if exceeded {
+            drop(safe_f);
+            return Err(MizarError::ZipBombDetected(format!(
+                "RAR extracted size exceeded safety cap ({effective_cap} bytes)"
+            )));
+        }
+        if let Err(e) = copy_res {
+            drop(safe_f);
+            return Err(map_rar_err(path, e));
+        }
         *bytes_extracted = bytes_extracted.saturating_add(copied);
         check_budget(*bytes_extracted)?;
+        safe_f.commit()?;
         *files_extracted += 1;
         if let Some(cb) = progress {
             let frac = if total_raw > 0 {

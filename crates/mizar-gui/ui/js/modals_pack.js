@@ -1,12 +1,16 @@
 /* Mizar GUI — modals_pack.js */
-import { applyCompactMode, buildPackToOutputPath, esc, formatBytes, invoke, joinWinPath, packFormatExt, parseErr, state, t } from './state.js';
+import { applyCompactMode, buildPackToOutputPath, esc, formatBytes, invoke, isSecurityAlertError, joinWinPath, packFormatExt, parseErr, state, t } from './state.js';
 import { IC, fileIcon } from './icons.js';
 import { closeAppAfterQuickAction, doConvertArchiveTo, doOpenArchive, doQuickExtract, hideProgressModal, openDocs, openPackModal, openSecurityAlertModal, refreshPackScopeCandidates, showProgressModal } from './actions.js';
 import { renderAll, setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
 
 export function renderPackModal(backdrop, m) {
-  const isMulti = m.enableEncrypt && m.encMode === 'multi';
+  const isMizarTier = m.tier === 'fast' || m.tier === 'balanced' || m.tier === 'extreme';
+  const isZipTier = m.tier === 'zip';
+  const zipEncMode = m.zipEncMode || 'zipcrypto';
+  const supportsPassword = m.tier !== 'targz';
+  const isMulti = isMizarTier && m.enableEncrypt && m.encMode === 'multi';
   const pwPlaceholder = isMulti ? t('pack.pwMasterPh') : t('pack.pwPh');
   const pw2Placeholder = isMulti ? t('pack.pwMasterConfirmPh') : t('pack.pwConfirmPh');
 
@@ -118,49 +122,76 @@ export function renderPackModal(backdrop, m) {
               <div class="tier-card-title">${esc(t('pack.tierExtTitle'))}</div>
               <div class="tier-card-sub">${esc(t('pack.tierExtSub'))}</div>
             </button>
+            <button class="tier-card ${m.tier === 'zip' ? 'selected' : ''}" data-pk-tier="zip">
+              <div class="tier-card-title">${esc(t('pack.fmtZipTitle'))}</div>
+              <div class="tier-card-sub">${esc(t('pack.fmtZipSub'))}</div>
+            </button>
+            <button class="tier-card ${m.tier === '7z' ? 'selected' : ''}" data-pk-tier="7z">
+              <div class="tier-card-title">${esc(t('pack.fmt7zTitle'))}</div>
+              <div class="tier-card-sub">${esc(t('pack.fmt7zSub'))}</div>
+            </button>
+            <button class="tier-card ${m.tier === 'targz' ? 'selected' : ''}" data-pk-tier="targz">
+              <div class="tier-card-title">${esc(t('pack.fmtTargzTitle'))}</div>
+              <div class="tier-card-sub">${esc(t('pack.fmtTargzSub'))}</div>
+            </button>
           </div>
         </div>
 
-        <div>
-          <label class="field-label">${esc(t('pack.splitLabel'))}</label>
-          <div class="field-row">
-            <select class="select-std" id="pk-split-preset" style="height:32px;flex:1">
-              <option value="" ${m.splitPreset === '' ? 'selected' : ''}>${esc(t('pack.splitNone'))}</option>
-              <option value="50M" ${m.splitPreset === '50M' ? 'selected' : ''}>${esc(t('pack.split50M'))}</option>
-              <option value="190M" ${m.splitPreset === '190M' ? 'selected' : ''}>${esc(t('pack.split190M'))}</option>
-              <option value="1900M" ${m.splitPreset === '1900M' ? 'selected' : ''}>${esc(t('pack.split1900M'))}</option>
-              <option value="3900M" ${m.splitPreset === '3900M' ? 'selected' : ''}>${esc(t('pack.split3900M'))}</option>
-              <option value="custom" ${m.splitPreset === 'custom' ? 'selected' : ''}>${esc(t('pack.splitCustom'))}</option>
-            </select>
-            ${m.splitPreset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="pk-split-custom" value="${esc(m.splitCustom)}" placeholder="${esc(t('pack.splitCustomPh'))}" /></div>` : ''}
+        ${isMizarTier ? `
+          <div>
+            <label class="field-label">${esc(t('pack.splitLabel'))}</label>
+            <div class="field-row">
+              <select class="select-std" id="pk-split-preset" style="height:32px;flex:1">
+                <option value="" ${m.splitPreset === '' ? 'selected' : ''}>${esc(t('pack.splitNone'))}</option>
+                <option value="50M" ${m.splitPreset === '50M' ? 'selected' : ''}>${esc(t('pack.split50M'))}</option>
+                <option value="190M" ${m.splitPreset === '190M' ? 'selected' : ''}>${esc(t('pack.split190M'))}</option>
+                <option value="1900M" ${m.splitPreset === '1900M' ? 'selected' : ''}>${esc(t('pack.split1900M'))}</option>
+                <option value="3900M" ${m.splitPreset === '3900M' ? 'selected' : ''}>${esc(t('pack.split3900M'))}</option>
+                <option value="custom" ${m.splitPreset === 'custom' ? 'selected' : ''}>${esc(t('pack.splitCustom'))}</option>
+              </select>
+              ${m.splitPreset === 'custom' ? `<div class="fluent-input" style="flex:1"><input type="text" id="pk-split-custom" value="${esc(m.splitCustom)}" placeholder="${esc(t('pack.splitCustomPh'))}" /></div>` : ''}
+            </div>
           </div>
-        </div>
+        ` : ''}
 
         <div class="field-box">
-          <label class="check-line">
-            <input type="checkbox" id="pk-enc" ${m.enableEncrypt ? 'checked' : ''} />
-            <strong>${esc(t('pack.enableEncrypt'))}</strong>
-          </label>
-          ${m.enableEncrypt ? `
-            <div class="field-row" style="gap:14px;flex-wrap:wrap">
-              <label class="check-line"><input type="radio" name="encmode" id="pk-stealth" ${m.encMode === 'stealth' ? 'checked' : ''} />${esc(t('pack.modeStealth'))}</label>
-              <label class="check-line"><input type="radio" name="encmode" id="pk-content" ${m.encMode === 'content' ? 'checked' : ''} />${esc(t('pack.modeContent'))}</label>
-              <label class="check-line"><input type="radio" name="encmode" id="pk-multi" ${m.encMode === 'multi' ? 'checked' : ''} />${esc(t('pack.modeMulti'))}</label>
-            </div>
-            <div class="field-row">
-              <div class="fluent-input" style="flex:1"><input type="password" id="pk-pw" value="${esc(m.password)}" placeholder="${esc(pwPlaceholder)}" /></div>
-              <div class="fluent-input" style="flex:1"><input type="password" id="pk-pw2" value="${esc(m.passwordConfirm)}" placeholder="${esc(pw2Placeholder)}" /></div>
-            </div>
-            ${scopeKeysHtml}
+          ${supportsPassword ? `
             <label class="check-line">
-              <input type="checkbox" id="pk-kdf-high" ${m.kdfHigh ? 'checked' : ''} />
-              <span>${esc(t('pack.kdfHigh'))}</span>
+              <input type="checkbox" id="pk-enc" ${m.enableEncrypt ? 'checked' : ''} />
+              <strong>${esc(isMizarTier ? t('pack.enableEncrypt') : (isZipTier ? t('pack.enableEncryptZip') : t('pack.enableEncryptLegacy')))}</strong>
+            </label>
+            ${m.enableEncrypt ? `
+              ${isMizarTier ? `
+                <div class="field-row" style="gap:14px;flex-wrap:wrap">
+                  <label class="check-line"><input type="radio" name="encmode" id="pk-stealth" ${m.encMode === 'stealth' ? 'checked' : ''} />${esc(t('pack.modeStealth'))}</label>
+                  <label class="check-line"><input type="radio" name="encmode" id="pk-content" ${m.encMode === 'content' ? 'checked' : ''} />${esc(t('pack.modeContent'))}</label>
+                  <label class="check-line"><input type="radio" name="encmode" id="pk-multi" ${m.encMode === 'multi' ? 'checked' : ''} />${esc(t('pack.modeMulti'))}</label>
+                </div>
+              ` : isZipTier ? `
+                <div class="field-row" style="gap:14px;flex-wrap:wrap">
+                  <label class="check-line"><input type="radio" name="zipencmode" id="pk-zip-crypto" ${zipEncMode === 'zipcrypto' ? 'checked' : ''} />${esc(t('pack.zipModeCompat'))}</label>
+                  <label class="check-line"><input type="radio" name="zipencmode" id="pk-zip-aes" ${zipEncMode === 'aes256' ? 'checked' : ''} />${esc(t('pack.zipModeAes'))}</label>
+                </div>
+              ` : ''}
+              <div class="field-row">
+                <div class="fluent-input" style="flex:1"><input type="password" id="pk-pw" value="${esc(m.password)}" placeholder="${esc(pwPlaceholder)}" /></div>
+                <div class="fluent-input" style="flex:1"><input type="password" id="pk-pw2" value="${esc(m.passwordConfirm)}" placeholder="${esc(pw2Placeholder)}" /></div>
+              </div>
+              ${isMizarTier ? scopeKeysHtml : `<div class="scope-hint">${esc(isZipTier ? (zipEncMode === 'aes256' ? t('pack.zipAesHint') : t('pack.zipCryptoHint')) : t('pack.legacyEncHint'))}</div>`}
+              ${isMizarTier ? `
+                <label class="check-line">
+                  <input type="checkbox" id="pk-kdf-high" ${m.kdfHigh ? 'checked' : ''} />
+                  <span>${esc(t('pack.kdfHigh'))}</span>
+                </label>
+              ` : ''}
+            ` : ''}
+          ` : `<div class="scope-hint">${esc(t('pack.targzNoEncryptHint'))}</div>`}
+          ${isMizarTier ? `
+            <label class="check-line">
+              <input type="checkbox" id="pk-idx" ${m.buildIndex ? 'checked' : ''} />
+              <span>${esc(t('pack.buildIndex'))}</span>
             </label>
           ` : ''}
-          <label class="check-line">
-            <input type="checkbox" id="pk-idx" ${m.buildIndex ? 'checked' : ''} />
-            <span>${esc(t('pack.buildIndex'))}</span>
-          </label>
         </div>
 
         ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
@@ -224,6 +255,11 @@ export function renderPackModal(backdrop, m) {
   backdrop.querySelectorAll('[data-pk-tier]').forEach((b) => {
     b.addEventListener('click', async () => {
       m.tier = b.dataset.pkTier;
+      if (m.tier === 'targz') {
+        m.enableEncrypt = false;
+        m.password = '';
+        m.passwordConfirm = '';
+      }
       if (m.outputPath) {
         m.outputPath = await invoke('sync_output_tier_ext', { currentOutput: m.outputPath, tier: m.tier });
       }
@@ -231,6 +267,8 @@ export function renderPackModal(backdrop, m) {
     });
   });
   backdrop.querySelector('#pk-enc')?.addEventListener('change', (ev) => { m.enableEncrypt = ev.target.checked; renderModal(); });
+  backdrop.querySelector('#pk-zip-crypto')?.addEventListener('change', () => { m.zipEncMode = 'zipcrypto'; renderModal(); });
+  backdrop.querySelector('#pk-zip-aes')?.addEventListener('change', () => { m.zipEncMode = 'aes256'; renderModal(); });
   backdrop.querySelector('#pk-pw')?.addEventListener('input', (ev) => { m.password = ev.target.value; });
   backdrop.querySelector('#pk-pw2')?.addEventListener('input', (ev) => { m.passwordConfirm = ev.target.value; });
   backdrop.querySelector('#pk-stealth')?.addEventListener('change', () => { m.encMode = 'stealth'; renderModal(); });
@@ -340,7 +378,7 @@ export function renderPackModal(backdrop, m) {
   backdrop.querySelector('#pk-split-custom')?.addEventListener('input', (ev) => { m.splitCustom = ev.target.value; });
   backdrop.querySelector('#pk-open-created')?.addEventListener('click', () => {
     const p = m.lastCreated;
-    const pw = m.enableEncrypt ? m.password : null;
+    const pw = (supportsPassword && m.enableEncrypt) ? m.password : null;
     state.modal = null;
     renderModal();
     doOpenArchive(p, pw);
@@ -349,14 +387,15 @@ export function renderPackModal(backdrop, m) {
     if (m.inputs.length === 0) { m.errorMsg = t('pack.errNoInputs'); renderModal(); return; }
     if (!m.outputPath.trim()) { m.errorMsg = t('pack.errNoOutput'); renderModal(); return; }
     let builtScopeKeys = [];
-    if (m.enableEncrypt) {
+    const wantEncrypt = supportsPassword && m.enableEncrypt;
+    if (wantEncrypt) {
       if (!m.password) {
-        m.errorMsg = m.encMode === 'multi' ? t('pack.errNoMasterPw') : t('pack.errNoPw');
+        m.errorMsg = (isMizarTier && m.encMode === 'multi') ? t('pack.errNoMasterPw') : t('pack.errNoPw');
         renderModal();
         return;
       }
       if (m.password !== m.passwordConfirm) { m.errorMsg = t('pack.errPwMismatch'); renderModal(); return; }
-      if (m.encMode === 'multi') {
+      if (isMizarTier && m.encMode === 'multi') {
         if (m.scopeKeys.length === 0) { m.errorMsg = t('pack.errNoScopeKeys'); renderModal(); return; }
         const seenPw = new Set([m.password]);
         for (let i = 0; i < m.scopeKeys.length; i++) {
@@ -375,8 +414,10 @@ export function renderPackModal(backdrop, m) {
         }
       }
     }
-    const splitSize = m.splitPreset === 'custom' ? m.splitCustom.trim() : m.splitPreset;
-    if (m.splitPreset === 'custom' && !splitSize) {
+    const splitSize = isMizarTier
+      ? (m.splitPreset === 'custom' ? m.splitCustom.trim() : m.splitPreset)
+      : '';
+    if (isMizarTier && m.splitPreset === 'custom' && !splitSize) {
       m.errorMsg = t('pack.errCustomSplit');
       renderModal();
       return;
@@ -384,35 +425,58 @@ export function renderPackModal(backdrop, m) {
     m.errorMsg = null;
     m.lastCreated = null;
     state.busy = true;
-    showProgressModal(m.enableEncrypt && m.encMode === 'multi' ? t('prog.packMulti') : t('prog.pack'));
+    showProgressModal(
+      isMizarTier
+        ? (wantEncrypt && m.encMode === 'multi' ? t('prog.packMulti') : t('prog.pack'))
+        : t('prog.quickPackLegacy', { format: m.tier.toUpperCase() })
+    );
     let shouldAutoClose = false;
     try {
-      const stats = await invoke('pack_archive', {
-        req: {
+      let stats;
+      if (isMizarTier) {
+        stats = await invoke('pack_archive', {
+          req: {
+            inputs: m.inputs,
+            output_path: m.outputPath.trim(),
+            tier: m.tier,
+            enable_encrypt: wantEncrypt,
+            stealth_mode: m.encMode === 'stealth',
+            multi_scope: wantEncrypt && m.encMode === 'multi',
+            scope_keys: builtScopeKeys,
+            kdf_high: m.kdfHigh,
+            password: wantEncrypt ? m.password : '',
+            build_index: m.buildIndex,
+            split_size: splitSize || null,
+          },
+        });
+      } else {
+        stats = await invoke('pack_legacy_custom', {
           inputs: m.inputs,
-          output_path: m.outputPath.trim(),
-          tier: m.tier,
-          enable_encrypt: m.enableEncrypt,
-          stealth_mode: m.encMode === 'stealth',
-          multi_scope: m.enableEncrypt && m.encMode === 'multi',
-          scope_keys: builtScopeKeys,
-          kdf_high: m.kdfHigh,
-          password: m.enableEncrypt ? m.password : '',
-          build_index: m.buildIndex,
-          split_size: splitSize || null,
-        },
-      });
+          outputPath: m.outputPath.trim(),
+          format: m.tier,
+          password: wantEncrypt ? m.password : null,
+          zipEncryption: isZipTier ? zipEncMode : null,
+        });
+      }
       m.lastCreated = stats.output_path;
       const ratio = stats.raw_bytes > 0 ? ((stats.archive_bytes / stats.raw_bytes) * 100).toFixed(1) : '100.0';
       setStatus(
-        t('status.packDone', {
-          path: stats.output_path,
-          raw: formatBytes(stats.raw_bytes),
-          arc: formatBytes(stats.archive_bytes),
-          ratio,
-          dedup: stats.deduplicated_refs,
-          ms: stats.elapsed_ms,
-        }),
+        isMizarTier
+          ? t('status.packDone', {
+              path: stats.output_path,
+              raw: formatBytes(stats.raw_bytes),
+              arc: formatBytes(stats.archive_bytes),
+              ratio,
+              dedup: stats.deduplicated_refs,
+              ms: stats.elapsed_ms,
+            })
+          : t('status.legacyPackDone', {
+              path: stats.output_path,
+              raw: formatBytes(stats.raw_bytes),
+              arc: formatBytes(stats.archive_bytes),
+              ratio,
+              ms: stats.elapsed_ms,
+            }),
         'success'
       );
       if (m.autoCloseOnSuccess) {
@@ -436,9 +500,15 @@ export function renderPackModal(backdrop, m) {
 
 export function renderExtractToModal(backdrop, m) {
   const arcName = m.archive.split(/[\\/]/).pop() || m.archive;
-  const previewPath = m.toSubfolder
-    ? joinWinPath(m.destDir, m.folderName)
-    : (m.destDir || '').trim();
+  const mode = m.extractMode || (m.toSubfolder ? 'subfolder' : 'here');
+  const computePreview = () => {
+    const base = (m.destDir || '').trim();
+    if (!base) return '—';
+    if (mode === 'subfolder') return joinWinPath(base, m.folderName);
+    if (mode === 'smart') return t('extractTo.previewSmart', { dir: base, folder: m.folderName });
+    return base;
+  };
+  const previewPath = computePreview();
 
   backdrop.innerHTML = `
     <div class="modal-dialog">
@@ -461,11 +531,15 @@ export function renderExtractToModal(backdrop, m) {
         </div>
         <div class="field-box" style="gap:8px">
           <label class="check-line">
-            <input type="radio" name="et-mode" id="et-mode-sub" ${m.toSubfolder ? 'checked' : ''} />
+            <input type="radio" name="et-mode" id="et-mode-smart" ${mode === 'smart' ? 'checked' : ''} />
+            <span>${esc(t('extractTo.modeSmart'))}</span>
+          </label>
+          <label class="check-line">
+            <input type="radio" name="et-mode" id="et-mode-sub" ${mode === 'subfolder' ? 'checked' : ''} />
             <span>${esc(t('extractTo.modeSubfolder', { folder: m.folderName }))}</span>
           </label>
           <label class="check-line">
-            <input type="radio" name="et-mode" id="et-mode-cur" ${!m.toSubfolder ? 'checked' : ''} />
+            <input type="radio" name="et-mode" id="et-mode-cur" ${mode === 'here' ? 'checked' : ''} />
             <span>${esc(t('extractTo.modeCurrent'))}</span>
           </label>
           <label class="check-line" style="margin-top:2px;color:var(--text-secondary)">
@@ -475,7 +549,7 @@ export function renderExtractToModal(backdrop, m) {
         </div>
         <div>
           <div class="field-label" style="margin-bottom:4px">${esc(t('extractTo.previewLabel'))}</div>
-          <div class="path-preview-box mono" id="et-preview" title="${esc(previewPath)}">${esc(previewPath || '—')}</div>
+          <div class="path-preview-box mono" id="et-preview" title="${esc(previewPath)}">${esc(previewPath)}</div>
         </div>
         ${m.errorMsg ? `<div class="alert-err">${esc(m.errorMsg)}</div>` : ''}
       </div>
@@ -495,11 +569,19 @@ export function renderExtractToModal(backdrop, m) {
     renderModal();
   };
   const updatePreview = () => {
-    const p = m.toSubfolder ? joinWinPath(m.destDir, m.folderName) : (m.destDir || '').trim();
+    const curMode = m.extractMode || 'smart';
+    const base = (m.destDir || '').trim();
+    const p = !base
+      ? '—'
+      : curMode === 'subfolder'
+        ? joinWinPath(base, m.folderName)
+        : curMode === 'smart'
+          ? t('extractTo.previewSmart', { dir: base, folder: m.folderName })
+          : base;
     const box = backdrop.querySelector('#et-preview');
     if (box) {
-      box.textContent = p || '—';
-      box.title = p || '';
+      box.textContent = p;
+      box.title = p === '—' ? '' : p;
     }
   };
   const submit = () => {
@@ -509,8 +591,9 @@ export function renderExtractToModal(backdrop, m) {
       renderModal();
       return;
     }
+    const curMode = m.extractMode || 'smart';
     m.errorMsg = null;
-    doQuickExtract(m.archive, !!m.toSubfolder, null, true, dest, !!m.overwrite);
+    doQuickExtract(m.archive, curMode === 'subfolder', null, true, dest, !!m.overwrite, curMode);
   };
 
   backdrop.querySelector('#m-close')?.addEventListener('click', close);
@@ -532,11 +615,18 @@ export function renderExtractToModal(backdrop, m) {
       renderModal();
     }
   });
+  backdrop.querySelector('#et-mode-smart')?.addEventListener('change', () => {
+    m.extractMode = 'smart';
+    m.toSubfolder = false;
+    updatePreview();
+  });
   backdrop.querySelector('#et-mode-sub')?.addEventListener('change', () => {
+    m.extractMode = 'subfolder';
     m.toSubfolder = true;
     updatePreview();
   });
   backdrop.querySelector('#et-mode-cur')?.addEventListener('change', () => {
+    m.extractMode = 'here';
     m.toSubfolder = false;
     updatePreview();
   });
@@ -553,6 +643,13 @@ export function renderPackToModal(backdrop, m) {
     : firstName;
   const ext = packFormatExt(m.format);
   const outPreview = buildPackToOutputPath(m.destDir, m.fileName, m.format);
+  const supportsPassword = m.format !== 'targz';
+  const isMizarFmt = m.format === 'fast' || m.format === 'balanced' || m.format === 'extreme';
+  const isZipFmt = m.format === 'zip';
+  const zipEncMode = m.zipEncMode || 'zipcrypto';
+  const encAlgoLabel = isMizarFmt
+    ? 'XChaCha20'
+    : (isZipFmt ? (zipEncMode === 'aes256' ? 'AES-256' : 'ZipCrypto') : 'AES-256');
   const formats = [
     { id: 'balanced', label: t('packTo.fmtBalanced'), ext: '.mzb' },
     { id: 'fast', label: t('packTo.fmtFast'), ext: '.mzf' },
@@ -601,6 +698,31 @@ export function renderPackToModal(backdrop, m) {
             `).join('')}
           </div>
         </div>
+        ${supportsPassword ? `
+          <div class="field-box" style="padding:9px 11px;gap:8px">
+            <label class="check-line">
+              <input type="checkbox" id="pt-enc" ${m.enableEncrypt ? 'checked' : ''} />
+              <span>${esc(t('packTo.enableEncrypt', { algo: encAlgoLabel }))}</span>
+            </label>
+            ${m.enableEncrypt ? `
+              ${isZipFmt ? `
+                <div class="field-row" style="gap:12px;flex-wrap:wrap">
+                  <label class="check-line"><input type="radio" name="ptzipencmode" id="pt-zip-crypto" ${zipEncMode === 'zipcrypto' ? 'checked' : ''} />${esc(t('pack.zipModeCompat'))}</label>
+                  <label class="check-line"><input type="radio" name="ptzipencmode" id="pt-zip-aes" ${zipEncMode === 'aes256' ? 'checked' : ''} />${esc(t('pack.zipModeAes'))}</label>
+                </div>
+              ` : ''}
+              <div class="field-row">
+                <div class="fluent-input" style="flex:1">
+                  <input type="password" id="pt-pw" value="${esc(m.password || '')}" placeholder="${esc(t('pack.pwPh'))}" />
+                </div>
+                <div class="fluent-input" style="flex:1">
+                  <input type="password" id="pt-pw2" value="${esc(m.passwordConfirm || '')}" placeholder="${esc(t('pack.pwConfirmPh'))}" />
+                </div>
+              </div>
+              ${isZipFmt ? `<div class="scope-hint">${esc(zipEncMode === 'aes256' ? t('pack.zipAesHint') : t('pack.zipCryptoHint'))}</div>` : ''}
+            ` : ''}
+          </div>
+        ` : `<div class="scope-hint">${esc(t('pack.targzNoEncryptHint'))}</div>`}
         <div>
           <div class="field-label" style="margin-bottom:4px">${esc(t('packTo.previewLabel'))}</div>
           <div class="path-preview-box mono" id="pt-preview" title="${esc(outPreview)}">${esc(outPreview || '—')}</div>
@@ -633,16 +755,31 @@ export function renderPackToModal(backdrop, m) {
       box.title = p || '';
     }
   };
+  const compactHeightFor = (fmt, enc) => {
+    if (!enc || fmt === 'targz') return 520;
+    return fmt === 'zip' ? 660 : 585;
+  };
+  const showValidationError = (msg) => {
+    m.errorMsg = msg;
+    if (state.compactMode) {
+      applyCompactMode(true, 530, compactHeightFor(m.format, m.enableEncrypt) + 42);
+    }
+    renderModal();
+  };
   const submit = async () => {
     const dir = (m.destDir || '').trim();
     const rawName = (m.fileName || '').trim();
-    if (!dir) { m.errorMsg = t('packTo.errNoDest'); renderModal(); return; }
-    if (!rawName) { m.errorMsg = t('packTo.errNoName'); renderModal(); return; }
-    if (/[\\/:*?"<>|]/.test(rawName)) { m.errorMsg = t('packTo.errBadName'); renderModal(); return; }
+    if (!dir) { showValidationError(t('packTo.errNoDest')); return; }
+    if (!rawName) { showValidationError(t('packTo.errNoName')); return; }
+    if (/[\\/:*?"<>|]/.test(rawName)) { showValidationError(t('packTo.errBadName')); return; }
+    const wantEncrypt = supportsPassword && !!m.enableEncrypt;
+    if (wantEncrypt) {
+      if (!m.password) { showValidationError(t('pack.errNoPw')); return; }
+      if (m.password !== m.passwordConfirm) { showValidationError(t('pack.errPwMismatch')); return; }
+    }
     const outPath = buildPackToOutputPath(dir, rawName, m.format);
-    const isMizarFmt = m.format === 'fast' || m.format === 'balanced' || m.format === 'extreme';
+    if (!outPath) { showValidationError(t('packTo.errNoName')); return; }
     m.errorMsg = null;
-    state.modal = null;
     state.busy = true;
     showProgressModal(
       isMizarFmt
@@ -657,10 +794,10 @@ export function renderPackToModal(backdrop, m) {
             inputs: m.paths,
             output_path: outPath,
             tier: m.format,
-            enable_encrypt: false,
+            enable_encrypt: wantEncrypt,
             stealth_mode: true,
             multi_scope: false,
-            password: '',
+            password: wantEncrypt ? m.password : '',
             scope_keys: [],
             kdf_high: false,
             build_index: true,
@@ -672,17 +809,28 @@ export function renderPackToModal(backdrop, m) {
           inputs: m.paths,
           outputPath: outPath,
           format: m.format,
+          password: wantEncrypt ? m.password : null,
+          zipEncryption: isZipFmt ? zipEncMode : null,
         });
       }
+      state.modal = null;
       shouldAutoClose = true;
       await closeAppAfterQuickAction();
     } catch (e) {
       const err = parseErr(e);
       setStatus(t('status.packFailed', { msg: err.message }), 'error');
-      openSecurityAlertModal(err, {
-        targetPath: outPath,
-        autoCloseOnDismiss: !state.archive,
-      });
+      if (isSecurityAlertError(err)) {
+        openSecurityAlertModal(err, {
+          targetPath: outPath,
+          autoCloseOnDismiss: !state.archive,
+        });
+      } else {
+        m.errorMsg = err.message;
+        state.modal = m;
+        if (state.compactMode) {
+          applyCompactMode(true, 530, compactHeightFor(m.format, m.enableEncrypt) + 42);
+        }
+      }
     } finally {
       state.busy = false;
       if (!shouldAutoClose) {
@@ -704,6 +852,28 @@ export function renderPackToModal(backdrop, m) {
   });
   backdrop.querySelector('#pt-dest')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
   backdrop.querySelector('#pt-name')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+  backdrop.querySelector('#pt-enc')?.addEventListener('change', (ev) => {
+    m.enableEncrypt = ev.target.checked;
+    if (state.compactMode) {
+      applyCompactMode(true, 530, compactHeightFor(m.format, m.enableEncrypt));
+    }
+    renderModal();
+    if (m.enableEncrypt) {
+      setTimeout(() => document.getElementById('pt-pw')?.focus(), 10);
+    }
+  });
+  backdrop.querySelector('#pt-zip-crypto')?.addEventListener('change', () => {
+    m.zipEncMode = 'zipcrypto';
+    renderModal();
+  });
+  backdrop.querySelector('#pt-zip-aes')?.addEventListener('change', () => {
+    m.zipEncMode = 'aes256';
+    renderModal();
+  });
+  backdrop.querySelector('#pt-pw')?.addEventListener('input', (ev) => { m.password = ev.target.value; });
+  backdrop.querySelector('#pt-pw2')?.addEventListener('input', (ev) => { m.passwordConfirm = ev.target.value; });
+  backdrop.querySelector('#pt-pw')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
+  backdrop.querySelector('#pt-pw2')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); });
   backdrop.querySelector('#pt-browse')?.addEventListener('click', async () => {
     const dir = await invoke('pick_folder_in', {
       initialDir: m.destDir || null,
@@ -717,18 +887,30 @@ export function renderPackToModal(backdrop, m) {
   backdrop.querySelectorAll('[data-pt-fmt]').forEach((btn) => {
     btn.addEventListener('click', () => {
       m.format = btn.dataset.ptFmt;
+      if (m.format === 'targz') {
+        m.enableEncrypt = false;
+        m.password = '';
+        m.passwordConfirm = '';
+      }
+      if (state.compactMode) {
+        applyCompactMode(true, 530, compactHeightFor(m.format, m.enableEncrypt));
+      }
       renderModal();
     });
   });
   backdrop.querySelector('#pt-advanced')?.addEventListener('click', async () => {
-    const tier = (m.format === 'fast' || m.format === 'balanced' || m.format === 'extreme') ? m.format : 'balanced';
-    const outPath = buildPackToOutputPath(m.destDir, m.fileName, tier);
+    const chosenFmt = m.format || 'balanced';
+    const outPath = buildPackToOutputPath(m.destDir, m.fileName, chosenFmt);
     if (state.compactMode) {
       applyCompactMode(false);
     }
     await openPackModal(m.paths, { autoCloseOnSuccess: true });
     if (state.modal && state.modal.type === 'pack') {
-      state.modal.tier = tier;
+      state.modal.tier = chosenFmt;
+      state.modal.enableEncrypt = chosenFmt !== 'targz' && !!m.enableEncrypt;
+      state.modal.zipEncMode = m.zipEncMode || 'zipcrypto';
+      state.modal.password = m.password || '';
+      state.modal.passwordConfirm = m.passwordConfirm || '';
       if (outPath) state.modal.outputPath = outPath;
       renderAll();
     }

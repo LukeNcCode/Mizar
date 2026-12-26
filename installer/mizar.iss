@@ -1,8 +1,8 @@
 ﻿; Mizar Windows Installer Script for Inno Setup 6
-; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user default, with optional all-users & CLI PATH)
+; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user install with consistent HKCU shell integration & user PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.3"
+  #define MyAppVersion "0.2.4"
 #endif
 
 #ifndef MyBuildDir
@@ -31,7 +31,6 @@ DefaultGroupName=Mizar
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\icons\icon.ico

@@ -2,6 +2,34 @@
 
 All notable changes to **Mizar** will be documented in this file.
 
+## [0.2.4] - 2026-12-26
+
+### Added
+- **Unified Settings Center & Customizable Windows Context Menu (`mizar-gui`, `mizar-preview`)**:
+  - Replaced the standalone toolbar language toggle with a unified **Settings** panel (`Ctrl+,` / `Cmd+,`) organizing **General** (Light / Dark / Follow System theme with live OS tracking, built-in 4 languages + external JSON locales, Smart Extract toggle), **System Integration** (per-item Windows Explorer context menu checkboxes, hide-compress-on-archive toggle, Preview Pane toggle), and **Saved Passwords**.
+- **Smart Extract Across GUI, Context Menu, CLI & MCP (`mizar-core`, `mizar-gui`, `mizar-cli`, `mizar-preview`)**:
+  - Archives with 1 top-level file or folder extract directly into the target directory; archives with 2+ top-level items automatically extract into an archive-named subfolder (`Extract Smart`, CLI `mizar extract --smart`, MCP `archive_extract { smart: true }`).
+- **Password-Protected `.zip` & `.7z` Packing + Local Encrypted Password Memory (`mizar-core`, `mizar-gui`)**:
+  - Enabled password-protected `.zip` (streaming PKWARE ZipCrypto with CSPRNG 11-byte headers for Windows Explorer compatibility + WinZip AES-256) and `.7z` (streaming AES-256-SHA256 with mandatory header/filename encryption) creation in both **New Archive** and **Compress to...** modals.
+  - Added Windows DPAPI-protected local password vault (`passwords.dat`) with exact-path-first auto-unlock probing and full management (add, reveal, delete, clear) inside Settings.
+- **Extended Container Format Support & Rich 6-Column Metadata (`mizar-core`, `mizar-gui`, `mizar-preview`)**:
+  - Added preview, extraction, and conversion support for `.tar.xz`, `.tar.zst`, `.apk`, `.apks`, `.aab`, `.jar`, `.war`, `.ear`, `.ipa`, `.epub`, `.cbz`, `.cbr`, `.xpi`, `.crx`, `.whl`, `.nupkg`, and `.vsix` (plus file-signature magic sniffing).
+  - Added customizable/sortable file-list columns and right-hand Inspector rows for **Raw Size**, **Packed Size**, **Modified Date**, **CRC-32 / BLAKE3 Checksum** (with one-click copy), **Comment**, and **Extra Info**, along with 6-column metadata inside the Windows Explorer Preview Pane (`Alt+P`).
+- **AI / Agent-Native CLI & Built-in MCP Server (`mizar-cli`, `skills/mizar-archive/SKILL.md`)**:
+  - Added `--json`, `--prefix` / `--offset` / `--limit`, `--lines` / `--max-bytes`, in-RAM `.docx/.xlsx/.pptx/.pdf` text slicing, `MIZAR_PASSWORD` / `MIZAR_INPUT_PASSWORD` / `MIZAR_OUTPUT_PASSWORD` env support, legacy `.zip/.7z/.tar/.tar.gz` packing in `mizar pack`, and bidirectional `mizar convert --preserve-password`.
+  - Added built-in stdio MCP server (`mizar mcp`) with bounded LRU session caching (single Argon2id derivation + HTTP Range block cache reuse), default read-only sandboxing (`--root` / `--archive`), native MultiScope cryptographic least-privilege isolation, and opt-in jailed `--allow-extract` (`archive_extract`) and `--allow-write` (`archive_pack`, `archive_convert`).
+- **Seamless Unlock-and-Continue GUI Interaction (`mizar-gui`)**:
+  - Triggering extract, single-file extract, double-click open, text/image preview, full-text search, verify, append, remove, compact, or virtual mount on a locked archive now prompts for the password **before** opening OS file/folder pickers, preserves navigation/selection state, and automatically resumes the original action once unlocked.
+  - Added a top **Locked Archive** banner with one-click **Unlock Now** when browsing locked `.zip` / `.7z` / `.rar` or `ContentOnly` `.mzb` archives.
+
+### Fixed & Hardened
+- **Security & Protocol Hardening (`mizar-cli`, `mizar-core`, `mizar-gui`, `mizar-preview`)**:
+  - Fixed MCP pinned-remote isolation (`--archive https://...` no longer enables arbitrary remote SSRF or unconstrained local paths, and scopes HTTP auth strictly to the pinned origin), enforced `--root` requirement for `archive_pack`, re-verified smart-extract paths against `--extract-root`, hardened path jails against dangling symlinks / Windows reparse points / ADS / reserved device names, and enforced strict JSON-RPC 2.0 & parameter type validation (`-32600` / `-32602`).
+  - Hardened `mizar serve` against connection floods, unbounded headers, timing-leaky Basic Auth, HTTP pipelining corruption, and IPv6 bind failures.
+  - Replaced `Box<PreviewHostData>` in `mizar-preview` with reference-counted `Rc<PreviewHostData>` + destroyed guards to eliminate COM STA re-entrancy UAF on `WM_NCDESTROY`, and released `Mutex` locks before out-of-process COM `query` / `AddRef` / `Release` calls.
+  - Hardened streaming ZipCrypto writer with single-handle rewind + Pass-2 CRC/length verification against concurrent source modification, enabled `zeroize` on `aes` & `cbc` crates, added `Drop` zeroization to `Aes256CbcStreamWriter` and `ZipCryptoState`, and sanitized URL credentials/fragments/cloud tokens across CLI, MCP, remote transport errors, and GUI recent history.
+  - Fixed GUI `mizar-os-theme-changed` live OS theme tracking, non-Windows `set_window_theme("system")` unpinning order, `PasswordVault` error propagation on write failure or corrupt lock, and UTF-16 surrogate-pair snippet highlighting.
+
 ## [0.2.3] - 2026-12-15
 
 ### Added

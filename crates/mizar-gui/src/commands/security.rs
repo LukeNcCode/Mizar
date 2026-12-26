@@ -23,7 +23,7 @@ pub async fn change_archive_password(
     old_password: Option<String>,
     new_password: String,
 ) -> Result<RekeyResultDto, CmdError> {
-    let (arc_path, old_pw, cached_pw) = {
+    let (expected_gen, arc_path, old_pw, cached_pw, old_mount) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         if guard.remote_url.is_some() {
             return Err(CmdError::loc(
@@ -31,6 +31,14 @@ pub async fn change_archive_password(
                 "遠端壓縮包不支援修改密碼",
                 "Password cannot be changed on remote archives",
                 "リモートアーカイブのパスワードは変更できません",
+            ));
+        }
+        if guard.archive.is_none() {
+            return Err(CmdError::loc(
+                "请先打开一个本地加密 Mizar 压缩包",
+                "請先開啟一個本機加密 Mizar 壓縮包",
+                "Open a local encrypted Mizar archive first",
+                "ローカルの暗号化 Mizar アーカイブを開いてください",
             ));
         }
         let Some(p) = guard.archive_path.clone() else {
@@ -62,11 +70,17 @@ pub async fn change_archive_password(
                 )
             })?;
         let cached = guard.archive_password.clone();
-        guard.unmount_if_active();
+        let m = guard.take_mount_for_unmount();
         guard.archive = None;
         guard.latest_archive = None;
-        (p, pw, cached)
+        (guard.session_gen, p, pw, cached, m)
     };
+    if let Some(mut m) = old_mount {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
 
     let new_pw = Zeroizing::new(new_password);
     let p_clone = arc_path.clone();
@@ -86,7 +100,7 @@ pub async fn change_archive_password(
     let st = match res {
         Ok(s) => s,
         Err(e) => {
-            // Restore the previously open archive handle so the session stays intact.
+            // Restore the previously open archive handle only if the session hasn't moved on.
             let p_re = arc_path.clone();
             if let Ok(Ok((arc, snaps))) = tauri::async_runtime::spawn_blocking(move || {
                 let a = MizarArchive::open(&p_re, cached_pw.as_deref().map(|s| s.as_str()))?;
@@ -96,16 +110,23 @@ pub async fn change_archive_password(
             .await
             {
                 let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-                guard.latest_archive = Some(arc.clone());
-                guard.archive = Some(arc);
-                guard.active_version = snaps;
-                guard.total_snapshots = snaps;
+                if guard.session_gen == expected_gen {
+                    guard.latest_archive = Some(arc.clone());
+                    guard.archive = Some(arc);
+                    guard.active_version = snaps;
+                    guard.total_snapshots = snaps;
+                }
             }
             return Err(CmdError::from_mizar(e));
         }
     };
 
-    // Reopen seamlessly with the new password!
+    if state.remember_passwords_enabled() {
+        let mut vault = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = vault.record(&new_pw, Some(&arc_path), None);
+    }
+
+    // Reopen seamlessly with the new password if the session is still the same!
     let p_reopen = arc_path.clone();
     let npw_reopen = new_pw.clone();
     if let Ok(Ok((arc, snaps))) = tauri::async_runtime::spawn_blocking(move || {
@@ -116,11 +137,13 @@ pub async fn change_archive_password(
     .await
     {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.latest_archive = Some(arc.clone());
-        guard.archive = Some(arc);
-        guard.archive_password = Some(new_pw);
-        guard.active_version = snaps;
-        guard.total_snapshots = snaps;
+        if guard.session_gen == expected_gen {
+            guard.latest_archive = Some(arc.clone());
+            guard.archive = Some(arc);
+            guard.archive_password = Some(new_pw);
+            guard.active_version = snaps;
+            guard.total_snapshots = snaps;
+        }
     }
 
     Ok(RekeyResultDto {
@@ -141,6 +164,14 @@ fn resolve_local_master_pw(
             "網路直讀壓縮包不支援遠端修改鑰匙圈",
             "Remote archives do not support modifying key rings",
             "リモートアーカイブのキーリングは変更できません",
+        ));
+    }
+    if guard.archive.is_none() {
+        return Err(CmdError::loc(
+            "请先打开一个本地多密码分权限压缩包",
+            "請先開啟一個本機多密碼分權限壓縮包",
+            "Open a local multi-key archive first",
+            "ローカルのマルチキーアーカイブを開いてください",
         ));
     }
     let Some(p) = guard.archive_path.clone() else {
@@ -297,9 +328,8 @@ pub async fn mount_current_archive(
     state: State<'_, AppState>,
     drive_letter: Option<String>,
 ) -> Result<MountInfoDto, CmdError> {
-    let (arc, label) = {
+    let (expected_gen, arc, label, old_mount) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.unmount_if_active();
         let Some(arc) = guard.archive.clone() else {
             return Err(CmdError::loc(
                 "请先打开一个 Mizar 压缩包",
@@ -319,8 +349,15 @@ pub async fn mount_current_archive(
                 .unwrap_or("archive.mzb")
                 .to_string()
         };
-        (arc, lbl)
+        let m = guard.take_mount_for_unmount();
+        (guard.session_gen, arc, lbl, m)
     };
+    if let Some(mut m) = old_mount {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
 
     let pref = drive_letter
         .as_deref()
@@ -341,9 +378,28 @@ pub async fn mount_current_archive(
         file_count: info.file_count,
         archive_label: info.archive_label.clone(),
     };
-    {
+    let displaced = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.mounted = Some(mounted);
+        if guard.session_gen == expected_gen {
+            let prev = guard.mounted.replace(mounted);
+            (false, prev)
+        } else {
+            (true, Some(mounted))
+        }
+    };
+    if let Some(mut m) = displaced.1 {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = m.unmount();
+        })
+        .await;
+    }
+    if displaced.0 {
+        return Err(CmdError::loc(
+            "会话已切换，已取消本次挂载",
+            "工作階段已切換，已取消此次掛載",
+            "Archive session changed; mount cancelled",
+            "アーカイブが切り替わったためマウントを中止しました",
+        ));
     }
     let _ = open_with_os_default(Path::new(&dto.drive_root));
     Ok(dto)

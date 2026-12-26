@@ -4,7 +4,7 @@
 
 ## 打包与转换
 
-### `mizar pack` — 创建压缩包
+### `mizar pack` — 创建压缩包（Mizar 与传统格式全支持）
 
 ```bash
 # 默认均衡档 (.mzb)
@@ -13,27 +13,38 @@ mizar pack ./src ./docs -o backup
 # 指定档位：fast (.mzf) | balanced (.mzb) | extreme (.mzx)
 mizar pack ./data -o archive --tier extreme
 
-# 开启隐身加密（省略 -p 将以安全无回显方式提示输入密码）
+# 开启隐身加密（省略 -p 将以安全无回显方式提示输入密码，或通过 MIZAR_PASSWORD 传入）
 mizar pack ./secret -o vault --encrypt --kdf-high
+
+# 打包传统格式（按输出后缀自动识别，也可用 -f/--format 显式指定）
+mizar pack ./docs -o share.zip --encrypt --zip-encryption zipcrypto   # Windows 资源管理器兼容
+mizar pack ./docs -o secure.zip --encrypt --zip-encryption aes256     # WinZip AES-256
+mizar pack ./docs -o archive.7z --encrypt                             # AES-256-SHA256 强制加密文件名
+mizar pack ./docs -o bundle.tar.gz
 
 # 多钥匙分权限打包（-p 为管理员主密码）
 mizar pack ./project -o shared --encrypt --encrypt-mode multi \
   --scope-key "财务:fin_pass:finance,public" \
   --scope-key "研发:dev_pass:src,public"
 
-# 打包并按 100 MiB 自动分卷
-mizar pack ./videos -o media --split 100M
+# 打包并按 100 MiB 自动分卷（支持 --json 输出）
+mizar pack ./videos -o media --split 100M --json
 ```
 
-常用参数：`--tier <fast|balanced|extreme>`、`--encrypt`、`--encrypt-mode <stealth|content|multi>`、`--kdf-high`、`--no-index`、`--split <SIZE>`。
+常用参数：`--format <fast|balanced|extreme|zip|7z|tar|tar.gz>`、`--tier <fast|balanced|extreme>`、`--encrypt`、`--encrypt-mode <stealth|content|multi>`、`--zip-encryption <zipcrypto|aes256>`、`--kdf-high`、`--no-index`、`--split <SIZE>`、`--json`。
 
-### `mizar convert` — 流式转换传统压缩包
+### `mizar convert` — 双向格式转换
 
-零临时文件将 `.zip` / `.7z` / `.rar` / `.tar` / `.tar.gz` / `.tar.xz` / `.tar.zst` 及常见 ZIP 容器（`.apk` / `.jar` / `.epub` 等）转为 Mizar 格式：
+支持在 Mizar（`.mzf / .mzb / .mzx`）与传统格式（`.zip / .7z / .rar / .tar / .tar.gz / .tar.xz / .tar.zst` 及 `.apk / .jar / .epub` 等容器）之间互转，**传统 → Mizar 走零临时文件流式管线**：
 
 ```bash
+# 传统 -> Mizar（零临时文件流式转换）
 mizar convert legacy.zip -o converted --tier balanced
-mizar convert encrypted.7z -o vault --tier extreme --input-password oldpass --encrypt
+mizar convert encrypted.7z -o vault --tier extreme --input-password oldpass --preserve-password
+
+# Mizar -> 传统格式（支持保留原密码，加密 .zip 默认 AES-256，可选 --zip-encryption zipcrypto）
+mizar convert vault.mzb -o share.zip --preserve-password --zip-encryption zipcrypto
+mizar convert vault.mzb -o archive.7z --preserve-password --overwrite --json
 ```
 
 ## 浏览、搜索与解压
@@ -51,8 +62,9 @@ mizar cat archive.mzb docs/readme.md
 mizar cat archive.mzb logs/app.log --lines 100:200 --max-bytes 32768 --json
 mizar cat archive.mzb docs/contract.pdf --lines 1:60 --json
 
-# 解压全部或按路径精准提取（远程 URL 下只下载所选文件分块，支持 --json）
+# 解压全部、智能解压（--smart）或按路径精准提取（远程 URL 下只下载所选文件分块，支持 --json）
 mizar extract archive.mzb -d ./out
+mizar extract archive.zip -d ./out --smart
 mizar extract https://nas.example.com/data.mzb -d ./out -s docs/spec.pdf --json
 
 # 放行合法高压缩率归档

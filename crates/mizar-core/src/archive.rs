@@ -92,7 +92,10 @@ impl MizarArchive {
         let archive_size = reader.len();
         if archive_size < (HEADER_SIZE + FOOTER_SIZE) as u64
             || footer_offset < HEADER_SIZE as u64
-            || footer_offset + FOOTER_SIZE as u64 > archive_size
+            || footer_offset
+                .checked_add(FOOTER_SIZE as u64)
+                .map(|end| end > archive_size)
+                .unwrap_or(true)
         {
             return Err(MizarError::Format(FormatError::Malformed(
                 "invalid archive size or snapshot footer offset".into(),
@@ -456,7 +459,12 @@ impl MizarArchive {
                 ));
             }
             let snap = if cur_off == self.footer_offset {
-                let raw_bytes: u64 = self.manifest.entries.iter().map(|e| e.size).sum();
+                let raw_bytes: u64 = self
+                    .manifest
+                    .entries
+                    .iter()
+                    .map(|e| e.size)
+                    .fold(0u64, u64::saturating_add);
                 let prev = self.footer.prev_footer_offset;
                 chain.push((
                     cur_off,
@@ -470,7 +478,12 @@ impl MizarArchive {
             } else {
                 Self::open_reader_at_footer(self.reader.clone(), cur_off, None, self.keys.clone())?
             };
-            let raw_bytes: u64 = snap.manifest.entries.iter().map(|e| e.size).sum();
+            let raw_bytes: u64 = snap
+                .manifest
+                .entries
+                .iter()
+                .map(|e| e.size)
+                .fold(0u64, u64::saturating_add);
             chain.push((
                 cur_off,
                 snap.manifest.entries.len(),
@@ -575,6 +588,52 @@ impl MizarArchive {
 
     pub fn files(&self) -> &[FileEntry] {
         &self.manifest.entries
+    }
+
+    pub fn chunks(&self) -> &[ChunkEntry] {
+        &self.chunks
+    }
+
+    /// Computes `(compressed_bytes, is_solid_shared)` for `entry`.
+    /// When a file owns its chunks exclusively, the byte count is exact; when extents share a
+    /// solid block with sibling files, returns the proportional compressed byte share and `true`.
+    pub fn file_compressed_size(&self, entry: &FileEntry) -> (u64, bool) {
+        if entry.size == 0 || entry.extents.is_empty() {
+            return (0, false);
+        }
+        let mut total = 0u64;
+        let mut is_solid = false;
+        for ext in &entry.extents {
+            let Some(chunk) = self.chunks.get(ext.chunk_id as usize) else {
+                continue;
+            };
+            if chunk.raw_len == 0 {
+                continue;
+            }
+            if ext.len >= chunk.raw_len {
+                total = total.saturating_add(chunk.comp_len as u64);
+            } else {
+                is_solid = true;
+                let share = ((chunk.comp_len as u128) * (ext.len as u128)
+                    + (chunk.raw_len as u128) / 2)
+                    / (chunk.raw_len as u128);
+                total = total.saturating_add(share as u64);
+            }
+        }
+        (total, is_solid)
+    }
+
+    /// Returns the distinct compression codecs used across `entry`'s extents in encounter order.
+    pub fn file_codecs(&self, entry: &FileEntry) -> Vec<mizar_format::Codec> {
+        let mut out = Vec::new();
+        for ext in &entry.extents {
+            if let Some(chunk) = self.chunks.get(ext.chunk_id as usize) {
+                if !out.contains(&chunk.codec) {
+                    out.push(chunk.codec);
+                }
+            }
+        }
+        out
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -758,32 +817,36 @@ impl MizarArchive {
 
         if entry.extents.len() == 1 {
             let ext = &entry.extents[0];
-            if ext.offset_in_chunk == 0 {
-                let decoded = self.read_and_decode_chunk(ext.chunk_id, None)?;
-                if ext.len as usize == decoded.len()
-                    && self
-                        .chunks
-                        .get(ext.chunk_id as usize)
-                        .is_some_and(|c| c.blake3 == entry.file_blake3)
-                {
-                    // Cryptographically equivalent: `read_and_decode_chunk` already verified
-                    // `blake3(&decoded) == chunk_entry.blake3 == entry.file_blake3`!
-                    return Ok(decoded);
-                }
+            if ext.offset_in_chunk == 0
+                && self
+                    .chunks
+                    .get(ext.chunk_id as usize)
+                    .is_some_and(|c| c.raw_len == ext.len && c.blake3 == entry.file_blake3)
+            {
+                // Cryptographically equivalent: `read_and_decode_chunk` verifies
+                // `blake3(&decoded) == chunk_entry.blake3 == entry.file_blake3`, and checking
+                // chunk metadata first avoids double-decoding solid chunks!
+                return self.read_and_decode_chunk(ext.chunk_id, None);
             }
         }
 
         let mut out = Vec::with_capacity(entry.size.min(64 * 1024 * 1024) as usize);
-        let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
+        // Bounded 2-slot chunk cache prevents unbounded RAM growth when an adversarial file
+        // references dozens of distinct 64 MiB chunks!
+        let mut last_chunks: Vec<(u32, Vec<u8>)> = Vec::with_capacity(2);
 
         for ext in &entry.extents {
-            let chunk_bytes = if let Some(cached) = cache.get(&ext.chunk_id) {
-                cached
+            let pos = if let Some(idx) = last_chunks.iter().position(|(id, _)| *id == ext.chunk_id) {
+                idx
             } else {
                 let decoded = self.read_and_decode_chunk(ext.chunk_id, None)?;
-                cache.insert(ext.chunk_id, decoded);
-                cache.get(&ext.chunk_id).unwrap()
+                if last_chunks.len() >= 2 {
+                    last_chunks.remove(0);
+                }
+                last_chunks.push((ext.chunk_id, decoded));
+                last_chunks.len() - 1
             };
+            let chunk_bytes = &last_chunks[pos].1;
             let start = ext.offset_in_chunk as usize;
             let end = start
                 .checked_add(ext.len as usize)
@@ -825,21 +888,26 @@ impl MizarArchive {
             return Err(MizarError::PasswordRequired);
         }
 
-        let target_len = (entry.size as usize).min(max_bytes);
+        let target_len = entry.size.min(max_bytes as u64) as usize;
         let mut out = Vec::with_capacity(target_len.min(1024 * 1024));
-        let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
+        // Bounded 2-slot chunk cache prevents zero-click OOM when an untrusted preview file spans many chunks.
+        let mut last_chunks: Vec<(u32, Vec<u8>)> = Vec::with_capacity(2);
 
         for ext in &entry.extents {
             if out.len() >= target_len {
                 break;
             }
-            let chunk_bytes = if let Some(cached) = cache.get(&ext.chunk_id) {
-                cached
+            let pos = if let Some(idx) = last_chunks.iter().position(|(id, _)| *id == ext.chunk_id) {
+                idx
             } else {
                 let decoded = self.read_and_decode_chunk(ext.chunk_id, None)?;
-                cache.insert(ext.chunk_id, decoded);
-                cache.get(&ext.chunk_id).unwrap()
+                if last_chunks.len() >= 2 {
+                    last_chunks.remove(0);
+                }
+                last_chunks.push((ext.chunk_id, decoded));
+                last_chunks.len() - 1
             };
+            let chunk_bytes = &last_chunks[pos].1;
             let start = ext.offset_in_chunk as usize;
             let end = start
                 .checked_add(ext.len as usize)
@@ -946,19 +1014,27 @@ impl MizarArchive {
                                 match plan.evaluate(&loaded_buckets, idx_dir.num_buckets) {
                                     None => {
                                         for local in 0..*count_cids {
-                                            union_set.insert(*base_cid + local);
+                                            if let Some(cid) = base_cid.checked_add(local) {
+                                                union_set.insert(cid);
+                                            }
                                         }
                                     }
                                     Some(bm) => {
                                         pruned_any = true;
                                         for local in bm.iter() {
-                                            union_set.insert(*base_cid + local);
+                                            if local < *count_cids {
+                                                if let Some(cid) = base_cid.checked_add(local) {
+                                                    union_set.insert(cid);
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             } else {
                                 for local in 0..*count_cids {
-                                    union_set.insert(*base_cid + local);
+                                    if let Some(cid) = base_cid.checked_add(local) {
+                                        union_set.insert(cid);
+                                    }
                                 }
                             }
                         }
@@ -1030,7 +1106,7 @@ impl MizarArchive {
                         matched_exts.push((base_line, ext));
                         chunks_to_load.insert(ext.chunk_id);
                     }
-                    base_line += ext.line_count as usize;
+                    base_line = base_line.saturating_add(ext.line_count as usize);
                 }
                 if !matched_exts.is_empty() {
                     candidate_extents.push((entry, matched_exts));
@@ -1054,46 +1130,77 @@ impl MizarArchive {
         }
 
         let candidate_chunks_count = chunks_to_load.len();
-        let chunk_ids: Vec<u32> = chunks_to_load.into_iter().collect();
+        const SEARCH_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
 
-        // Stage 2: Read raw candidate payloads sequentially on calling thread (STA COM IStream safe!),
-        // then decrypt, decompress, and BLAKE3-verify in parallel across all CPU cores!
-        let raw_candidates: Vec<(u32, Vec<u8>)> = chunk_ids
-            .into_iter()
-            .map(|cid| Ok((cid, self.read_raw_chunk(cid)?)))
-            .collect::<Result<Vec<_>, MizarError>>()?;
-
-        let decoded_map: HashMap<u32, Vec<u8>> = raw_candidates
-            .into_par_iter()
-            .map(|(cid, raw_payload)| -> Result<(u32, Vec<u8>), MizarError> {
-                let data = self.decode_raw_chunk(cid, raw_payload, None)?;
-                Ok((cid, data))
-            })
-            .collect::<Result<HashMap<_, _>, _>>()?;
-
-        // Exact line-by-line verification using precomputed extent line offsets!
+        // Exact line-by-line verification in bounded 128 MiB decoded-chunk windows so searching
+        // adversarial or huge archives never OOMs (and exits early once `max_matches` is reached!).
         let mut hits = Vec::new();
-        'outer: for (entry, matched_exts) in candidate_extents {
-            for (base_line, ext) in matched_exts {
-                if let Some(chunk) = decoded_map.get(&ext.chunk_id) {
-                    let s = ext.offset_in_chunk as usize;
-                    let Some(e) = s.checked_add(ext.len as usize) else {
-                        continue;
-                    };
-                    if s > chunk.len() || e > chunk.len() {
-                        continue;
+        let mut hit_limit_reached = false;
+        let mut idx = 0usize;
+        while idx < candidate_extents.len() && !hit_limit_reached {
+            let batch_start = idx;
+            let mut batch_cids: BTreeSet<u32> = BTreeSet::new();
+            let mut batch_bytes = 0u64;
+            while idx < candidate_extents.len() {
+                let mut added = 0u64;
+                let mut new_cids = BTreeSet::new();
+                for (_, ext) in &candidate_extents[idx].1 {
+                    if !batch_cids.contains(&ext.chunk_id) && new_cids.insert(ext.chunk_id) {
+                        added = added.saturating_add(
+                            self.chunks
+                                .get(ext.chunk_id as usize)
+                                .map(|c| c.raw_len as u64)
+                                .unwrap_or(0),
+                        );
                     }
-                    let text = String::from_utf8_lossy(&chunk[s..e]);
-                    for (local_idx, line) in text.lines().enumerate() {
-                        if matcher.is_match(line) {
-                            hits.push(SearchHit {
-                                path: entry.path.clone(),
-                                line_number: base_line + local_idx + 1,
-                                line_text: line.to_string(),
-                            });
-                            if let Some(limit) = opts.max_matches {
-                                if hits.len() >= limit {
-                                    break 'outer;
+                }
+                if idx > batch_start && batch_bytes.saturating_add(added) > SEARCH_WINDOW_BYTES {
+                    break;
+                }
+                batch_cids.extend(new_cids);
+                batch_bytes = batch_bytes.saturating_add(added);
+                idx += 1;
+            }
+
+            // Read raw payloads sequentially on calling thread (STA COM IStream safe!), then decode in parallel!
+            let raw_batch: Vec<(u32, Vec<u8>)> = batch_cids
+                .into_iter()
+                .map(|cid| Ok((cid, self.read_raw_chunk(cid)?)))
+                .collect::<Result<Vec<_>, MizarError>>()?;
+
+            let decoded_map: HashMap<u32, Vec<u8>> = raw_batch
+                .into_par_iter()
+                .map(|(cid, raw_payload)| -> Result<(u32, Vec<u8>), MizarError> {
+                    let data = self.decode_raw_chunk(cid, raw_payload, None)?;
+                    Ok((cid, data))
+                })
+                .collect::<Result<HashMap<_, _>, _>>()?;
+
+            'wave: for (entry, matched_exts) in &candidate_extents[batch_start..idx] {
+                for (base_line, ext) in matched_exts {
+                    if let Some(chunk) = decoded_map.get(&ext.chunk_id) {
+                        let s = ext.offset_in_chunk as usize;
+                        let Some(e) = s.checked_add(ext.len as usize) else {
+                            continue;
+                        };
+                        if s > chunk.len() || e > chunk.len() {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&chunk[s..e]);
+                        for (local_idx, line) in text.lines().enumerate() {
+                            if matcher.is_match(line) {
+                                hits.push(SearchHit {
+                                    path: entry.path.clone(),
+                                    line_number: base_line
+                                        .saturating_add(local_idx)
+                                        .saturating_add(1),
+                                    line_text: line.to_string(),
+                                });
+                                if let Some(limit) = opts.max_matches {
+                                    if hits.len() >= limit {
+                                        hit_limit_reached = true;
+                                        break 'wave;
+                                    }
                                 }
                             }
                         }
@@ -1106,51 +1213,29 @@ impl MizarArchive {
         if !candidate_rich_docs.is_empty()
             && opts.max_matches.map(|m| hits.len() < m).unwrap_or(true)
         {
-            let rich_hits: Vec<Vec<SearchHit>> = candidate_rich_docs
-                .par_iter()
-                .map(|entry| {
-                    let mut buf = Vec::with_capacity(entry.size as usize);
-                    for ext in &entry.extents {
-                        let Some(chunk) = decoded_map.get(&ext.chunk_id) else {
-                            return Vec::new();
-                        };
-                        let s = ext.offset_in_chunk as usize;
-                        let Some(e) = s.checked_add(ext.len as usize) else {
-                            return Vec::new();
-                        };
-                        if s > chunk.len() || e > chunk.len() {
-                            return Vec::new();
-                        }
-                        buf.extend_from_slice(&chunk[s..e]);
+            for entry in candidate_rich_docs {
+                if let Some(limit) = opts.max_matches {
+                    if hits.len() >= limit {
+                        break;
                     }
-                    let Some(doc_text) = extract_document_text(&entry.path, &buf) else {
-                        return Vec::new();
-                    };
-                    let mut local = Vec::new();
-                    for (idx, line) in doc_text.lines().enumerate() {
-                        if matcher.is_match(line) {
-                            local.push(SearchHit {
-                                path: entry.path.clone(),
-                                line_number: idx + 1,
-                                line_text: line.to_string(),
-                            });
-                            if let Some(limit) = opts.max_matches {
-                                if local.len() >= limit {
-                                    break;
-                                }
+                }
+                let Ok(buf) = self.read_file(&entry.path) else {
+                    continue;
+                };
+                let Some(doc_text) = extract_document_text(&entry.path, &buf) else {
+                    continue;
+                };
+                for (line_idx, line) in doc_text.lines().enumerate() {
+                    if matcher.is_match(line) {
+                        hits.push(SearchHit {
+                            path: entry.path.clone(),
+                            line_number: line_idx + 1,
+                            line_text: line.to_string(),
+                        });
+                        if let Some(limit) = opts.max_matches {
+                            if hits.len() >= limit {
+                                break;
                             }
-                        }
-                    }
-                    local
-                })
-                .collect();
-
-            'rich_outer: for batch in rich_hits {
-                for h in batch {
-                    hits.push(h);
-                    if let Some(limit) = opts.max_matches {
-                        if hits.len() >= limit {
-                            break 'rich_outer;
                         }
                     }
                 }
@@ -1244,7 +1329,7 @@ impl MizarArchive {
                         let s = ext.offset_in_chunk as usize;
                         let e = s + ext.len as usize;
                         hasher.update(&chunk[s..e]);
-                        total_raw += ext.len as u64;
+                        total_raw = total_raw.saturating_add(ext.len as u64);
                     }
                 }
                 if *hasher.finalize().as_bytes() != entry.file_blake3 {

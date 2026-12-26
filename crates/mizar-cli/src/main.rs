@@ -1,3 +1,5 @@
+mod agent_ops;
+mod mcp;
 mod serve;
 
 use std::io::{self, Write};
@@ -7,20 +9,27 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
 use mizar_core::legacy::{
-    convert_legacy_to_mizar_with_progress, detect_legacy_format,
-    extract_legacy_selected_with_progress, extract_legacy_with_progress, list_legacy,
+    detect_legacy_format, list_legacy, read_legacy_file, read_legacy_file_prefix, ZipEncryptionMode,
 };
 use mizar_core::{
     add_multi_scope_key, append_paths, change_archive_password_with_progress, compact_archive,
     is_http_url, list_multi_scope_keys, merge_archive_volumes_with_progress, mount_archive_drive,
-    pack_paths, parse_volume_size, remove_paths, reset_multi_scope_key_password,
-    revoke_multi_scope_key, search_multiple_archives, split_archive_volumes_with_progress,
-    DiffKind, ExtractOptions, MizarArchive, MultiSearchOptions, PackOptions, RemoteAuth,
-    RemoteOptions, ScopeKeySpec, SearchOptions,
+    parse_volume_size, remove_paths, reset_multi_scope_key_password, revoke_multi_scope_key,
+    split_archive_volumes_with_progress, ExtractOptions, MizarArchive, RemoteAuth, RemoteOptions,
+    ScopeKeySpec,
 };
-use mizar_crypto::KdfPreset;
 use mizar_format::{EncryptionMode, Tier};
 use zeroize::Zeroizing;
+
+use agent_ops::{
+    build_diff_report, build_history_report, build_legacy_info, build_legacy_list,
+    build_mizar_info, build_mizar_list, build_multi_search, build_single_search,
+    build_verify_report, convert_unified, extract_legacy_report, extract_mizar_report,
+    pack_unified, parse_line_range, read_legacy_snippet, read_mizar_snippet, resolve_env_password,
+    resolve_smart_extract_dir, sanitize_archive_display, TargetArchiveFormat,
+    UnifiedConvertRequest, UnifiedPackRequest,
+};
+use mcp::{run_mcp_stdio, McpServerConfig};
 
 #[derive(Args, Default, Clone)]
 struct RemoteAuthArgs {
@@ -39,25 +48,25 @@ struct RemoteAuthArgs {
 }
 
 impl RemoteAuthArgs {
-    fn to_options(&self) -> RemoteOptions {
+    fn into_options(mut self) -> RemoteOptions {
         let http_pass = self
             .http_pass
-            .clone()
+            .take()
             .or_else(|| std::env::var("MIZAR_HTTP_PASS").ok())
             .filter(|s| !s.is_empty());
         let http_token = self
             .http_token
-            .clone()
+            .take()
             .or_else(|| std::env::var("MIZAR_HTTP_TOKEN").ok())
             .filter(|s| !s.trim().is_empty());
         RemoteOptions {
             auth: RemoteAuth {
-                username: self.http_user.clone(),
+                username: self.http_user.take(),
                 password: http_pass.map(Zeroizing::new),
                 bearer_token: http_token.map(Zeroizing::new),
                 extra_headers: Vec::new(),
             },
-            proxy: self.proxy.clone(),
+            proxy: self.proxy.take(),
             ..Default::default()
         }
     }
@@ -76,68 +85,104 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Pack one or more files or directories into a Mizar archive (.mzf / .mzb / .mzx)
+    /// Pack files or directories into Mizar (.mzf/.mzb/.mzx) or legacy (.zip/.7z/.tar/.tar.gz) archives
     Pack {
         /// One or more source files or directories to pack
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
-        /// Output archive path (auto-appends .mzf / .mzb / .mzx based on tier)
+        /// Output archive path (auto-detects .zip/.7z/.tar/.tar.gz/.mzf/.mzb/.mzx, or appends extension for --format/--tier)
         #[arg(short, long)]
         output: PathBuf,
-        /// Compression tier: fast (.mzf), balanced (.mzb, default), extreme (.mzx)
-        #[arg(short, long, default_value = "balanced")]
-        tier: Tier,
-        /// Enable encryption (defaults to full stealth encryption hiding filenames & index)
+        /// Output format: fast/mzf, balanced/mzb, extreme/mzx, zip, 7z, tar, or tar.gz (overrides extension & --tier)
+        #[arg(short = 'f', long)]
+        format: Option<String>,
+        /// Mizar compression tier when packing native archives: fast (.mzf), balanced (.mzb, default), extreme (.mzx)
+        #[arg(short, long)]
+        tier: Option<Tier>,
+        /// Enable encryption (Mizar stealth/content/multi, .zip ZipCrypto/AES-256, or .7z AES-256-SHA256)
         #[arg(short, long)]
         encrypt: bool,
-        /// Encryption mode when --encrypt is used: stealth (default), content, or multi
+        /// Encryption mode for native Mizar archives when --encrypt is used: stealth (default), content, or multi
         #[arg(long, default_value = "stealth")]
         encrypt_mode: EncryptionMode,
-        /// Password (prefer omitting -p to enter securely without echoing or exposing in process args)
+        /// ZIP encryption mode when packing encrypted .zip: zipcrypto (Windows Explorer compatible, default) or aes256
+        #[arg(long, default_value = "zipcrypto")]
+        zip_encryption: String,
+        /// Password (prefer omitting -p or using MIZAR_PASSWORD to avoid exposing secrets in process args)
         #[arg(short, long)]
         password: Option<String>,
-        /// Add a scoped access key (repeatable): "Label:Password:dir1,dir2" (enables MultiScope mode; -p is Master key)
+        /// Add a scoped access key (repeatable, Mizar only): "Label:Password:dir1,dir2" (enables MultiScope; -p is Master key)
         #[arg(long = "scope-key", alias = "key")]
         scope_key: Vec<String>,
-        /// Use high-security Argon2id KDF (256 MiB RAM, slower unlock, stronger against GPU cracking)
+        /// Use high-security Argon2id KDF (256 MiB RAM, Mizar only)
         #[arg(long)]
         kdf_high: bool,
-        /// Disable embedded full-text search index (enabled by default)
+        /// Disable embedded full-text search index (Mizar only; enabled by default)
         #[arg(long)]
         no_index: bool,
-        /// Optional split volume size (e.g. 50M, 190M, 1.9G) producing .001, .002, ...
+        /// Optional split volume size (Mizar only, e.g. 50M, 190M, 1.9G)
         #[arg(long)]
         split: Option<String>,
+        /// Output structured JSON (disables interactive password prompts; use MIZAR_PASSWORD)
+        #[arg(long)]
+        json: bool,
     },
-    /// List files inside a local or remote http(s):// Mizar archive (zero full download)
+    /// List files inside a local or remote http(s):// archive (zero full download)
     Ls {
         /// Local archive path or http(s):// URL
         archive: String,
+        /// Filter entries by directory or path prefix (e.g. "src/" or "docs/api")
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Pagination offset (number of matching entries to skip)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of entries to return
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Output structured JSON (implies non-interactive password handling; use MIZAR_PASSWORD)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Show detailed metadata and security info of a local or remote Mizar archive
+    /// Show detailed metadata and security info of a local or remote archive
     Info {
         /// Local archive path or http(s):// URL
         archive: String,
+        /// Output structured JSON (implies non-interactive password handling; use MIZAR_PASSWORD)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Stream a single file directly to stdout without extracting or downloading the full archive
+    /// Stream a single file (or bounded line/byte slice) directly to stdout without extracting
     Cat {
         /// Local archive path or http(s):// URL
         archive: String,
         file: String,
+        /// Optional 1-indexed line slice (e.g. "1:80", "50:", ":40", or "42"). Also extracts readable text from .docx/.xlsx/.pptx/.pdf.
+        #[arg(long)]
+        lines: Option<String>,
+        /// Optional maximum bytes to output (prevents dumping multi-MB files)
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        /// Output structured JSON metadata + text slice (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Extract all or selected files from a local or remote Mizar archive with Zip-Slip & Zip-Bomb guards
+    /// Extract all or selected files from a local or remote archive with Zip-Slip & Zip-Bomb guards
     Extract {
         /// Local archive path or http(s):// URL
         archive: String,
@@ -147,17 +192,24 @@ enum Commands {
         /// Optional archive-internal file or folder path(s) to extract selectively (repeatable; skips other remote chunks!)
         #[arg(short = 's', long = "select")]
         select: Vec<String>,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         /// Overwrite existing files in destination directory
         #[arg(long)]
         overwrite: bool,
+        /// Smart Extract: single top-level file/folder extracts directly; 2+ top-level items extract into an archive-named subfolder
+        #[arg(long)]
+        smart: bool,
         /// Maximum total extracted bytes safety cap (default 100 GiB)
         #[arg(long)]
         max_size: Option<u64>,
         /// Allow unusually high (>1000x) expansion ratio for legitimate sparse data
         #[arg(long)]
         allow_high_ratio: bool,
+        /// Output structured JSON (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
@@ -178,6 +230,10 @@ enum Commands {
         /// Maximum number of hits to display
         #[arg(short = 'n', long)]
         limit: Option<usize>,
+        /// Output structured JSON (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
@@ -187,38 +243,61 @@ enum Commands {
     Verify {
         /// Local archive path or http(s):// URL
         archive: String,
+        /// Output structured JSON (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
-    /// Stream-convert a legacy .zip / .7z / .rar / .tar / .tar.gz archive into .mzf / .mzb / .mzx (zero temp files)
+    /// Convert between Mizar (.mzf/.mzb/.mzx) and legacy (.zip/.7z/.rar/.tar/.tar.gz/.tar.xz/.tar.zst) archives
     Convert {
-        /// Legacy input archive (.zip / .7z / .rar / .tar / .tar.gz / .tgz)
+        /// Source archive (.mzf/.mzb/.mzx/.zip/.7z/.rar/.tar/.tar.gz/.tar.xz/.tar.zst/etc.)
         input: PathBuf,
-        /// Output Mizar archive path (auto-appends .mzf / .mzb / .mzx)
+        /// Output archive path (auto-detects .zip/.7z/.tar/.tar.gz/.mzf/.mzb/.mzx or uses --format/--tier)
         #[arg(short, long)]
         output: PathBuf,
-        /// Target compression tier: fast (.mzf), balanced (.mzb, default), extreme (.mzx)
-        #[arg(short, long, default_value = "balanced")]
-        tier: Tier,
-        /// Password for encrypted legacy input archive (if any)
+        /// Target format: fast/mzf, balanced/mzb, extreme/mzx, zip, 7z, tar, or tar.gz (overrides extension & --tier)
+        #[arg(short = 'f', long)]
+        format: Option<String>,
+        /// Target Mizar compression tier when converting to Mizar: fast (.mzf), balanced (.mzb, default), extreme (.mzx)
+        #[arg(short, long)]
+        tier: Option<Tier>,
+        /// Password for encrypted input archive (can also use MIZAR_INPUT_PASSWORD or MIZAR_PASSWORD)
         #[arg(long)]
         input_password: Option<String>,
-        /// Enable encryption on the resulting Mizar archive
+        /// Preserve the source archive's password on the converted output (supported for Mizar, .zip, .7z)
+        #[arg(long)]
+        preserve_password: bool,
+        /// Enable encryption on the resulting archive
         #[arg(short, long)]
         encrypt: bool,
+        /// Encryption mode for Mizar output: stealth (default) or content
         #[arg(long, default_value = "stealth")]
         encrypt_mode: EncryptionMode,
+        /// ZIP encryption mode when converting to encrypted .zip: aes256 (default) or zipcrypto
+        #[arg(long, default_value = "aes256")]
+        zip_encryption: String,
+        /// Explicit output archive password
         #[arg(short, long)]
         password: Option<String>,
+        /// Use high-security Argon2id KDF (256 MiB RAM, Mizar output only)
         #[arg(long)]
         kdf_high: bool,
+        /// Disable embedded full-text search index (Mizar output only)
         #[arg(long)]
         no_index: bool,
-        /// Optional split volume size (e.g. 50M, 190M, 1.9G) producing .001, .002, ...
+        /// Optional split volume size (Mizar output only, e.g. 50M, 190M, 1.9G)
         #[arg(long)]
         split: Option<String>,
+        /// Overwrite existing output archive if it already exists
+        #[arg(long)]
+        overwrite: bool,
+        /// Output structured JSON (disables interactive password prompts)
+        #[arg(long)]
+        json: bool,
     },
     /// Append new or modified files/directories as a crash-safe incremental snapshot to an existing archive
     Append {
@@ -254,6 +333,10 @@ enum Commands {
     History {
         /// Local archive path or http(s):// URL
         archive: String,
+        /// Output structured JSON (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
@@ -269,6 +352,10 @@ enum Commands {
         /// Target snapshot version (defaults to latest)
         #[arg(long)]
         to: Option<usize>,
+        /// Output structured JSON (implies non-interactive password handling)
+        #[arg(long)]
+        json: bool,
+        /// Password (can also be supplied via MIZAR_PASSWORD env var)
         #[arg(short, long)]
         password: Option<String>,
         #[command(flatten)]
@@ -341,6 +428,38 @@ enum Commands {
         #[command(subcommand)]
         action: PreviewAction,
     },
+    /// Run a stateful, read-only-by-default Model Context Protocol (MCP) server over stdio for AI agents
+    Mcp {
+        /// Restrict local archive access to one or more allowed root directories (repeatable)
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// Pin a default archive (local path or http(s):// URL) so tool calls can omit `archive`
+        #[arg(long)]
+        archive: Option<String>,
+        /// Allow opening arbitrary remote http(s):// archives via HTTP Range (disabled by default)
+        #[arg(long)]
+        allow_remote: bool,
+        /// Opt in to exposing the `archive_extract` tool (requires --extract-root or --root)
+        #[arg(long)]
+        allow_extract: bool,
+        /// Restrict `archive_extract` output strictly inside these directories (repeatable)
+        #[arg(long = "extract-root")]
+        extract_roots: Vec<PathBuf>,
+        /// Opt in to exposing `archive_pack` and `archive_convert` tools (requires --write-root or --root)
+        #[arg(long)]
+        allow_write: bool,
+        /// Restrict `archive_pack` and `archive_convert` outputs strictly inside these directories (repeatable)
+        #[arg(long = "write-root")]
+        write_roots: Vec<PathBuf>,
+        /// Maximum open MizarArchive handles kept warm in RAM (default 8, max 32)
+        #[arg(long, default_value_t = 8)]
+        max_sessions: usize,
+        /// Default archive password or MultiScope scoped key (prefer MIZAR_PASSWORD env var)
+        #[arg(short, long)]
+        password: Option<String>,
+        #[command(flatten)]
+        remote: RemoteAuthArgs,
+    },
 }
 
 #[derive(Subcommand)]
@@ -411,23 +530,39 @@ fn main() -> Result<()> {
         Commands::Pack {
             inputs,
             output,
+            format,
             tier,
             encrypt,
             encrypt_mode,
+            zip_encryption,
             password,
             scope_key,
             kdf_high,
             no_index,
             split,
+            json,
         } => {
+            let target_format = TargetArchiveFormat::infer(&output, format.as_deref(), tier)?;
+            let zip_enc = ZipEncryptionMode::parse(&zip_encryption).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --zip-encryption '{zip_encryption}' (expected 'zipcrypto' or 'aes256')"
+                )
+            })?;
             let split_bytes = match split {
                 Some(ref spec) => Some(parse_volume_size(spec)?),
                 None => None,
             };
-            let parsed_scope_keys = parse_cli_scope_keys(&scope_key)?;
+            let parsed_scope_keys = parse_cli_scope_keys(&scope_key, !json)?;
+            let explicit_pw = password.filter(|s| !s.is_empty());
+            let want_encrypt = encrypt || explicit_pw.is_some() || !parsed_scope_keys.is_empty();
+            let env_pw = if want_encrypt && explicit_pw.is_none() {
+                resolve_env_password(None, "MIZAR_PASSWORD")
+            } else {
+                None
+            };
             let enc_mode = if !parsed_scope_keys.is_empty() {
                 EncryptionMode::MultiScope
-            } else if encrypt || password.is_some() {
+            } else if want_encrypt {
                 if encrypt_mode == EncryptionMode::None {
                     EncryptionMode::FullStealth
                 } else {
@@ -437,9 +572,13 @@ fn main() -> Result<()> {
                 EncryptionMode::None
             };
 
-            let pw = if enc_mode.is_encrypted() {
-                if let Some(p) = password {
+            let pw = if want_encrypt {
+                if let Some(p) = explicit_pw {
                     Some(Zeroizing::new(p))
+                } else if let Some(ep) = env_pw {
+                    Some(ep)
+                } else if json {
+                    bail!("--encrypt with --json requires password via MIZAR_PASSWORD or -p");
                 } else {
                     let prompt1 = if enc_mode.is_multi_scope() {
                         "Enter Master (Admin) password: "
@@ -462,66 +601,80 @@ fn main() -> Result<()> {
                 None
             };
 
-            let opts = PackOptions {
-                tier,
+            let rep = pack_unified(UnifiedPackRequest {
+                inputs,
+                output,
+                target_format,
                 encryption: enc_mode,
                 password: pw,
                 scope_keys: parsed_scope_keys,
-                kdf_preset: if kdf_high {
-                    KdfPreset::High
-                } else {
-                    KdfPreset::Standard
-                },
+                kdf_high,
                 build_index: !no_index,
-                ..Default::default()
-            };
-
-            let stats = pack_paths(&inputs, &output, &opts)?;
-            let ratio = if stats.raw_bytes > 0 {
-                (stats.archive_bytes as f64 / stats.raw_bytes as f64) * 100.0
+                split_bytes,
+                zip_encryption: zip_enc,
+                overwrite: true,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!("Packed -> {}", rep.output_path);
+            println!(
+                "  Format: {} | Encryption: {} | Search Index: {}",
+                rep.format,
+                rep.encryption,
+                if rep.has_search_index { "ON" } else { "OFF" }
+            );
+            if rep.kind == "mizar" {
+                println!(
+                    "  Files: {} | Unique Chunks: {} (Dedup hits: {})",
+                    rep.file_count, rep.unique_chunks, rep.deduplicated_refs
+                );
             } else {
-                100.0
-            };
-            println!("Packed -> {}", stats.output_path.display());
-            println!(
-                "  Tier: {} | Encryption: {:?} | Search Index: {}",
-                stats.tier.display_name(),
-                stats.encryption,
-                if stats.has_index { "ON" } else { "OFF" }
-            );
-            println!(
-                "  Files: {} | Unique Chunks: {} (Dedup hits: {})",
-                stats.file_count, stats.unique_chunks, stats.deduplicated_refs
-            );
+                println!("  Files: {}", rep.file_count);
+            }
             println!(
                 "  Size: {} -> {} ({:.1}%) in {} ms",
-                format_bytes(stats.raw_bytes),
-                format_bytes(stats.archive_bytes),
-                ratio,
-                stats.elapsed_ms
+                format_bytes(rep.raw_bytes),
+                format_bytes(rep.archive_bytes),
+                rep.compression_ratio_pct,
+                rep.elapsed_ms
             );
-            if let Some(part_sz) = split_bytes {
-                let sp = split_archive_volumes_with_progress(&stats.output_path, part_sz, true, None)?;
+            if !rep.split_parts.is_empty() {
                 println!(
-                    "  Split into {} volume(s) ({} each): {} .. {}",
-                    sp.part_paths.len(),
-                    format_bytes(sp.part_size),
-                    sp.part_paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
-                    sp.part_paths.last().map(|p| p.display().to_string()).unwrap_or_default(),
+                    "  Split into {} volume(s): {} .. {}",
+                    rep.split_parts.len(),
+                    rep.split_parts.first().map(String::as_str).unwrap_or(""),
+                    rep.split_parts.last().map(String::as_str).unwrap_or(""),
                 );
             }
         }
         Commands::Ls {
             archive,
+            prefix,
+            offset,
+            limit,
+            json,
             password,
             remote,
         } => {
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
             if !is_http_url(&archive) {
                 let p = Path::new(&archive);
                 if detect_legacy_format(p).is_some() {
-                    let entries = list_legacy(p, password.as_deref())?;
+                    let rep = build_legacy_list(
+                        p,
+                        pw.as_deref().map(|s| s.as_str()),
+                        prefix.as_deref(),
+                        offset,
+                        limit,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                        return Ok(());
+                    }
                     println!("{:>12}  {:>4}  PATH", "SIZE", "TYPE");
-                    for f in &entries {
+                    for f in &rep.entries {
                         println!(
                             "{:>12}  {:>4}  {}",
                             format_bytes(f.size),
@@ -529,13 +682,25 @@ fn main() -> Result<()> {
                             f.path
                         );
                     }
-                    println!("\nTotal: {} files", entries.len());
+                    if rep.truncated {
+                        println!(
+                            "\nShowing {} of {} matching files (total {} in archive; use --offset / --limit)",
+                            rep.returned_files, rep.matching_files, rep.total_files
+                        );
+                    } else {
+                        println!("\nTotal: {} files", rep.returned_files);
+                    }
                     return Ok(());
                 }
             }
-            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
+            let arc = open_with_optional_prompt(&archive, pw, false, !json, remote.into_options())?;
+            let rep = build_mizar_list(&archive, &arc, prefix.as_deref(), offset, limit);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
             println!("{:>12}  {:>4}  PATH", "SIZE", "TYPE");
-            for f in arc.files() {
+            for f in &rep.entries {
                 println!(
                     "{:>12}  {:>4}  {}",
                     format_bytes(f.size),
@@ -543,7 +708,14 @@ fn main() -> Result<()> {
                     f.path
                 );
             }
-            println!("\nTotal: {} files", arc.files().len());
+            if rep.truncated {
+                println!(
+                    "\nShowing {} of {} matching files (total {} in archive; use --offset / --limit)",
+                    rep.returned_files, rep.matching_files, rep.total_files
+                );
+            } else {
+                println!("\nTotal: {} files", rep.returned_files);
+            }
             if let Some(scope) = arc.access_scope() {
                 println!(
                     "Access Key: {} ({})",
@@ -559,10 +731,38 @@ fn main() -> Result<()> {
         }
         Commands::Info {
             archive,
+            json,
             password,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            if !is_http_url(&archive) && detect_legacy_format(Path::new(&archive)).is_some() {
+                let rep = build_legacy_info(Path::new(&archive), pw.as_deref().map(|s| s.as_str()))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    return Ok(());
+                }
+                println!("Archive: {}", rep.archive);
+                println!("  Format         : {}", rep.format);
+                println!("  Encryption     : {}", rep.encryption);
+                println!("  Files          : {}", rep.file_count);
+                println!(
+                    "  Raw -> Archive : {} -> {} ({:.1}%)",
+                    format_bytes(rep.raw_bytes),
+                    format_bytes(rep.archive_bytes),
+                    rep.compression_ratio_pct
+                );
+                if let Some(ref c) = rep.comment {
+                    println!("  Comment        : {c}");
+                }
+                return Ok(());
+            }
+            let arc = open_with_optional_prompt(&archive, pw, false, !json, remote.into_options())?;
+            if json {
+                let rep = build_mizar_info(&archive, &arc);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
             let h = arc.header();
             let total_raw: u64 = arc.files().iter().map(|f| f.size).sum();
             let ratio = if total_raw > 0 {
@@ -570,7 +770,7 @@ fn main() -> Result<()> {
             } else {
                 100.0
             };
-            println!("Mizar Archive: {archive}");
+            println!("Mizar Archive: {}", sanitize_archive_display(&archive));
             println!("  Format Version : {}.{}", h.version_major, h.version_minor);
             println!("  Tier           : {}", h.tier.display_name());
             println!("  Encryption     : {:?}", h.encryption_mode);
@@ -609,11 +809,83 @@ fn main() -> Result<()> {
         Commands::Cat {
             archive,
             file,
+            lines,
+            max_bytes,
+            json,
             password,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
-            let data = arc.read_file(&file)?;
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            let is_legacy = !is_http_url(&archive) && detect_legacy_format(Path::new(&archive)).is_some();
+
+            if json || lines.is_some() {
+                let (start_line, end_line) = match lines.as_deref() {
+                    Some(spec) => parse_line_range(spec)?,
+                    None => (1, None),
+                };
+                let byte_budget = max_bytes.unwrap_or(if json { 256 * 1024 } else { 0 });
+                let rep = if is_legacy {
+                    read_legacy_snippet(
+                        Path::new(&archive),
+                        pw.as_deref().map(|s| s.as_str()),
+                        &file,
+                        start_line,
+                        end_line,
+                        byte_budget,
+                    )?
+                } else {
+                    let arc = open_with_optional_prompt(&archive, pw, true, !json, remote.into_options())?;
+                    let r = read_mizar_snippet(&archive, &arc, &file, start_line, end_line, byte_budget)?;
+                    if !json {
+                        print_remote_summary(&arc);
+                    }
+                    r
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    if rep.is_binary {
+                        if let Some(ref note) = rep.note {
+                            bail!("{note}");
+                        }
+                        bail!("cannot slice binary file by lines");
+                    }
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(rep.content.as_bytes())?;
+                    if !rep.content.is_empty() && !rep.content.ends_with('\n') {
+                        stdout.write_all(b"\n")?;
+                    }
+                }
+                return Ok(());
+            }
+
+            if is_legacy {
+                let data = match max_bytes {
+                    Some(cap) => {
+                        read_legacy_file_prefix(
+                            Path::new(&archive),
+                            &file,
+                            pw.as_deref().map(|s| s.as_str()),
+                            cap,
+                        )?
+                        .0
+                    }
+                    None => read_legacy_file(
+                        Path::new(&archive),
+                        &file,
+                        pw.as_deref().map(|s| s.as_str()),
+                    )?,
+                };
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&data)?;
+                return Ok(());
+            }
+
+            let arc = open_with_optional_prompt(&archive, pw, true, true, remote.into_options())?;
+            let data = match max_bytes {
+                Some(cap) => arc.read_file_prefix(&file, cap)?.0,
+                None => arc.read_file(&file)?,
+            };
             let mut stdout = io::stdout().lock();
             stdout.write_all(&data)?;
             print_remote_summary(&arc);
@@ -624,10 +896,13 @@ fn main() -> Result<()> {
             select,
             password,
             overwrite,
+            smart,
             max_size,
             allow_high_ratio,
+            json,
             remote,
         } => {
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
             let mut opts = ExtractOptions {
                 overwrite,
                 allow_high_ratio,
@@ -639,42 +914,54 @@ fn main() -> Result<()> {
             if !is_http_url(&archive) {
                 let p = Path::new(&archive);
                 if detect_legacy_format(p).is_some() {
-                    let stats = if select.is_empty() {
-                        extract_legacy_with_progress(p, &dest, &opts, password.as_deref(), None)?
+                    let final_dest = if smart && select.is_empty() {
+                        let entries = list_legacy(p, pw.as_deref().map(|s| s.as_str()))?;
+                        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+                        resolve_smart_extract_dir(&archive, &dest, &paths, overwrite)?
                     } else {
-                        extract_legacy_selected_with_progress(
-                            p,
-                            &select,
-                            &dest,
-                            &opts,
-                            password.as_deref(),
-                            None,
-                        )?
+                        dest.clone()
                     };
-                    println!(
-                        "Extracted {} files ({}) into '{}' in {} ms",
-                        stats.files_extracted,
-                        format_bytes(stats.bytes_extracted),
-                        dest.display(),
-                        stats.elapsed_ms
-                    );
+                    let rep = extract_legacy_report(
+                        p,
+                        &final_dest,
+                        &select,
+                        pw.as_deref().map(|s| s.as_str()),
+                        &opts,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Extracted {} files ({}) into '{}' in {} ms",
+                            rep.files_extracted,
+                            format_bytes(rep.bytes_extracted),
+                            rep.dest_dir,
+                            rep.elapsed_ms
+                        );
+                    }
                     return Ok(());
                 }
             }
-            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
-            let stats = if select.is_empty() {
-                arc.extract_all(&dest, &opts)?
+            let arc = open_with_optional_prompt(&archive, pw, true, !json, remote.into_options())?;
+            let final_dest = if smart && select.is_empty() {
+                let paths: Vec<&str> = arc.files().iter().map(|f| f.path.as_str()).collect();
+                resolve_smart_extract_dir(&archive, &dest, &paths, overwrite)?
             } else {
-                arc.extract_selected_with_progress(&select, &dest, &opts, None)?
+                dest.clone()
             };
-            println!(
-                "Extracted {} files ({}) into '{}' in {} ms",
-                stats.files_extracted,
-                format_bytes(stats.bytes_extracted),
-                dest.display(),
-                stats.elapsed_ms
-            );
-            print_remote_summary(&arc);
+            let rep = extract_mizar_report(&archive, &arc, &final_dest, &select, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "Extracted {} files ({}) into '{}' in {} ms",
+                    rep.files_extracted,
+                    format_bytes(rep.bytes_extracted),
+                    rep.dest_dir,
+                    rep.elapsed_ms
+                );
+                print_remote_summary(&arc);
+            }
         }
         Commands::Search {
             archive,
@@ -683,100 +970,146 @@ fn main() -> Result<()> {
             ignore_case,
             recursive,
             limit,
+            json,
             password,
             remote,
         } => {
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
             if !is_http_url(&archive) && Path::new(&archive).is_dir() {
-                let passwords = password
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![Zeroizing::new(s)])
-                    .unwrap_or_default();
-                let opts = MultiSearchOptions {
+                let passwords = pw.into_iter().collect();
+                let rep = build_multi_search(
+                    Path::new(&archive),
+                    &query,
                     regex,
-                    case_insensitive: ignore_case,
+                    ignore_case,
                     recursive,
-                    max_matches: limit,
+                    limit,
                     passwords,
-                };
-                let report = search_multiple_archives(&[PathBuf::from(&archive)], &query, &opts)?;
-                for hit in &report.hits {
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    return Ok(());
+                }
+                for hit in &rep.hits {
                     println!(
                         "[{}] {}:{}: {}",
-                        hit.archive_name, hit.path, hit.line_number, hit.line_text
+                        hit.archive_name.as_deref().unwrap_or(""),
+                        hit.path,
+                        hit.line_number,
+                        hit.line_text
                     );
                 }
                 eprintln!(
                     "\n[mizar multi-search] {} hit(s) across {}/{} archives ({} skipped locked) | chunks {}/{} | {} ms",
-                    report.hits.len(),
-                    report.archives_matched,
-                    report.archives_searched,
-                    report.archives_skipped_locked,
-                    report.candidate_chunks,
-                    report.total_chunks,
-                    report.elapsed_ms
+                    rep.hit_count,
+                    rep.archives_matched.unwrap_or(0),
+                    rep.archives_searched.unwrap_or(0),
+                    rep.archives_skipped_locked.unwrap_or(0),
+                    rep.candidate_chunks,
+                    rep.total_chunks,
+                    rep.elapsed_ms as u64
                 );
                 return Ok(());
             }
-            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
-            let opts = SearchOptions {
-                regex,
-                case_insensitive: ignore_case,
-                max_matches: limit,
-            };
-            let report = arc.search(&query, &opts)?;
-            for hit in &report.hits {
+            let arc = open_with_optional_prompt(&archive, pw, true, !json, remote.into_options())?;
+            let rep = build_single_search(&archive, &arc, &query, regex, ignore_case, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            for hit in &rep.hits {
                 println!("{}:{}: {}", hit.path, hit.line_number, hit.line_text);
             }
             eprintln!(
                 "\n[mizar search] {} hit(s) | scanned {}/{} chunks ({}) | {:.2} ms",
-                report.hits.len(),
-                report.candidate_chunks,
-                report.total_chunks,
-                if report.used_index {
+                rep.hit_count,
+                rep.candidate_chunks,
+                rep.total_chunks,
+                if rep.used_index {
                     "indexed"
                 } else {
                     "full-text-scan"
                 },
-                report.elapsed_us as f64 / 1000.0
+                rep.elapsed_ms
             );
             print_remote_summary(&arc);
         }
         Commands::Verify {
             archive,
+            json,
             password,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, true, &remote)?;
-            let report = arc.verify()?;
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            let arc = open_with_optional_prompt(&archive, pw, true, !json, remote.into_options())?;
+            let rep = build_verify_report(&archive, &arc)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
             println!(
-                "OK: verified {} files / {} chunks ({} raw -> {} archive) [{} | {:?}] in {} ms",
-                report.files_checked,
-                report.chunks_checked,
-                format_bytes(report.raw_bytes),
-                format_bytes(report.archive_bytes),
-                report.tier.display_name(),
-                report.encryption,
-                report.elapsed_ms
+                "OK: verified {} files / {} chunks ({} raw -> {} archive) [{} | {}] in {} ms",
+                rep.files_checked,
+                rep.chunks_checked,
+                format_bytes(rep.raw_bytes),
+                format_bytes(rep.archive_bytes),
+                rep.tier,
+                rep.encryption,
+                rep.elapsed_ms
             );
             print_remote_summary(&arc);
         }
         Commands::Convert {
             input,
             output,
+            format,
             tier,
             input_password,
+            preserve_password,
             encrypt,
             encrypt_mode,
+            zip_encryption,
             password,
             kdf_high,
             no_index,
             split,
+            overwrite,
+            json,
         } => {
+            if encrypt_mode.is_multi_scope() {
+                bail!("--encrypt-mode multi is not supported in `mizar convert`; use `mizar pack --scope-key` or `mizar keys add`");
+            }
+            let target_format = TargetArchiveFormat::infer(&output, format.as_deref(), tier)?;
+            let zip_enc = ZipEncryptionMode::parse(&zip_encryption).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid --zip-encryption '{zip_encryption}' (expected 'aes256' or 'zipcrypto')"
+                )
+            })?;
             let split_bytes = match split {
                 Some(ref spec) => Some(parse_volume_size(spec)?),
                 None => None,
             };
-            let enc_mode = if encrypt || password.is_some() {
+            let in_pw = resolve_env_password(input_password, "MIZAR_INPUT_PASSWORD")
+                .or_else(|| resolve_env_password(None, "MIZAR_PASSWORD"));
+            let explicit_out_pw = resolve_env_password(password, "MIZAR_OUTPUT_PASSWORD");
+            let out_pw = if let Some(p) = explicit_out_pw {
+                Some(p)
+            } else if encrypt && !preserve_password {
+                if json {
+                    bail!(
+                        "--encrypt with --json requires MIZAR_OUTPUT_PASSWORD, -p <password>, or --preserve-password"
+                    );
+                }
+                let p1 = Zeroizing::new(rpassword::prompt_password("Enter output archive password: ")?);
+                let p2 = Zeroizing::new(rpassword::prompt_password("Confirm password: ")?);
+                if *p1 != *p2 {
+                    bail!("passwords do not match");
+                }
+                Some(p1)
+            } else {
+                None
+            };
+            let enc_mode = if encrypt || out_pw.is_some() || preserve_password {
                 if encrypt_mode == EncryptionMode::None {
                     EncryptionMode::FullStealth
                 } else {
@@ -785,69 +1118,46 @@ fn main() -> Result<()> {
             } else {
                 EncryptionMode::None
             };
-            let input_pw = input_password.map(Zeroizing::new);
-            let pw = if enc_mode.is_encrypted() {
-                if let Some(p) = password {
-                    Some(Zeroizing::new(p))
-                } else {
-                    let p1 = Zeroizing::new(rpassword::prompt_password("Enter output archive password: ")?);
-                    let p2 = Zeroizing::new(rpassword::prompt_password("Confirm password: ")?);
-                    if *p1 != *p2 {
-                        bail!("passwords do not match");
-                    }
-                    Some(p1)
-                }
-            } else {
-                None
-            };
-            let opts = PackOptions {
-                tier,
-                encryption: enc_mode,
-                password: pw,
-                kdf_preset: if kdf_high {
-                    KdfPreset::High
-                } else {
-                    KdfPreset::Standard
-                },
+
+            let rep = convert_unified(UnifiedConvertRequest {
+                input: input.clone(),
+                output,
+                target_format,
+                input_password: in_pw,
+                output_password: out_pw,
+                preserve_password,
+                require_encrypt: encrypt,
+                encrypt_mode: enc_mode,
+                kdf_high,
                 build_index: !no_index,
-                ..Default::default()
-            };
-            let stats = convert_legacy_to_mizar_with_progress(
-                &input,
-                &output,
-                input_pw.as_deref().map(|s| s.as_str()),
-                &opts,
-                None,
-            )?;
-            let ratio = if stats.raw_bytes > 0 {
-                (stats.archive_bytes as f64 / stats.raw_bytes as f64) * 100.0
-            } else {
-                100.0
-            };
-            println!("Converted {} -> {}", input.display(), stats.output_path.display());
+                split_bytes,
+                zip_encryption: zip_enc,
+                overwrite,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            println!("Converted {} -> {}", rep.input_path, rep.output_path);
             println!(
-                "  Tier: {} | Files: {} | Unique Chunks: {} (Dedup: {}) | Index: {}",
-                stats.tier.display_name(),
-                stats.file_count,
-                stats.unique_chunks,
-                stats.deduplicated_refs,
-                if stats.has_index { "ON" } else { "OFF" }
+                "  Format: {} | Files: {} | Encrypted: {}",
+                rep.target_format,
+                rep.file_count,
+                if rep.encrypted { "YES" } else { "NO" }
             );
             println!(
                 "  Size: {} -> {} ({:.1}%) in {} ms",
-                format_bytes(stats.raw_bytes),
-                format_bytes(stats.archive_bytes),
-                ratio,
-                stats.elapsed_ms
+                format_bytes(rep.raw_bytes),
+                format_bytes(rep.archive_bytes),
+                rep.compression_ratio_pct,
+                rep.elapsed_ms
             );
-            if let Some(part_sz) = split_bytes {
-                let sp = split_archive_volumes_with_progress(&stats.output_path, part_sz, true, None)?;
+            if !rep.split_parts.is_empty() {
                 println!(
-                    "  Split into {} volume(s) ({} each): {} .. {}",
-                    sp.part_paths.len(),
-                    format_bytes(sp.part_size),
-                    sp.part_paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
-                    sp.part_paths.last().map(|p| p.display().to_string()).unwrap_or_default(),
+                    "  Split into {} volume(s): {} .. {}",
+                    rep.split_parts.len(),
+                    rep.split_parts.first().map(String::as_str).unwrap_or(""),
+                    rep.split_parts.last().map(String::as_str).unwrap_or(""),
                 );
             }
         }
@@ -945,14 +1255,20 @@ fn main() -> Result<()> {
         }
         Commands::History {
             archive,
+            json,
             password,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
-            let snaps = arc.list_snapshots()?;
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            let arc = open_with_optional_prompt(&archive, pw, false, !json, remote.into_options())?;
+            let rep = build_history_report(&archive, &arc)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
             println!("{:>6}  {:>8}  {:>12}  {:>8}  INDEX", "VER", "FILES", "RAW SIZE", "CHUNKS");
-            for s in &snaps {
-                let latest = if s.version == snaps.len() { " (latest)" } else { "" };
+            for s in &rep.snapshots {
+                let latest = if s.is_latest { " (latest)" } else { "" };
                 println!(
                     "  v{:<3}  {:>8}  {:>12}  {:>8}  {}{}",
                     s.version,
@@ -969,26 +1285,32 @@ fn main() -> Result<()> {
             archive,
             from,
             to,
+            json,
             password,
             remote,
         } => {
-            let arc = open_with_optional_prompt(&archive, password, false, &remote)?;
-            let snaps = arc.list_snapshots()?;
-            if snaps.len() < 2 {
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            let arc = open_with_optional_prompt(&archive, pw, false, !json, remote.into_options())?;
+            let rep = build_diff_report(&archive, &arc, from, to)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            if rep.from_version == rep.to_version && rep.change_count == 0 {
                 println!("Only 1 snapshot (v1) exists in this archive; nothing to diff yet.");
                 print_remote_summary(&arc);
                 return Ok(());
             }
-            let to_v = to.unwrap_or(snaps.len());
-            let from_v = from.unwrap_or_else(|| to_v.saturating_sub(1).max(1));
-            let diffs = arc.diff_snapshots(from_v, to_v)?;
-            println!("Diff v{from_v} -> v{to_v} ({} change(s)):", diffs.len());
-            for d in diffs {
+            println!(
+                "Diff v{} -> v{} ({} change(s)):",
+                rep.from_version, rep.to_version, rep.change_count
+            );
+            for d in rep.changes {
                 match d.kind {
-                    DiffKind::Added => {
+                    "added" => {
                         println!("  + [ADDED]    {} ({})", d.path, format_bytes(d.new_size.unwrap_or(0)));
                     }
-                    DiffKind::Modified => {
+                    "modified" => {
                         println!(
                             "  ~ [MODIFIED] {} ({} -> {})",
                             d.path,
@@ -996,7 +1318,7 @@ fn main() -> Result<()> {
                             format_bytes(d.new_size.unwrap_or(0))
                         );
                     }
-                    DiffKind::Removed => {
+                    _ => {
                         println!("  - [REMOVED]  {} ({})", d.path, format_bytes(d.old_size.unwrap_or(0)));
                     }
                 }
@@ -1037,12 +1359,12 @@ fn main() -> Result<()> {
             password,
             new_password,
         } => {
-            let old_pw = match password {
-                Some(p) => Zeroizing::new(p),
+            let old_pw = match resolve_env_password(password, "MIZAR_PASSWORD") {
+                Some(p) => p,
                 None => Zeroizing::new(rpassword::prompt_password("Enter current password: ")?),
             };
-            let new_pw = match new_password {
-                Some(p) => Zeroizing::new(p),
+            let new_pw = match resolve_env_password(new_password, "MIZAR_NEW_PASSWORD") {
+                Some(p) => p,
                 None => {
                     let p1 = Zeroizing::new(rpassword::prompt_password("Enter new password: ")?);
                     let p2 = Zeroizing::new(rpassword::prompt_password("Confirm new password: ")?);
@@ -1067,8 +1389,8 @@ fn main() -> Result<()> {
         }
         Commands::Keys { action } => match action {
             KeysAction::List { archive, password } => {
-                let mpw = match password {
-                    Some(p) => Zeroizing::new(p),
+                let mpw = match resolve_env_password(password, "MIZAR_PASSWORD") {
+                    Some(p) => p,
                     None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
                 };
                 let ov = list_multi_scope_keys(&archive, &mpw)?;
@@ -1104,8 +1426,8 @@ fn main() -> Result<()> {
                 password,
                 key_password,
             } => {
-                let mpw = match password {
-                    Some(p) => Zeroizing::new(p),
+                let mpw = match resolve_env_password(password, "MIZAR_PASSWORD") {
+                    Some(p) => p,
                     None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
                 };
                 let kpw = match key_password {
@@ -1148,8 +1470,8 @@ fn main() -> Result<()> {
                 slot,
                 password,
             } => {
-                let mpw = match password {
-                    Some(p) => Zeroizing::new(p),
+                let mpw = match resolve_env_password(password, "MIZAR_PASSWORD") {
+                    Some(p) => p,
                     None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
                 };
                 let st = revoke_multi_scope_key(&archive, &mpw, slot)?;
@@ -1164,8 +1486,8 @@ fn main() -> Result<()> {
                 password,
                 new_password,
             } => {
-                let mpw = match password {
-                    Some(p) => Zeroizing::new(p),
+                let mpw = match resolve_env_password(password, "MIZAR_PASSWORD") {
+                    Some(p) => p,
                     None => Zeroizing::new(rpassword::prompt_password("Enter Master password: ")?),
                 };
                 let npw = match new_password {
@@ -1194,11 +1516,12 @@ fn main() -> Result<()> {
             password,
             remote,
         } => {
-            let arc = Arc::new(open_with_optional_prompt(&archive, password, true, &remote)?);
+            let pw = resolve_env_password(password, "MIZAR_PASSWORD");
+            let arc = Arc::new(open_with_optional_prompt(&archive, pw, true, true, remote.into_options())?);
             let mut mounted = mount_archive_drive(arc, &archive, drive)?;
             println!(
                 "Mounted '{}' -> {} ({} files, read-only, zero full extraction)",
-                archive,
+                sanitize_archive_display(&archive),
                 mounted.info().drive_root,
                 mounted.info().file_count
             );
@@ -1264,6 +1587,32 @@ fn main() -> Result<()> {
                 bail!("Windows Explorer Preview Pane is only supported on Windows.");
             }
         }
+        Commands::Mcp {
+            roots,
+            archive,
+            allow_remote,
+            allow_extract,
+            extract_roots,
+            allow_write,
+            write_roots,
+            max_sessions,
+            password,
+            remote,
+        } => {
+            let default_password = resolve_env_password(password, "MIZAR_PASSWORD");
+            run_mcp_stdio(McpServerConfig {
+                allowed_roots: roots,
+                pinned_archive: archive,
+                allow_remote,
+                allow_extract,
+                extract_roots,
+                allow_write,
+                write_roots,
+                max_sessions,
+                default_password,
+                remote_options: remote.into_options(),
+            })?;
+        }
     }
     Ok(())
 }
@@ -1272,29 +1621,28 @@ fn resolve_modify_password(
     archive: &PathBuf,
     password: Option<String>,
 ) -> Result<Option<Zeroizing<String>>> {
-    match password {
-        Some(p) => Ok(Some(Zeroizing::new(p))),
-        None => match MizarArchive::open(archive, None) {
-            Ok(a) if a.header().encryption_mode.is_encrypted() => Ok(Some(Zeroizing::new(
-                rpassword::prompt_password("Enter archive password: ")?,
-            ))),
-            Ok(_) => Ok(None),
-            Err(mizar_core::MizarError::PasswordRequired) => Ok(Some(Zeroizing::new(
-                rpassword::prompt_password("Enter archive password: ")?,
-            ))),
-            Err(e) => Err(e.into()),
-        },
+    if let Some(p) = resolve_env_password(password, "MIZAR_PASSWORD") {
+        return Ok(Some(p));
+    }
+    match MizarArchive::open(archive, None) {
+        Ok(a) if a.header().encryption_mode.is_encrypted() => Ok(Some(Zeroizing::new(
+            rpassword::prompt_password("Enter archive password: ")?,
+        ))),
+        Ok(_) => Ok(None),
+        Err(mizar_core::MizarError::PasswordRequired) => Ok(Some(Zeroizing::new(
+            rpassword::prompt_password("Enter archive password: ")?,
+        ))),
+        Err(e) => Err(e.into()),
     }
 }
 
 fn open_target(
     target: &str,
     password: Option<&str>,
-    remote: &RemoteAuthArgs,
+    remote_opts: &RemoteOptions,
 ) -> std::result::Result<MizarArchive, mizar_core::MizarError> {
     if is_http_url(target) {
-        let opts = remote.to_options();
-        MizarArchive::open_url(target, password, &opts)
+        MizarArchive::open_url(target, password, remote_opts)
     } else {
         MizarArchive::open(Path::new(target), password)
     }
@@ -1302,26 +1650,32 @@ fn open_target(
 
 fn open_with_optional_prompt(
     target: &str,
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     needs_content_access: bool,
-    remote: &RemoteAuthArgs,
+    allow_prompt: bool,
+    remote_opts: RemoteOptions,
 ) -> Result<MizarArchive> {
     if let Some(pw) = password {
-        let z = Zeroizing::new(pw);
-        return Ok(open_target(target, Some(z.as_str()), remote)?);
+        return Ok(open_target(target, Some(pw.as_str()), &remote_opts)?);
     }
-    match open_target(target, None, remote) {
+    match open_target(target, None, &remote_opts) {
         Ok(arc) => {
             if needs_content_access && arc.header().encryption_mode.is_encrypted() {
+                if !allow_prompt {
+                    bail!("archive is encrypted; supply password via MIZAR_PASSWORD or -p");
+                }
                 let pw = Zeroizing::new(rpassword::prompt_password("Enter archive password: ")?);
-                Ok(open_target(target, Some(pw.as_str()), remote)?)
+                Ok(open_target(target, Some(pw.as_str()), &remote_opts)?)
             } else {
                 Ok(arc)
             }
         }
         Err(mizar_core::MizarError::PasswordRequired) => {
+            if !allow_prompt {
+                bail!("archive is encrypted; supply password via MIZAR_PASSWORD or -p");
+            }
             let pw = Zeroizing::new(rpassword::prompt_password("Enter archive password: ")?);
-            Ok(open_target(target, Some(pw.as_str()), remote)?)
+            Ok(open_target(target, Some(pw.as_str()), &remote_opts)?)
         }
         Err(e) => Err(e.into()),
     }
@@ -1345,9 +1699,10 @@ fn print_remote_summary(arc: &MizarArchive) {
     }
 }
 
-fn parse_cli_scope_keys(raw_specs: &[String]) -> Result<Vec<ScopeKeySpec>> {
+fn parse_cli_scope_keys(raw_specs: &[String], allow_prompt: bool) -> Result<Vec<ScopeKeySpec>> {
     let mut out = Vec::with_capacity(raw_specs.len());
-    for raw in raw_specs {
+    for (idx, raw) in raw_specs.iter().enumerate() {
+        let pos = idx + 1;
         let mut parts = raw.splitn(3, ':');
         let label = parts
             .next()
@@ -1355,22 +1710,27 @@ fn parse_cli_scope_keys(raw_specs: &[String]) -> Result<Vec<ScopeKeySpec>> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+                    "invalid --scope-key #{pos} (expected format: Label:Password:dir1,dir2)"
                 )
             })?
             .to_string();
         let pw_part = parts.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+                "invalid --scope-key #{pos} ('{label}'): expected format Label:Password:dir1,dir2"
             )
         })?;
         let scopes_part = parts.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "invalid --scope-key '{raw}' (expected format: Label:Password:dir1,dir2)"
+                "invalid --scope-key #{pos} ('{label}'): expected format Label:Password:dir1,dir2"
             )
         })?;
 
         let password = if pw_part.is_empty() {
+            if !allow_prompt {
+                bail!(
+                    "--scope-key '{label}' has an empty password, which cannot be prompted in --json mode"
+                );
+            }
             let p1 = Zeroizing::new(rpassword::prompt_password(format!(
                 "Enter password for key '{label}': "
             ))?);

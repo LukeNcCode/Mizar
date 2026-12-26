@@ -1,5 +1,4 @@
 use std::fs;
-use std::sync::Arc;
 
 use mizar_core::{
     add_multi_scope_key, add_multi_scope_key_by_domains, change_archive_password_with_progress,
@@ -331,9 +330,10 @@ fn cross_archive_parallel_multi_search_including_split_volumes_and_locked_skip()
     assert_eq!(rep2.hits.len(), 3);
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "mount"))]
 #[test]
 fn windows_native_virtual_drive_mount_read_and_unmount() {
+    use std::sync::Arc;
     use mizar_core::mount_archive_drive;
 
     let tmp = tempfile::tempdir().unwrap();

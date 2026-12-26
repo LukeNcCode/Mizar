@@ -1,26 +1,35 @@
 use std::path::Path;
 
-use mizar_core::legacy::{is_legacy_archive_encrypted, LegacyFormat};
+use mizar_core::legacy::{
+    detect_legacy_display_name, is_legacy_archive_encrypted, LegacyFormat,
+};
 use mizar_core::{
     detect_rich_doc, is_image_file, is_native_office_or_pdf, MizarArchive, RemoteStats, RichDocKind,
 };
-use mizar_format::{EncryptionMode, Tier};
+use mizar_format::{Codec, EncryptionMode, Tier};
 use serde::{Deserialize, Serialize};
 
 use crate::startup::StartupPayload;
 use crate::state::LegacyArchiveView;
+use crate::window_state::ShellMenuPrefs;
 
 #[derive(Serialize)]
 pub struct InitResponse {
     pub startup: StartupPayload,
     pub preview_pane_enabled: bool,
+    pub shell_menu: ShellMenuPrefs,
+    pub remember_passwords: bool,
+    pub smart_extract_in_gui: bool,
+    pub saved_password_count: usize,
     pub version: &'static str,
     pub dark: bool,
+    pub theme_mode: String,
     pub compact_mode: bool,
     pub platform: &'static str,
     pub supports_shell_integration: bool,
     pub supports_virtual_mount: bool,
     pub supports_drag_out: bool,
+    pub supports_secret_storage: bool,
 }
 
 #[derive(Serialize)]
@@ -33,6 +42,15 @@ pub struct ToggleShellResponse {
 pub struct FileEntryDto {
     pub path: String,
     pub size: u64,
+    pub compressed_size: Option<u64>,
+    pub compressed_is_solid: bool,
+    pub mtime: i64,
+    pub mtime_local: Option<String>,
+    pub crc32: Option<String>,
+    pub checksum: Option<String>,
+    pub checksum_algo: Option<&'static str>,
+    pub comment: Option<String>,
+    pub extra_info: Option<String>,
     pub is_text: bool,
     pub file_kind: &'static str,
     pub type_label: &'static str,
@@ -93,6 +111,7 @@ pub struct ArchivePayload {
     pub encryption: String,
     pub encryption_mode: &'static str,
     pub is_encrypted: bool,
+    pub is_unlocked: bool,
     pub is_remote: bool,
     pub remote_stats: Option<RemoteStatsDto>,
     pub volume_count: usize,
@@ -108,6 +127,8 @@ pub struct ArchivePayload {
     pub active_version: usize,
     pub total_snapshots: usize,
     pub viewing_latest: bool,
+    pub auto_unlocked: bool,
+    pub comment: Option<String>,
     pub files: Vec<FileEntryDto>,
 }
 
@@ -135,6 +156,7 @@ pub struct ArchiveInfoDto {
     pub archive_size: u64,
     pub total_snapshots: usize,
     pub active_version: usize,
+    pub comment: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -243,6 +265,7 @@ pub struct MultiArchiveHitDto {
     pub path: String,
     pub line_number: usize,
     pub line_text: String,
+    pub match_spans: Vec<(usize, usize)>,
     pub file_kind: &'static str,
     pub is_native_doc: bool,
 }
@@ -284,7 +307,11 @@ pub struct ExtractRequest {
     pub selected_paths: Vec<String>,
     pub quick_archive: Option<String>,
     pub quick_to_subfolder: Option<bool>,
+    #[serde(default)]
+    pub extract_mode: Option<String>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub remember_password: Option<bool>,
     #[serde(default)]
     pub overwrite: Option<bool>,
 }
@@ -367,6 +394,7 @@ pub struct SearchHitDto {
     pub path: String,
     pub line_number: usize,
     pub line_text: String,
+    pub match_spans: Vec<(usize, usize)>,
     pub file_kind: &'static str,
     pub is_native_doc: bool,
 }
@@ -407,9 +435,13 @@ pub struct ConvertArchiveRequest {
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
+    pub remember_password: Option<bool>,
+    #[serde(default)]
     pub overwrite: Option<bool>,
     #[serde(default)]
     pub preserve_password: Option<bool>,
+    #[serde(default)]
+    pub zip_encryption: Option<String>,
 }
 
 pub fn classify_file_kind(path: &str, is_text: bool) -> &'static str {
@@ -477,6 +509,8 @@ pub fn legacy_tier_code(fmt: LegacyFormat) -> &'static str {
         LegacyFormat::SevenZ => "7z",
         LegacyFormat::Tar => "tar",
         LegacyFormat::TarGz => "tar.gz",
+        LegacyFormat::TarXz => "tar.xz",
+        LegacyFormat::TarZst => "tar.zst",
         LegacyFormat::Rar => "rar",
     }
 }
@@ -505,6 +539,7 @@ pub fn build_mizar_payload(
     active_version: usize,
     total_snapshots: usize,
     viewing_latest: bool,
+    has_password: bool,
 ) -> ArchivePayload {
     let display_path = path.to_string_lossy().into_owned();
     let name = path
@@ -519,7 +554,27 @@ pub fn build_mizar_payload(
         active_version,
         total_snapshots,
         viewing_latest,
+        has_password,
     )
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn codec_label(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Store => "Store",
+        Codec::Lz4 => "LZ4",
+        Codec::Zstd => "Zstd",
+        Codec::Lzma2 => "LZMA2",
+    }
 }
 
 pub fn build_mizar_payload_named(
@@ -529,20 +584,62 @@ pub fn build_mizar_payload_named(
     active_version: usize,
     total_snapshots: usize,
     viewing_latest: bool,
+    has_password: bool,
 ) -> ArchivePayload {
     let h = arc.header();
     let scope_info = arc.access_scope();
     let remote_stats = arc.remote_stats().map(RemoteStatsDto::from);
     let is_remote = remote_stats.is_some();
+    let has_index = h.has_search_index();
+    let is_enc = h.encryption_mode.is_encrypted();
     let files: Vec<FileEntryDto> = arc
         .files()
         .iter()
-        .map(|f| FileEntryDto {
-            path: f.path.clone(),
-            size: f.size,
-            is_text: f.is_text,
-            file_kind: classify_file_kind(&f.path, f.is_text),
-            type_label: file_type_label(&f.path, f.is_text),
+        .map(|f| {
+            let (comp_sz, is_solid) = arc.file_compressed_size(f);
+            let codecs = arc.file_codecs(f);
+            let mut extra_parts: Vec<String> = Vec::new();
+            if !codecs.is_empty() {
+                let names: Vec<&'static str> = codecs.into_iter().map(codec_label).collect();
+                extra_parts.push(names.join("+"));
+            }
+            if is_solid {
+                extra_parts.push("Solid".to_string());
+            }
+            let n_ext = f.extents.len();
+            if n_ext > 1 {
+                extra_parts.push(format!("{n_ext} chunks"));
+            }
+            if is_enc {
+                extra_parts.push("XChaCha20-Poly1305".to_string());
+            }
+            if has_index && (f.is_text || detect_rich_doc(&f.path).is_some()) {
+                extra_parts.push("Indexed".to_string());
+            }
+            let perm = f.mode & 0o7777;
+            if perm != 0 {
+                extra_parts.push(format!("{perm:04o}"));
+            }
+            FileEntryDto {
+                path: f.path.clone(),
+                size: f.size,
+                compressed_size: Some(comp_sz),
+                compressed_is_solid: is_solid,
+                mtime: f.mtime,
+                mtime_local: None,
+                crc32: None,
+                checksum: Some(hex_upper(&f.file_blake3)),
+                checksum_algo: Some("BLAKE3"),
+                comment: None,
+                extra_info: if extra_parts.is_empty() {
+                    None
+                } else {
+                    Some(extra_parts.join(" · "))
+                },
+                is_text: f.is_text,
+                file_kind: classify_file_kind(&f.path, f.is_text),
+                type_label: file_type_label(&f.path, f.is_text),
+            }
         })
         .collect();
     let raw_total: u64 = files.iter().map(|f| f.size).sum();
@@ -557,6 +654,7 @@ pub fn build_mizar_payload_named(
         encryption: encryption_display(h.encryption_mode),
         encryption_mode: encryption_mode_code(h.encryption_mode),
         is_encrypted: h.encryption_mode.is_encrypted(),
+        is_unlocked: !h.encryption_mode.is_encrypted() || has_password,
         is_remote,
         remote_stats,
         volume_count: arc.volume_count(),
@@ -572,6 +670,8 @@ pub fn build_mizar_payload_named(
         active_version,
         total_snapshots,
         viewing_latest,
+        auto_unlocked: false,
+        comment: None,
         files,
     }
 }
@@ -624,6 +724,15 @@ pub fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
         .map(|e| FileEntryDto {
             path: e.path.clone(),
             size: e.size,
+            compressed_size: e.compressed_size,
+            compressed_is_solid: e.compressed_is_solid,
+            mtime: e.mtime,
+            mtime_local: e.mtime_local.clone(),
+            crc32: e.crc32.map(|c| format!("{c:08X}")),
+            checksum: e.checksum_hex.clone(),
+            checksum_algo: e.checksum_algo,
+            comment: e.comment.clone(),
+            extra_info: e.extra_info.clone(),
             is_text: e.is_text,
             file_kind: classify_file_kind(&e.path, e.is_text),
             type_label: file_type_label(&e.path, e.is_text),
@@ -633,14 +742,15 @@ pub fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
     let archive_size = std::fs::metadata(&view.path).map(|m| m.len()).unwrap_or(0);
 
     let enc_detected = view.password.is_some() || is_legacy_archive_encrypted(&view.path);
+    let display_fmt = detect_legacy_display_name(&view.path, view.format);
 
     ArchivePayload {
         kind: "legacy",
         path: view.path.to_string_lossy().into_owned(),
         name,
-        tier: format!("传统 {}", view.format.display_name()),
+        tier: display_fmt.clone(),
         tier_code: legacy_tier_code(view.format),
-        tier_ext: view.format.display_name().to_string(),
+        tier_ext: display_fmt,
         encryption: if enc_detected {
             "已加密".to_string()
         } else {
@@ -652,6 +762,7 @@ pub fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
             "legacy"
         },
         is_encrypted: enc_detected,
+        is_unlocked: !enc_detected || view.password.is_some(),
         is_remote: false,
         remote_stats: None,
         volume_count: 1,
@@ -667,6 +778,8 @@ pub fn build_legacy_payload(view: &LegacyArchiveView) -> ArchivePayload {
         active_version: 1,
         total_snapshots: 1,
         viewing_latest: true,
+        auto_unlocked: false,
+        comment: view.archive_comment.clone(),
         files,
     }
 }
