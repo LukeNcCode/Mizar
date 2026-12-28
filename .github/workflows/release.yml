@@ -128,6 +128,61 @@ jobs:
         with:
           name: windows-x86_64
           path: artifacts
+      - name: Generate latest.json update manifest
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["REPO_SLUG"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          art_dir = pathlib.Path("artifacts")
+          notes_path = pathlib.Path("release_notes.md")
+          notes = notes_path.read_text(encoding="utf-8").strip() if notes_path.exists() else ""
+
+          key_map = [
+              ("-windows-x86_64-setup.exe", "windows-x86_64-setup"),
+              ("-windows-x86_64.zip", "windows-x86_64-portable"),
+          ]
+          assets = {}
+          for p in sorted(art_dir.iterdir()):
+              if not p.is_file() or p.name.endswith(".sha256") or p.name == "latest.json":
+                  continue
+              low = p.name.lower()
+              matched = next((k for suf, k in key_map if low.endswith(suf)), None)
+              if not matched:
+                  continue
+              sha_file = art_dir / f"{p.name}.sha256"
+              if sha_file.exists():
+                  sha = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
+              else:
+                  sha = hashlib.sha256(p.read_bytes()).hexdigest().lower()
+              assets[matched] = {
+                  "name": p.name,
+                  "size": p.stat().st_size,
+                  "sha256": sha,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{p.name}",
+              }
+
+          manifest = {
+              "schema_version": 1,
+              "version": ver,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": notes,
+              "assets": assets,
+          }
+          (art_dir / "latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Generated latest.json for {tag} with {len(assets)} assets")
+          PY
       - name: Create GitHub Release (Windows assets)
         uses: softprops/action-gh-release@v2
         with:

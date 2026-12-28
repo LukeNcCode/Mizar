@@ -28,6 +28,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as imp;
 
+#[cfg(unix)]
+mod unix_vault;
+
 #[cfg(all(not(windows), not(target_os = "macos")))]
 mod linux;
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -142,10 +145,14 @@ pub trait PlatformIntegration {
 
     fn start_native_file_drag(
         &self,
+        _window: &WebviewWindow,
         _parent_dir: &Path,
         _child_paths: &[PathBuf],
-    ) -> Result<bool, String> {
-        Err("Native drag-out is not yet implemented on this platform".to_string())
+        done_tx: std::sync::mpsc::Sender<Result<bool, String>>,
+    ) {
+        let _ = done_tx.send(Err(
+            "Native drag-out is not implemented on this platform".to_string()
+        ));
     }
 }
 
@@ -210,8 +217,13 @@ pub fn toggle_shell_integration(
     CURRENT.toggle_shell_integration(prefs, lang)
 }
 
-pub fn start_native_file_drag(parent_dir: &Path, child_paths: &[PathBuf]) -> Result<bool, String> {
-    CURRENT.start_native_file_drag(parent_dir, child_paths)
+pub fn start_native_file_drag(
+    window: &WebviewWindow,
+    parent_dir: &Path,
+    child_paths: &[PathBuf],
+    done_tx: std::sync::mpsc::Sender<Result<bool, String>>,
+) {
+    CURRENT.start_native_file_drag(window, parent_dir, child_paths, done_tx)
 }
 
 pub fn user_locales_dir() -> Option<PathBuf> {

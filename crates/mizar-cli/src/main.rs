@@ -460,6 +460,21 @@ enum Commands {
         #[command(flatten)]
         remote: RemoteAuthArgs,
     },
+    /// Check for Mizar updates, benchmark China acceleration mirrors, or download the latest release
+    Update {
+        /// Probe all built-in acceleration mirrors (plus --mirror if a custom https:// URL is given)
+        #[arg(long)]
+        test_mirrors: bool,
+        /// Acceleration mirror preset (auto, cdn_gh_proxy, edgeone_gh_proxy, hk_gh_proxy, gh_proxy_org, gh_proxy_com, ghproxy_net, direct) or custom https:// URL
+        #[arg(long, default_value = "auto")]
+        mirror: String,
+        /// Download and SHA-256-verify the latest release package for this platform into the given directory
+        #[arg(long)]
+        download: Option<PathBuf>,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1612,6 +1627,144 @@ fn main() -> Result<()> {
                 default_password,
                 remote_options: remote.into_options(),
             })?;
+        }
+        Commands::Update {
+            test_mirrors,
+            mirror,
+            download,
+            json,
+        } => {
+            use mizar_core::updater::{
+                check_for_update, download_update_asset, probe_mirrors, resolve_mirror_candidates,
+                UpdateAssetKey, UpdateCheckOptions,
+            };
+            use std::sync::atomic::AtomicBool;
+
+            let (mirror_mode, custom_mirror) = if mirror.starts_with("https://")
+                || mirror.starts_with("http://")
+            {
+                ("custom".to_string(), mirror.clone())
+            } else {
+                (mirror.clone(), String::new())
+            };
+
+            if test_mirrors {
+                let custom_opt = (!custom_mirror.is_empty()).then_some(custom_mirror.as_str());
+                let report = probe_mirrors(custom_opt, 5);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!("Mizar Acceleration Mirror Benchmark:");
+                    for r in &report.results {
+                        let status = match (r.ok, r.latency_ms) {
+                            (true, Some(ms)) => format!("OK   {ms:>5} ms"),
+                            _ => format!("FAIL ({})", r.error.as_deref().unwrap_or("unreachable")),
+                        };
+                        println!("  {:<18} {:<18} {}", r.id, r.name, status);
+                    }
+                    if let Some(rec) = &report.recommended_id {
+                        println!("\nRecommended fastest node: {rec}");
+                    }
+                }
+                return Ok(());
+            }
+
+            let target_asset = if cfg!(windows) {
+                UpdateAssetKey::WindowsX8664Portable
+            } else if cfg!(target_os = "macos") {
+                UpdateAssetKey::MacosAarch64Cli
+            } else {
+                UpdateAssetKey::LinuxX8664Cli
+            };
+
+            let check = check_for_update(&UpdateCheckOptions {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                target_asset,
+                mirror_mode: mirror_mode.clone(),
+                custom_mirror: custom_mirror.clone(),
+            })
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+            if let Some(dest_dir) = download {
+                let url = check.asset_url.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("no release package available for {}", check.asset_key)
+                })?;
+                let sha = check.asset_sha256.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!("missing expected SHA-256 digest; refusing unverified download")
+                })?;
+                let fname = check
+                    .asset_name
+                    .clone()
+                    .unwrap_or_else(|| target_asset.expected_filename(&check.tag));
+                let dest_path = dest_dir.join(&fname);
+                let mut candidates =
+                    resolve_mirror_candidates(&mirror_mode, &custom_mirror, false)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                if let Some(pos) = candidates
+                    .iter()
+                    .position(|m| m.id == check.active_mirror_id)
+                {
+                    if pos > 0 {
+                        let winner = candidates.remove(pos);
+                        candidates.insert(0, winner);
+                    }
+                }
+                let cancel = AtomicBool::new(false);
+                let outcome = download_update_asset(
+                    url,
+                    sha,
+                    check.asset_size,
+                    &dest_path,
+                    &candidates,
+                    &cancel,
+                    |_| {},
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "check": check,
+                            "downloaded_path": outcome.path,
+                            "bytes": outcome.bytes,
+                            "sha256": outcome.sha256,
+                            "mirror_id": outcome.mirror_id,
+                            "mirror_name": outcome.mirror_name,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Downloaded & SHA-256 verified {} ({}) via {}",
+                        outcome.path.display(),
+                        format_bytes(outcome.bytes),
+                        outcome.mirror_name
+                    );
+                    println!("  SHA-256: {}", outcome.sha256);
+                }
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else {
+                println!("Current version : v{}", check.current_version);
+                println!("Latest version  : v{}", check.latest_version);
+                println!(
+                    "Status          : {}",
+                    if check.has_update {
+                        "UPDATE AVAILABLE (direct single-step upgrade)"
+                    } else {
+                        "Up to date"
+                    }
+                );
+                println!(
+                    "Mirror node     : {} ({})",
+                    check.active_mirror_name, check.active_mirror_id
+                );
+                println!("Discovery       : {} (SHA-256: {})", check.discovery_source, check.sha256_source);
+                if let Some(name) = &check.asset_name {
+                    println!("Package         : {name} ({})", format_bytes(check.asset_size));
+                }
+                println!("Release page    : {}", check.release_url);
+            }
         }
     }
     Ok(())

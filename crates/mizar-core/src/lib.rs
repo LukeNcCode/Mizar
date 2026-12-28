@@ -9,6 +9,8 @@ mod pack;
 pub mod rekey;
 #[cfg(feature = "remote")]
 pub mod remote;
+#[cfg(feature = "remote")]
+pub mod updater;
 pub(crate) mod sevenz_writer;
 mod snapshot;
 mod types;

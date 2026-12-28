@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["remote", "mount"]
-remote = ["dep:ureq", "dep:native-tls", "dep:url", "dep:base64"]
+remote = ["dep:ureq", "dep:native-tls", "dep:url", "dep:base64", "dep:serde", "dep:serde_json"]
 mount = ["dep:windows", "dep:windows-core"]
 
 [dependencies]
@@ -35,6 +35,8 @@ lopdf.workspace = true
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 ureq = { workspace = true, optional = true, features = ["native-tls"] }

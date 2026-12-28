@@ -39,5 +39,10 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(not(windows))'.dependencies]
+drag = "2.2"
+chacha20poly1305.workspace = true
+rand_core.workspace = true
+
 [build-dependencies]
 tauri-build.workspace = true

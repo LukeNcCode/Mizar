@@ -29,10 +29,24 @@ export function renderCommandBar() {
 
   el.classList.toggle('welcome-bar', !hasArc);
 
+  const showUpdatePill = !!(
+    !state.compactMode &&
+    state.updateInfo &&
+    state.updateInfo.has_update &&
+    !state.updateInfo.is_skipped
+  );
+  const updatePillHtml = showUpdatePill
+    ? `<button class="update-pill" id="cmd-update-pill" title="${esc(t('update.pillTip', { version: state.updateInfo.latest_version }))}">
+        <span class="ic">${IC.update(13)}</span>
+        <span class="mono">v${esc(state.updateInfo.latest_version)}</span>
+      </button>`
+    : '';
+
   if (!hasArc) {
     el.innerHTML = `
       <div class="tb-left"></div>
       <div class="tb-right">
+        ${updatePillHtml}
         <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
           <span class="ic">${IC.book(15)}</span>
         </button>
@@ -112,6 +126,7 @@ export function renderCommandBar() {
         <button class="btn-ghost btn-icon ${state.inspectorOpen ? 'active-pill' : ''}" id="cmd-inspector" title="${esc(t('cmd.inspectorTip'))}">
           <span class="ic">${IC.inspector(15)}</span>
         </button>
+        ${updatePillHtml}
         <button class="btn-ghost btn-icon" id="cmd-docs" title="${esc(t('cmd.docsTip'))}">
           <span class="ic">${IC.book(15)}</span>
         </button>
@@ -150,6 +165,7 @@ export function renderCommandBar() {
   });
   bind('cmd-docs', () => openDocs(''));
   bind('cmd-settings', () => openSettingsModal('general'));
+  bind('cmd-update-pill', () => openSettingsModal('updates'));
 
   if (!hasArc) return;
 
@@ -1666,8 +1682,17 @@ export function renderStatus() {
   left.textContent = state.statusText || t('status.ready');
   left.className = 'status-left' + (state.statusKind === 'success' ? ' success' : state.statusKind === 'error' ? ' error' : '');
 
+  const verBtn = state.compactMode
+    ? `<span>Mizar v${esc(state.version)}</span>`
+    : `<button type="button" class="status-ver-btn mono" id="status-ver-btn" title="${esc(t('update.checkNowTip'))}">Mizar v${esc(state.version)}${
+        state.updateInfo && state.updateInfo.has_update && !state.updateInfo.is_skipped
+          ? `<span class="status-upd-dot"></span>`
+          : ''
+      }</button>`;
+
   if (!state.archive) {
-    right.innerHTML = `<span>Mizar v${esc(state.version)}</span>`;
+    right.innerHTML = verBtn;
+    document.getElementById('status-ver-btn')?.addEventListener('click', () => openSettingsModal('updates'));
     return;
   }
   const arc = state.archive;
@@ -1684,8 +1709,9 @@ export function renderStatus() {
   if (arc.is_remote && arc.remote_stats) {
     parts.push(`<span style="color:var(--accent-fg)">${esc(t('status.savedTag', { pct: calcSavedPct(arc.remote_stats) }))}</span>`);
   }
-  parts.push(`<span>Mizar v${esc(state.version)}</span>`);
+  parts.push(verBtn);
   right.innerHTML = parts.join('<span>·</span>');
+  document.getElementById('status-ver-btn')?.addEventListener('click', () => openSettingsModal('updates'));
 }
 
 

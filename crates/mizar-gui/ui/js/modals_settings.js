@@ -1,7 +1,7 @@
 /* Mizar GUI — modals_settings.js */
-import { DEFAULT_SHELL_MENU, esc, formatUnixDateTime, i18n, invoke, parseErr, state, t } from './state.js';
+import { DEFAULT_SHELL_MENU, esc, formatBytes, formatUnixDateTime, i18n, invoke, parseErr, state, t } from './state.js';
 import { IC } from './icons.js';
-import { applyTheme, doApplyShellSettings, doSaveGeneralPrefs } from './actions.js';
+import { applyTheme, doApplyShellSettings, doCancelUpdateDownload, doCheckForUpdate, doInstallUpdate, doSaveGeneralPrefs, doSaveUpdateSettings, doSkipUpdateVersion, doTestUpdateMirrors, loadUpdateSettings, openReleasePage } from './actions.js';
 import { setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
 
@@ -229,11 +229,241 @@ export function renderSettingsModal(backdrop, m) {
     </div>
   `;
 
+  const formatInstallMode = (mode) => {
+    if (mode === 'windows_setup') return t('update.modeWinSetup');
+    if (mode === 'windows_portable') return t('update.modeWinPortable');
+    if (mode === 'macos_dmg') return t('update.modeMacDmg');
+    if (mode === 'linux_appimage') return t('update.modeLinuxAppImage');
+    return t('update.modeLinuxDeb');
+  };
+
+  const formatRegionTag = (region) => {
+    if (region === 'cn') return t('update.mirrorRegionCn');
+    if (region === 'hk') return t('update.mirrorRegionHk');
+    return t('update.mirrorRegionGlobal');
+  };
+
+  const renderLatencyBadge = (id) => {
+    const map = state.updateProbeResults;
+    if (!map || !map[id]) return '';
+    const r = map[id];
+    if (!r.ok || r.latency_ms == null) {
+      return `<span class="latency-badge fail">${esc(t('update.latencyFail'))}</span>`;
+    }
+    const ms = Number(r.latency_ms);
+    const cls = ms <= 1200 ? 'fast' : 'mid';
+    const label = ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+    return `<span class="latency-badge mono ${cls}">${esc(label)}</span>`;
+  };
+
+  const upd = state.updateInfo;
+  const prog = state.updateProgress;
+  const presets = (state.updatePresets && state.updatePresets.length > 0)
+    ? state.updatePresets
+    : [
+        { id: 'cdn_gh_proxy', name: 'GH-Proxy CDN', region: 'cn', prefix: 'https://cdn.gh-proxy.org/', is_direct: false },
+        { id: 'edgeone_gh_proxy', name: 'GH-Proxy EdgeOne', region: 'cn', prefix: 'https://edgeone.gh-proxy.org/', is_direct: false },
+        { id: 'hk_gh_proxy', name: 'GH-Proxy Hong Kong', region: 'hk', prefix: 'https://hk.gh-proxy.org/', is_direct: false },
+        { id: 'gh_proxy_org', name: 'GH-Proxy Main', region: 'cn', prefix: 'https://gh-proxy.org/', is_direct: false },
+        { id: 'gh_proxy_com', name: 'GH-Proxy Backup', region: 'cn', prefix: 'https://gh-proxy.com/', is_direct: false },
+        { id: 'ghproxy_net', name: 'GHProxy.net', region: 'cn', prefix: 'https://ghproxy.net/', is_direct: false },
+        { id: 'direct', name: 'GitHub Direct', region: 'global', prefix: '', is_direct: true },
+      ];
+
+  let updateStatusHtml = '';
+  if (upd) {
+    if (upd.has_update) {
+      const trustCls = upd.sha256_source === 'github_api' || upd.sha256_source === 'github_sidecar'
+        ? ''
+        : 'warn';
+      const trustLabel = upd.sha256_source === 'github_api' || upd.sha256_source === 'github_sidecar'
+        ? t('update.trustGithub')
+        : (upd.asset_sha256 ? t('update.trustMirror') : t('update.trustNone'));
+
+      let progHtml = '';
+      if (state.updateDownloading && prog) {
+        const pct = prog.total_bytes > 0
+          ? Math.min(100, Math.round((prog.downloaded_bytes / prog.total_bytes) * 100))
+          : (prog.phase === 'verifying' || prog.phase === 'installing' ? 100 : 8);
+        const phaseTxt = prog.phase === 'connecting'
+          ? t('update.phaseConnecting', { mirror: prog.mirror_name || '' })
+          : prog.phase === 'verifying'
+            ? t('update.phaseVerifying')
+            : prog.phase === 'installing'
+              ? t('update.phaseInstalling')
+              : t('update.phaseDownloading', { mirror: prog.mirror_name || '' });
+        const bytesTxt = prog.total_bytes > 0
+          ? `${formatBytes(prog.downloaded_bytes)} / ${formatBytes(prog.total_bytes)} (${pct}%)`
+          : formatBytes(prog.downloaded_bytes);
+        const speedTxt = prog.speed_bps > 0 ? `${formatBytes(prog.speed_bps)}/s` : '';
+        progHtml = `
+          <div class="update-prog-wrap">
+            <div class="update-prog-meta">
+              <span>${esc(phaseTxt)}</span>
+              <span class="mono">${esc(speedTxt ? `${bytesTxt} · ${speedTxt}` : bytesTxt)}</span>
+            </div>
+            <div class="update-prog-track"><div class="update-prog-fill" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }
+
+      const installBtnLabel = state.updateDownloading
+        ? t('update.downloadingBtn')
+        : (upd.supports_auto_relaunch ? t('update.installNowBtn') : t('update.downloadBtn'));
+
+      updateStatusHtml = `
+        <div class="update-status-card has-update">
+          <div class="update-ver-row">
+            <div class="update-ver-jump mono">${esc(t('update.newVerTitle', { from: upd.current_version, to: upd.latest_version }))}</div>
+            <span class="update-trust-tag ${trustCls}">${esc(trustLabel)}</span>
+          </div>
+          ${upd.asset_available
+            ? `<div class="settings-group-sub" style="margin:0">${esc(t('update.metaSize', {
+                size: upd.asset_size > 0 ? formatBytes(upd.asset_size) : '—',
+                mirror: upd.active_mirror_name || state.updateMirror,
+              }))}</div>`
+            : `<div class="settings-group-sub" style="margin:0;color:var(--danger)">${esc(t('update.assetMissing'))}</div>`
+          }
+          ${upd.notes ? `<div class="update-notes-box">${esc(upd.notes)}</div>` : ''}
+          ${progHtml}
+          <div class="field-row" style="flex-wrap:wrap;gap:6px">
+            <button type="button" class="btn-primary btn-sm" id="set-upd-install" ${!upd.asset_available || !upd.asset_sha256 || state.updateDownloading ? 'disabled' : ''}>
+              ${IC.update(13)}<span>${esc(installBtnLabel)}</span>
+            </button>
+            ${state.updateDownloading
+              ? `<button type="button" class="btn-std btn-sm" id="set-upd-cancel">${esc(t('update.cancelBtn'))}</button>`
+              : `<button type="button" class="btn-std btn-sm" id="set-upd-skip">${esc(upd.is_skipped ? t('update.unskipBtn') : t('update.skipBtn'))}</button>`
+            }
+            <button type="button" class="btn-ghost btn-sm" id="set-upd-open-rel">${IC.ext(12)}<span>${esc(t('update.openReleaseBtn'))}</span></button>
+          </div>
+        </div>
+      `;
+    } else {
+      updateStatusHtml = `
+        <div class="update-status-card up-to-date">
+          <div class="update-ver-row">
+            <div class="update-ver-jump" style="color:var(--success)">${esc(t('update.upToDateTitle', { version: upd.current_version }))}</div>
+            <button type="button" class="btn-ghost btn-sm" id="set-upd-open-rel">${IC.ext(12)}<span>${esc(t('update.openReleaseBtn'))}</span></button>
+          </div>
+          <div class="settings-group-sub" style="margin:0">${esc(t('update.upToDateMeta', { mirror: upd.active_mirror_name || state.updateMirror }))}</div>
+        </div>
+      `;
+    }
+  }
+
+  const updatesHtml = `
+    <div class="settings-group">
+      <div class="update-hero-card">
+        <div class="update-hero-meta">
+          <div class="update-hero-title">
+            <span class="mono">${esc(t('update.heroTitle', { version: state.version }))}</span>
+            <span class="update-mode-badge">${esc(formatInstallMode(state.installMode))}</span>
+          </div>
+          <div class="settings-group-sub" style="margin:0">${esc(t('update.heroSub'))}</div>
+        </div>
+        <button type="button" class="btn-primary btn-sm" id="set-upd-check" ${m.updateChecking || state.updateDownloading ? 'disabled' : ''}>
+          ${IC.update(13)}<span>${esc(m.updateChecking ? t('update.checkingBtn') : t('update.checkBtn'))}</span>
+        </button>
+      </div>
+    </div>
+
+    ${updateStatusHtml}
+
+    <div class="settings-group">
+      <div class="switch-card">
+        <div class="switch-card-info">
+          <div class="switch-card-title">
+            <span class="shell-dot ${state.autoCheckUpdates ? 'on' : ''}"></span>
+            <span>${esc(t('update.autoCheckTitle'))}</span>
+          </div>
+          <div class="settings-group-sub" style="margin:0">${esc(t('update.autoCheckSub'))}</div>
+        </div>
+        <button type="button" class="toggle-switch ${state.autoCheckUpdates ? 'on' : ''}" id="set-upd-auto-toggle" role="switch" aria-checked="${state.autoCheckUpdates ? 'true' : 'false'}" ${state.updateDownloading ? 'disabled' : ''}>
+          <span class="toggle-knob"></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="settings-group">
+      <div class="summary-row">
+        <div>
+          <div class="settings-group-title">${esc(t('update.mirrorsTitle'))}</div>
+          <div class="settings-group-sub" style="margin:2px 0 0">${esc(t('update.mirrorsSub'))}</div>
+        </div>
+        <button type="button" class="btn-std btn-sm" id="set-upd-probe" ${m.mirrorProbing || state.updateDownloading ? 'disabled' : ''}>
+          ${IC.zap(13)}<span>${esc(m.mirrorProbing ? t('update.testingMirrorsBtn') : t('update.testMirrorsBtn'))}</span>
+        </button>
+      </div>
+
+      <div class="mirror-list">
+        <button type="button" class="mirror-row ${state.updateMirror === 'auto' ? 'selected' : ''}" data-mirror-id="auto" ${state.updateDownloading ? 'disabled' : ''}>
+          <div class="mirror-row-left">
+            <span class="mirror-radio">${state.updateMirror === 'auto' ? '<span class="mirror-radio-dot"></span>' : ''}</span>
+            <div class="mirror-info">
+              <div class="mirror-name-row">
+                <span>${esc(t('update.mirrorAutoName'))}</span>
+                <span class="mirror-tag best">${esc(t('update.mirrorRecommended'))}</span>
+              </div>
+              <div class="mirror-host">${esc(t('update.mirrorAutoSub'))}</div>
+            </div>
+          </div>
+        </button>
+
+        ${presets.map((p) => {
+          const sel = state.updateMirror === p.id;
+          const isBest = state.updateRecommendedMirror && state.updateRecommendedMirror === p.id;
+          const labelName = p.is_direct ? t('update.mirrorDirectName') : p.name;
+          const hostTxt = p.is_direct ? t('update.mirrorDirectSub') : p.prefix;
+          return `
+            <button type="button" class="mirror-row ${sel ? 'selected' : ''}" data-mirror-id="${esc(p.id)}" ${state.updateDownloading ? 'disabled' : ''}>
+              <div class="mirror-row-left">
+                <span class="mirror-radio">${sel ? '<span class="mirror-radio-dot"></span>' : ''}</span>
+                <div class="mirror-info">
+                  <div class="mirror-name-row">
+                    <span>${esc(labelName)}</span>
+                    <span class="mirror-tag">${esc(formatRegionTag(p.region))}</span>
+                    ${isBest ? `<span class="mirror-tag best">${esc(t('update.mirrorFastestTag'))}</span>` : ''}
+                  </div>
+                  <div class="mirror-host mono">${esc(hostTxt)}</div>
+                </div>
+              </div>
+              <div class="mirror-row-right">${renderLatencyBadge(p.id)}</div>
+            </button>
+          `;
+        }).join('')}
+
+        <button type="button" class="mirror-row ${state.updateMirror === 'custom' ? 'selected' : ''}" data-mirror-id="custom" ${state.updateDownloading ? 'disabled' : ''}>
+          <div class="mirror-row-left">
+            <span class="mirror-radio">${state.updateMirror === 'custom' ? '<span class="mirror-radio-dot"></span>' : ''}</span>
+            <div class="mirror-info">
+              <div class="mirror-name-row"><span>${esc(t('update.mirrorCustomName'))}</span></div>
+              <div class="mirror-host">${esc(t('update.mirrorCustomSub'))}</div>
+            </div>
+          </div>
+          <div class="mirror-row-right">${renderLatencyBadge('custom')}</div>
+        </button>
+
+        ${state.updateMirror === 'custom' ? `
+          <div class="field-row" style="margin-top:3px">
+            <div class="fluent-input" style="flex:1">
+              <input type="text" id="set-upd-custom-url" class="mono" value="${esc(m.customMirrorDraft)}" placeholder="${esc(t('update.mirrorCustomPh'))}" ${state.updateDownloading ? 'disabled' : ''} />
+            </div>
+            <button type="button" class="btn-primary btn-sm" id="set-upd-custom-save" ${state.updateDownloading ? 'disabled' : ''}>${esc(t('update.mirrorCustomSave'))}</button>
+          </div>
+        ` : ''}
+      </div>
+    </div>
+  `;
+
   const bodyHtml = m.tab === 'shell'
     ? shellHtml
     : m.tab === 'passwords'
       ? passwordsHtml
-      : generalHtml;
+      : m.tab === 'updates'
+        ? updatesHtml
+        : generalHtml;
+
+  const hasUnreadUpdate = !!(state.updateInfo && state.updateInfo.has_update && !state.updateInfo.is_skipped);
 
   backdrop.innerHTML = `
     <div class="modal-dialog settings-dialog">
@@ -257,6 +487,11 @@ export function renderSettingsModal(backdrop, m) {
               <span>${esc(t('settings.tabShell'))}</span>
             </button>
           ` : ''}
+          <button type="button" class="settings-tab ${m.tab === 'updates' ? 'active' : ''}" data-set-tab="updates">
+            <span class="ic">${IC.update(14)}</span>
+            <span>${esc(t('settings.tabUpdates'))}</span>
+            ${hasUnreadUpdate ? '<span class="tab-dot"></span>' : ''}
+          </button>
         </nav>
         <div class="settings-pane" id="settings-pane">
           ${bodyHtml}
@@ -304,13 +539,25 @@ export function renderSettingsModal(backdrop, m) {
   };
 
   backdrop.querySelectorAll('[data-set-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const next = btn.dataset.setTab || 'general';
       m.tab = next;
       m.okMsg = null;
       m.errorMsg = null;
       if (next === 'passwords' && m.savedPasswords === null) {
         loadPasswords();
+      } else if (next === 'updates' && (!state.updatePresets || state.updatePresets.length === 0)) {
+        m.updateLoading = true;
+        renderModal();
+        try {
+          await loadUpdateSettings();
+          m.customMirrorDraft = state.customUpdateMirror || '';
+        } catch (e) {
+          m.errorMsg = parseErr(e).message;
+        } finally {
+          m.updateLoading = false;
+          if (state.modal === m) renderModal();
+        }
       } else {
         renderModal();
       }
@@ -512,5 +759,160 @@ export function renderSettingsModal(backdrop, m) {
 
   backdrop.querySelector('#set-shell-apply')?.addEventListener('click', () => {
     runApply(true);
+  });
+
+  // Updates & Acceleration Mirrors tab
+  const preserveScrollRender = () => {
+    const pane = document.getElementById('settings-pane');
+    const savedTop = pane ? pane.scrollTop : 0;
+    renderModal();
+    const nextPane = document.getElementById('settings-pane');
+    if (nextPane) nextPane.scrollTop = savedTop;
+  };
+
+  backdrop.querySelector('#set-upd-check')?.addEventListener('click', async () => {
+    if (m.updateChecking || state.updateDownloading) return;
+    m.updateChecking = true;
+    m.errorMsg = null;
+    m.okMsg = null;
+    preserveScrollRender();
+    try {
+      const useMirror = state.updateMirror === 'custom' ? 'custom' : state.updateMirror;
+      const useCustom = state.updateMirror === 'custom' ? m.customMirrorDraft : state.customUpdateMirror;
+      await doCheckForUpdate(useMirror, useCustom);
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+    } finally {
+      m.updateChecking = false;
+      if (state.modal === m) preserveScrollRender();
+    }
+  });
+
+  backdrop.querySelector('#set-upd-auto-toggle')?.addEventListener('click', async () => {
+    m.errorMsg = null;
+    m.okMsg = null;
+    try {
+      await doSaveUpdateSettings(!state.autoCheckUpdates, state.updateMirror, state.customUpdateMirror);
+      preserveScrollRender();
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+      preserveScrollRender();
+    }
+  });
+
+  backdrop.querySelector('#set-upd-probe')?.addEventListener('click', async () => {
+    if (m.mirrorProbing || state.updateDownloading) return;
+    m.mirrorProbing = true;
+    m.errorMsg = null;
+    m.okMsg = null;
+    preserveScrollRender();
+    try {
+      const customCandidate = (m.customMirrorDraft || state.customUpdateMirror || '').trim();
+      const rep = await doTestUpdateMirrors(customCandidate || null);
+      const okCount = ((rep && rep.results) || []).filter((r) => r.ok).length;
+      if (okCount > 0) {
+        m.okMsg = t('update.probeDoneOk', { count: okCount });
+      } else {
+        m.errorMsg = t('update.probeAllFailed');
+      }
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+    } finally {
+      m.mirrorProbing = false;
+      if (state.modal === m) preserveScrollRender();
+    }
+  });
+
+  backdrop.querySelectorAll('[data-mirror-id]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.mirrorId;
+      if (!id || state.updateDownloading) return;
+      m.errorMsg = null;
+      m.okMsg = null;
+      if (id === 'custom') {
+        state.updateMirror = 'custom';
+        preserveScrollRender();
+        setTimeout(() => document.getElementById('set-upd-custom-url')?.focus(), 10);
+        return;
+      }
+      try {
+        await doSaveUpdateSettings(state.autoCheckUpdates, id, state.customUpdateMirror);
+        m.okMsg = t('update.savedOk');
+        preserveScrollRender();
+      } catch (e) {
+        m.errorMsg = parseErr(e).message;
+        preserveScrollRender();
+      }
+    });
+  });
+
+  backdrop.querySelector('#set-upd-custom-url')?.addEventListener('input', (ev) => {
+    m.customMirrorDraft = ev.target.value;
+  });
+
+  const saveCustomMirror = async () => {
+    m.errorMsg = null;
+    m.okMsg = null;
+    try {
+      await doSaveUpdateSettings(state.autoCheckUpdates, 'custom', m.customMirrorDraft);
+      m.customMirrorDraft = state.customUpdateMirror;
+      m.okMsg = t('update.savedOk');
+      preserveScrollRender();
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+      preserveScrollRender();
+    }
+  };
+  backdrop.querySelector('#set-upd-custom-save')?.addEventListener('click', saveCustomMirror);
+  backdrop.querySelector('#set-upd-custom-url')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') saveCustomMirror();
+  });
+
+  backdrop.querySelector('#set-upd-install')?.addEventListener('click', async () => {
+    m.errorMsg = null;
+    m.okMsg = null;
+    try {
+      const out = await doInstallUpdate();
+      if (out && state.modal === m) {
+        m.okMsg = out.message;
+        setStatus(out.message, 'success');
+        preserveScrollRender();
+      }
+    } catch (e) {
+      const err = parseErr(e);
+      if (state.modal === m) {
+        if (err.code === 'CANCELLED') {
+          m.okMsg = err.message;
+        } else {
+          m.errorMsg = err.message;
+        }
+        preserveScrollRender();
+      }
+    }
+  });
+
+  backdrop.querySelector('#set-upd-cancel')?.addEventListener('click', () => {
+    doCancelUpdateDownload();
+  });
+
+  backdrop.querySelector('#set-upd-skip')?.addEventListener('click', async () => {
+    if (!state.updateInfo) return;
+    m.errorMsg = null;
+    m.okMsg = null;
+    try {
+      const nextVer = state.updateInfo.is_skipped ? null : state.updateInfo.latest_version;
+      await doSkipUpdateVersion(nextVer);
+      if (nextVer) {
+        m.okMsg = t('update.skippedOk', { version: nextVer });
+      }
+      preserveScrollRender();
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+      preserveScrollRender();
+    }
+  });
+
+  backdrop.querySelector('#set-upd-open-rel')?.addEventListener('click', () => {
+    openReleasePage((state.updateInfo && state.updateInfo.release_url) || null);
   });
 }

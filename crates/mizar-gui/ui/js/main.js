@@ -1,7 +1,7 @@
 /* Mizar GUI — main.js */
 import { DEFAULT_SHELL_MENU, applyCompactMode, computeVisibleRows, i18n, invoke, listen, parseErr, rowKey, state, syncWindowTitle, t } from './state.js';
 import { IC } from './icons.js';
-import { activateRow, applyTheme, doConvertLegacy, doOpenArchive, doOpenRemote, doPickAndOpen, doPreviewImage, doQuickExtract, doQuickPack, doQuickPackLegacy, openConvertToModal, openExtractToModal, openPackModal, openPackToModal, openSettingsModal, refreshPackScopeCandidates, syncSystemThemeIfNeeded } from './actions.js';
+import { activateRow, applyTheme, doConvertLegacy, doOpenArchive, doOpenRemote, doPickAndOpen, doPreviewImage, doQuickExtract, doQuickPack, doQuickPackLegacy, openConvertToModal, openExtractToModal, openPackModal, openPackToModal, openSettingsModal, refreshPackScopeCandidates, runSilentUpdateCheck, syncSystemThemeIfNeeded } from './actions.js';
 import { clearSearch, goUpDir, hideContextMenu, refreshInspector, renderAll, renderCommandBar, renderStatus, renderWorkspace, setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
 
@@ -146,6 +146,11 @@ async function boot() {
     state.rememberPasswords = init.remember_passwords !== false;
     state.smartExtractInGui = init.smart_extract_in_gui !== false;
     state.savedPasswordCount = Number(init.saved_password_count) || 0;
+    state.autoCheckUpdates = init.auto_check_updates !== false;
+    state.updateMirror = init.update_mirror || 'auto';
+    state.customUpdateMirror = init.custom_update_mirror || '';
+    state.skippedUpdateVersion = init.skipped_update_version || null;
+    state.installMode = init.install_mode || 'windows_setup';
     state.version = init.version || '0.2.4';
     state.compactMode = !!init.compact_mode;
     state.platform = init.platform || 'windows';
@@ -177,6 +182,19 @@ async function boot() {
           title: state.progress.title || ev.payload.title,
         };
         renderModal();
+      }
+    });
+
+    await listen('mizar-update-progress', (ev) => {
+      if (ev.payload) {
+        state.updateProgress = ev.payload;
+        if (state.modal && state.modal.type === 'settings' && state.modal.tab === 'updates') {
+          const pane = document.getElementById('settings-pane');
+          const savedTop = pane ? pane.scrollTop : 0;
+          renderModal();
+          const nextPane = document.getElementById('settings-pane');
+          if (nextPane) nextPane.scrollTop = savedTop;
+        }
       }
     });
 
@@ -287,6 +305,12 @@ async function boot() {
     } else if (st && st.kind === 'quick_convert') {
       state.contextMenuSession = true;
       await doConvertLegacy(st.tier, st.input, true);
+    }
+
+    if (!state.compactMode && state.autoCheckUpdates) {
+      setTimeout(() => {
+        runSilentUpdateCheck();
+      }, 2500);
     }
   } catch (e) {
     setStatus(t('status.initFailed', { msg: parseErr(e).message }), 'error');

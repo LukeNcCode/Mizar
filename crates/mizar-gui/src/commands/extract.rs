@@ -9,7 +9,7 @@ use mizar_core::legacy::{
 use mizar_core::{ExtractOptions, MizarArchive, MizarError};
 use mizar_format::path_safety::{normalize_archive_path, safe_join_extract_path};
 use mizar_format::{EncryptionMode, FormatError};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 use zeroize::Zeroizing;
 
 use crate::commands::window::pick_extract_dir;
@@ -24,6 +24,7 @@ use crate::state::{
 #[tauri::command]
 pub async fn start_drag_out(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     paths: Vec<String>,
     base_dir: Option<String>,
@@ -144,13 +145,13 @@ pub async fn start_drag_out(
     let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
     let p_clone = parent_dir.clone();
     let c_clone = child_paths.clone();
+    let win_clone = window.clone();
     let dispatch_res = app.run_on_main_thread(move || {
-        let res = platform::start_native_file_drag(&p_clone, &c_clone);
-        let _ = tx.send(res);
+        platform::start_native_file_drag(&win_clone, &p_clone, &c_clone, tx);
     });
     let drag_result = match dispatch_res {
         Ok(()) => match tauri::async_runtime::spawn_blocking(move || {
-            rx.recv().unwrap_or_else(|e| Err(e.to_string()))
+            rx.recv().unwrap_or(Ok(false))
         })
         .await
         {

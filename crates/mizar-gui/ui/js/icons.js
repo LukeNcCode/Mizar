@@ -40,6 +40,8 @@ export const IC = {
   copy: (s = 12) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="7" width="9.5" height="9.5" rx="1.6"/><path d="M13 7V5.2A1.7 1.7 0 0011.3 3.5H5.2A1.7 1.7 0 003.5 5.2v6.1A1.7 1.7 0 005.2 13H7"/></svg>`,
   settings: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="2.6"/><path d="M8.5 3.1h3l.45 1.85a5.5 5.5 0 011.38.79l1.82-.56 1.5 2.6-1.37 1.3c.08.3.12.61.12.92s-.04.62-.12.92l1.37 1.3-1.5 2.6-1.82-.56a5.5 5.5 0 01-1.38.79L11.5 16.9h-3l-.45-1.85a5.5 5.5 0 01-1.38-.79l-1.82.56-1.5-2.6 1.37-1.3A5.6 5.6 0 014.6 10c0-.31.04-.62.12-.92l-1.37-1.3 1.5-2.6 1.82.56a5.5 5.5 0 011.38-.79L8.5 3.1z"/></svg>`,
   monitor: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3.8" width="14.4" height="9.6" rx="1.6"/><path d="M7.2 16.2h5.6M10 13.4v2.8"/></svg>`,
+  update: (s = 15) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 10a6.2 6.2 0 11-1.6-4.15"/><path d="M16.4 3.6v3.1h-3.1"/><path d="M10 7.2v4.6m0 0l-2-2m2 2l2-2"/></svg>`,
+  zap: (s = 14) => `<svg width="${s}" height="${s}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M11.2 2.8L4.8 11h4.8l-.8 6.2 6.4-8.2h-4.8l.8-6.2z"/></svg>`,
 };
 
 export function fileIcon(kind, sz = 18) {

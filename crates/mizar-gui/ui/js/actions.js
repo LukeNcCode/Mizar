@@ -1047,10 +1047,121 @@ export async function doSaveGeneralPrefs(rememberPasswords, smartExtractInGui) {
   }
 }
 
+export async function runSilentUpdateCheck() {
+  if (state.compactMode || state.updateDownloading) return;
+  try {
+    const res = await invoke('check_for_update', {
+      mirrorOverride: null,
+      customMirrorOverride: null,
+    });
+    state.updateInfo = res;
+    if (res && res.has_update && !res.is_skipped) {
+      renderCommandBar();
+      renderStatus();
+    }
+  } catch {
+    // Silent background check never disturbs offline users.
+  }
+}
+
+export async function loadUpdateSettings() {
+  const cfg = await invoke('get_update_settings');
+  state.autoCheckUpdates = cfg.auto_check_updates !== false;
+  state.updateMirror = cfg.update_mirror || 'auto';
+  state.customUpdateMirror = cfg.custom_update_mirror || '';
+  state.skippedUpdateVersion = cfg.skipped_update_version || null;
+  state.installMode = cfg.install_mode || state.installMode;
+  state.updatePresets = Array.isArray(cfg.presets) ? cfg.presets : [];
+  return cfg;
+}
+
+export async function doSaveUpdateSettings(autoCheckUpdates, updateMirror, customUpdateMirror) {
+  const cfg = await invoke('save_update_settings', {
+    autoCheckUpdates: !!autoCheckUpdates,
+    updateMirror: String(updateMirror || 'auto'),
+    customUpdateMirror: String(customUpdateMirror || ''),
+  });
+  state.autoCheckUpdates = cfg.auto_check_updates !== false;
+  state.updateMirror = cfg.update_mirror || 'auto';
+  state.customUpdateMirror = cfg.custom_update_mirror || '';
+  state.skippedUpdateVersion = cfg.skipped_update_version || null;
+  state.updatePresets = Array.isArray(cfg.presets) ? cfg.presets : state.updatePresets;
+  return cfg;
+}
+
+export async function doCheckForUpdate(mirrorOverride = null, customMirrorOverride = null) {
+  const res = await invoke('check_for_update', {
+    mirrorOverride,
+    customMirrorOverride,
+  });
+  state.updateInfo = res;
+  renderCommandBar();
+  renderStatus();
+  return res;
+}
+
+export async function doTestUpdateMirrors(customMirror = null) {
+  const report = await invoke('test_update_mirrors', {
+    customMirror: customMirror && customMirror.trim() ? customMirror.trim() : null,
+  });
+  const map = {};
+  for (const r of (report && report.results) || []) {
+    map[r.id] = r;
+  }
+  state.updateProbeResults = map;
+  state.updateRecommendedMirror = (report && report.recommended_id) || null;
+  return report;
+}
+
+export async function doInstallUpdate() {
+  if (state.updateDownloading) return null;
+  state.updateDownloading = true;
+  state.updateProgress = {
+    phase: 'connecting',
+    downloaded_bytes: 0,
+    total_bytes: (state.updateInfo && state.updateInfo.asset_size) || 0,
+    speed_bps: 0,
+    mirror_id: (state.updateInfo && state.updateInfo.active_mirror_id) || state.updateMirror,
+    mirror_name: (state.updateInfo && state.updateInfo.active_mirror_name) || '',
+  };
+  renderModal();
+  try {
+    const out = await invoke('download_and_install_update');
+    return out;
+  } finally {
+    state.updateDownloading = false;
+    state.updateProgress = null;
+    renderModal();
+  }
+}
+
+export function doCancelUpdateDownload() {
+  invoke('cancel_update_download').catch(() => {});
+}
+
+export async function doSkipUpdateVersion(version) {
+  await invoke('skip_update_version', { version: version || null });
+  state.skippedUpdateVersion = version || null;
+  if (state.updateInfo) {
+    state.updateInfo = {
+      ...state.updateInfo,
+      is_skipped: !!(version && state.updateInfo.latest_version === version),
+    };
+  }
+  renderCommandBar();
+  renderStatus();
+}
+
+export function openReleasePage(url = null) {
+  invoke('open_release_url', { url: url || null }).catch((e) => {
+    setStatus(parseErr(e).message, 'error');
+  });
+}
+
 export async function openSettingsModal(initialTab = 'general') {
   const validTab = initialTab === 'shell' && state.supportsShellIntegration
     ? 'shell'
-    : (initialTab === 'passwords' ? 'passwords' : 'general');
+    : (initialTab === 'passwords' || initialTab === 'updates' ? initialTab : 'general');
   const m = {
     type: 'settings',
     tab: validTab,
@@ -1063,6 +1174,11 @@ export async function openSettingsModal(initialTab = 'general') {
     newPwInput: '',
     newPwHint: '',
     revealedSecrets: {},
+    updateLoading: false,
+    updateChecking: false,
+    mirrorProbing: false,
+    customMirrorDraft: state.customUpdateMirror || '',
+    updateOutcomeMsg: null,
     okMsg: null,
     errorMsg: null,
   };
@@ -1079,6 +1195,18 @@ export async function openSettingsModal(initialTab = 'general') {
       m.errorMsg = parseErr(e).message;
     } finally {
       m.loadingPasswords = false;
+      if (state.modal === m) renderModal();
+    }
+  } else if (validTab === 'updates') {
+    m.updateLoading = true;
+    renderModal();
+    try {
+      await loadUpdateSettings();
+      m.customMirrorDraft = state.customUpdateMirror || '';
+    } catch (e) {
+      m.errorMsg = parseErr(e).message;
+    } finally {
+      m.updateLoading = false;
       if (state.modal === m) renderModal();
     }
   }

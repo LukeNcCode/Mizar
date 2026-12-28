@@ -7,6 +7,7 @@ use mizar_core::legacy::{
     detect_legacy_format, is_legacy_archive_encrypted, list_legacy_with_meta,
     read_legacy_file_prefix, LegacyArchiveListing, LegacyFileEntry, LegacyFormat,
 };
+use mizar_core::updater::UpdateCheckResult;
 use mizar_core::{
     is_split_volume_path, parse_split_volume_path, MizarArchive, MizarError, MountedDrive,
     ProgressEvent, RemoteOptions,
@@ -140,6 +141,9 @@ pub struct AppState {
     pub startup: Mutex<StartupPayload>,
     pub prefs: Mutex<WindowPrefs>,
     pub vault: Mutex<PasswordVault>,
+    pub last_update_check: Mutex<Option<UpdateCheckResult>>,
+    pub update_in_progress: AtomicBool,
+    pub update_cancel: Arc<AtomicBool>,
     pub compact_mode: AtomicBool,
     pub is_dragging_out: AtomicBool,
     pub frontend_ready: AtomicBool,
@@ -152,6 +156,9 @@ impl AppState {
             startup: Mutex::new(startup),
             prefs: Mutex::new(prefs),
             vault: Mutex::new(PasswordVault::load()),
+            last_update_check: Mutex::new(None),
+            update_in_progress: AtomicBool::new(false),
+            update_cancel: Arc::new(AtomicBool::new(false)),
             compact_mode: AtomicBool::new(compact),
             is_dragging_out: AtomicBool::new(false),
             frontend_ready: AtomicBool::new(false),
@@ -500,7 +507,8 @@ pub fn sweep_stale_ephemeral_roots() {
             };
             let rest = name_str
                 .strip_prefix("mizar-view-")
-                .or_else(|| name_str.strip_prefix("mizar-conv-"));
+                .or_else(|| name_str.strip_prefix("mizar-conv-"))
+                .or_else(|| name_str.strip_prefix("mizar-update-"));
             let Some(rest) = rest else {
                 continue;
             };

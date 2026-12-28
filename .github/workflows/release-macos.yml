@@ -174,13 +174,76 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
-      - name: Append macOS assets to existing Release
+      - name: Append macOS assets & rebuild latest.json manifest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
           ls -lh artifacts/
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
-          gh release upload "$RELEASE_TAG" artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$RELEASE_TAG" --repo "$REPO_SLUG" >/dev/null
+          gh release upload "$RELEASE_TAG" artifacts/* --repo "$REPO_SLUG" --clobber
+          gh release view "$RELEASE_TAG" --repo "$REPO_SLUG" --json tagName,publishedAt,url,body,assets > release_meta.json
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["REPO_SLUG"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          art_dir = pathlib.Path("artifacts")
+          meta = json.loads(pathlib.Path("release_meta.json").read_text(encoding="utf-8"))
+
+          key_map = [
+              ("-windows-x86_64-setup.exe", "windows-x86_64-setup"),
+              ("-windows-x86_64.zip", "windows-x86_64-portable"),
+              ("-macos-universal.dmg", "macos-universal-dmg"),
+              ("-macos-aarch64.tar.gz", "macos-aarch64-cli"),
+              ("-linux-x86_64.appimage", "linux-x86_64-appimage"),
+              ("-linux-x86_64.deb", "linux-x86_64-deb"),
+              ("-linux-x86_64.tar.gz", "linux-x86_64-cli"),
+          ]
+          local_sha = {}
+          for p in art_dir.iterdir():
+              if p.is_file() and not p.name.endswith(".sha256"):
+                  sf = art_dir / f"{p.name}.sha256"
+                  if sf.exists():
+                      local_sha[p.name] = sf.read_text(encoding="utf-8").strip().split()[0].lower()
+                  else:
+                      local_sha[p.name] = hashlib.sha256(p.read_bytes()).hexdigest().lower()
+
+          assets = {}
+          for a in meta.get("assets", []):
+              name = a.get("name", "")
+              low = name.lower()
+              if low.endswith(".sha256") or low == "latest.json":
+                  continue
+              matched = next((k for suf, k in key_map if low.endswith(suf)), None)
+              if not matched:
+                  continue
+              digest = (a.get("digest") or "").strip()
+              sha = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else local_sha.get(name, "")
+              assets[matched] = {
+                  "name": name,
+                  "size": int(a.get("size") or 0),
+                  "sha256": sha,
+                  "url": a.get("url") or f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              }
+
+          manifest = {
+              "schema_version": 1,
+              "version": ver,
+              "tag": tag,
+              "published_at": meta.get("publishedAt") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": meta.get("url") or f"https://github.com/{repo}/releases/tag/{tag}",
+              "notes": (meta.get("body") or "").strip(),
+              "assets": assets,
+          }
+          pathlib.Path("latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print(f"Rebuilt latest.json for {tag}: {sorted(assets.keys())}")
+          PY
+          gh release upload "$RELEASE_TAG" latest.json --repo "$REPO_SLUG" --clobber

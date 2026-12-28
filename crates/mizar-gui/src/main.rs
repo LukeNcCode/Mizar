@@ -244,6 +244,14 @@ fn main() {
             commands::security::mount_current_archive,
             commands::security::unmount_current_archive,
             commands::security::open_drive_in_explorer,
+            commands::updater::get_update_settings,
+            commands::updater::save_update_settings,
+            commands::updater::skip_update_version,
+            commands::updater::test_update_mirrors,
+            commands::updater::check_for_update,
+            commands::updater::download_and_install_update,
+            commands::updater::cancel_update_download,
+            commands::updater::open_release_url,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Mizar Tauri application");

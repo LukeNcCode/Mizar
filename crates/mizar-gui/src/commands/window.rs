@@ -28,7 +28,17 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
         .lock()
         .map(|mut g| std::mem::replace(&mut *g, StartupPayload::None))
         .unwrap_or(StartupPayload::None);
-    let (dark, theme_mode, shell_menu, remember_passwords, smart_extract_in_gui) = state
+    let (
+        dark,
+        theme_mode,
+        shell_menu,
+        remember_passwords,
+        smart_extract_in_gui,
+        auto_check_updates,
+        update_mirror,
+        custom_update_mirror,
+        skipped_update_version,
+    ) = state
         .prefs
         .lock()
         .map(|g| {
@@ -44,6 +54,10 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
                 g.shell_menu.clone(),
                 g.remember_passwords,
                 g.smart_extract_in_gui,
+                g.auto_check_updates,
+                g.update_mirror.clone(),
+                g.custom_update_mirror.clone(),
+                g.skipped_update_version.clone(),
             )
         })
         .unwrap_or_else(|_| {
@@ -53,6 +67,10 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
                 ShellMenuPrefs::default(),
                 false,
                 true,
+                true,
+                "auto".to_string(),
+                String::new(),
+                None,
             )
         });
     let saved_password_count = state
@@ -62,6 +80,7 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
         .unwrap_or(0);
     let compact_mode = state.compact_mode.load(Ordering::Relaxed);
     let caps = platform::capabilities();
+    let install_mode = crate::commands::updater::detect_install_mode();
     InitResponse {
         startup,
         preview_pane_enabled: platform::is_shell_integration_enabled(),
@@ -69,6 +88,11 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
         remember_passwords: caps.supports_secret_storage && remember_passwords,
         smart_extract_in_gui,
         saved_password_count,
+        auto_check_updates,
+        update_mirror,
+        custom_update_mirror,
+        skipped_update_version,
+        install_mode: install_mode.code(),
         version: env!("CARGO_PKG_VERSION"),
         dark,
         theme_mode,

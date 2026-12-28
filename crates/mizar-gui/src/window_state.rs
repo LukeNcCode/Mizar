@@ -9,6 +9,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_update_mirror() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShellMenuPrefs {
     #[serde(default = "default_true")]
@@ -106,6 +110,14 @@ pub struct WindowPrefs {
     pub smart_extract_in_gui: bool,
     #[serde(default)]
     pub shell_menu: ShellMenuPrefs,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_update_mirror")]
+    pub update_mirror: String,
+    #[serde(default)]
+    pub custom_update_mirror: String,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -131,6 +143,10 @@ impl Default for WindowPrefs {
             remember_passwords: true,
             smart_extract_in_gui: true,
             shell_menu: ShellMenuPrefs::default(),
+            auto_check_updates: true,
+            update_mirror: default_update_mirror(),
+            custom_update_mirror: String::new(),
+            skipped_update_version: None,
         }
     }
 }

@@ -320,10 +320,12 @@ impl PlatformIntegration for Platform {
 
     fn start_native_file_drag(
         &self,
+        _window: &WebviewWindow,
         parent_dir: &Path,
         child_paths: &[PathBuf],
-    ) -> Result<bool, String> {
-        win_drag::start_shell_drag(parent_dir, child_paths)
+        done_tx: std::sync::mpsc::Sender<Result<bool, String>>,
+    ) {
+        let _ = done_tx.send(win_drag::start_shell_drag(parent_dir, child_paths));
     }
 }
 

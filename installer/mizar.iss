@@ -77,7 +77,7 @@ Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:Gro
 [Files]
 Source: "{#MyBuildDir}\mizar-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuildDir}\mizar.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyBuildDir}\mizar_preview.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuildDir}\mizar_preview.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "{#MyBuildDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -92,6 +92,7 @@ Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{ap
 [Run]
 Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "{cm:StatusRegisteringShell}"; Flags: runhidden waituntilterminated; Tasks: shellintegration
 Filename: "{app}\mizar-gui.exe"; Description: "{cm:LaunchMizar}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\mizar-gui.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
 
 [UninstallRun]
 Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "MizarUnregisterShell"; Flags: runhidden waituntilterminated
@@ -99,6 +100,11 @@ Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "Mizar
 [Code]
 const
   EnvironmentKey = 'Environment';
+
+function ShouldAutoRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:AUTORELAUNCH|0}') = '1';
+end;
 
 procedure EnvAddPath(Path: string);
 var
