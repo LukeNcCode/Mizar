@@ -1360,7 +1360,14 @@ export function bindWorkspaceEvents(ws) {
     const key = rowKey(r);
 
     rowEl.addEventListener('mousedown', (ev) => {
-      if (!state.supportsDragOut || ev.button !== 0 || ev.target.closest('button')) return;
+      if (
+        !state.supportsDragOut ||
+        ev.button !== 0 ||
+        ev.shiftKey ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.target.closest('button')
+      ) return;
       const startX = ev.clientX;
       const startY = ev.clientY;
       const onMove = (mv) => {

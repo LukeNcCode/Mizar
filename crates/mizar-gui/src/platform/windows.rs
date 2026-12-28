@@ -489,9 +489,13 @@ mod win_drag {
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{
-        ILFindChild, ILFindLastID, SHCreateDataObject, SHParseDisplayName,
-    };
+    use windows::Win32::UI::Shell::{ILFindChild, SHCreateDataObject, SHParseDisplayName};
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    const VK_LBUTTON: i32 = 0x01;
 
     #[implement(IDropSource)]
     struct SimpleDropSource;
@@ -531,12 +535,19 @@ mod win_drag {
     }
 
     /// Starts a native Windows Shell OLE drag-and-drop operation for one or more extracted
-    /// files/folders beneath `parent_dir`, allowing users to drop them directly onto Desktop,
-    /// File Explorer, or other desktop apps. Must be invoked on the UI thread.
+    /// direct child files/folders beneath `parent_dir`, allowing users to drop them directly
+    /// onto Desktop, File Explorer, or other desktop apps. Must be invoked on the UI thread.
     pub fn start_shell_drag(parent_dir: &Path, child_paths: &[PathBuf]) -> Result<bool, String> {
         if child_paths.is_empty() {
             return Err("No staged files to drag".to_string());
         }
+        // If the user already released the left mouse button while waiting for archive extraction,
+        // abort cleanly instead of auto-dropping onto whichever window sits under the cursor.
+        if (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) == 0 {
+            return Ok(false);
+        }
+        let parent_norm = strip_verbatim(parent_dir);
+        let parent_norm_lower = parent_norm.trim_end_matches('\\').to_ascii_lowercase();
         unsafe {
             let init_hr = OleInitialize(None);
             let did_ole_init = init_hr.is_ok();
@@ -551,7 +562,7 @@ mod win_drag {
             }
 
             let run = (|| -> WinResult<bool> {
-                let parent_w = to_wide(&strip_verbatim(parent_dir));
+                let parent_w = to_wide(&parent_norm);
                 let mut parent_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                 SHParseDisplayName(PCWSTR(parent_w.as_ptr()), None, &mut parent_pidl, 0, None)?;
                 let _parent_guard = PidlGuard(parent_pidl);
@@ -560,19 +571,30 @@ mod win_drag {
                 let mut rel_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(child_paths.len());
 
                 for cp in child_paths {
+                    // Enforce SHCreateDataObject single-level PCUITEMID_CHILD contract
+                    let Some(cp_parent) = cp.parent() else {
+                        continue;
+                    };
+                    let cp_parent_lower = strip_verbatim(cp_parent)
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase();
+                    if cp_parent_lower != parent_norm_lower {
+                        continue;
+                    }
                     let cp_w = to_wide(&strip_verbatim(cp));
                     let mut full_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
                     SHParseDisplayName(PCWSTR(cp_w.as_ptr()), None, &mut full_pidl, 0, None)?;
-                    // Prefer full relative PIDL beneath `parent_pidl` so nested filtered selections
-                    // preserve subdirectories instead of collapsing to the leaf filename.
                     let rel = ILFindChild(parent_pidl, full_pidl);
-                    let ptr = if !rel.is_null() {
-                        rel as *const ITEMIDLIST
-                    } else {
-                        ILFindLastID(full_pidl) as *const ITEMIDLIST
-                    };
-                    rel_ptrs.push(ptr);
+                    if rel.is_null() {
+                        let _drop_full = PidlGuard(full_pidl);
+                        continue;
+                    }
+                    rel_ptrs.push(rel as *const ITEMIDLIST);
                     full_child_guards.push(PidlGuard(full_pidl));
+                }
+
+                if rel_ptrs.is_empty() {
+                    return Ok(false);
                 }
 
                 let data_obj: IDataObject =

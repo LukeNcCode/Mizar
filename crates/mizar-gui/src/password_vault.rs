@@ -62,8 +62,10 @@ pub struct SavedPasswordDto {
 pub struct PasswordVault {
     disk: VaultDisk,
     persist_path: Option<PathBuf>,
+    /// Whether `passwords.dat` has finished initial loading (false for deferred startup).
+    loaded: bool,
     /// Set when an existing non-empty `passwords.dat` failed to decrypt/parse; prevents
-    /// accidental overwriting of user data until explicitly cleared.
+    /// accidental overwriting of user data until explicitly cleared (or until keyring unlocks).
     corrupt_locked: bool,
 }
 
@@ -134,7 +136,10 @@ fn atomic_replace_vault(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 impl PasswordVault {
-    pub fn load() -> Self {
+    /// Creates a deferred vault handle without touching the OS keyring during app startup.
+    /// The vault loads transparently on first read/write so a locked Unix keyring never
+    /// blocks window creation.
+    pub fn load_deferred() -> Self {
         if !platform::capabilities().supports_secret_storage {
             return Self {
                 disk: VaultDisk {
@@ -142,55 +147,95 @@ impl PasswordVault {
                     entries: Vec::new(),
                 },
                 persist_path: None,
+                loaded: true,
                 corrupt_locked: false,
             };
         }
         let path = platform::config_dir().map(|d| d.join("passwords.dat"));
-        Self::load_from(path)
+        Self {
+            disk: VaultDisk {
+                next_id: 1,
+                entries: Vec::new(),
+            },
+            persist_path: path,
+            loaded: false,
+            corrupt_locked: false,
+        }
     }
 
+    #[allow(dead_code)]
+    pub fn load() -> Self {
+        let mut v = Self::load_deferred();
+        v.ensure_loaded();
+        v
+    }
+
+    #[allow(dead_code)]
     fn load_from(path: Option<PathBuf>) -> Self {
-        let Some(ref p) = path else {
-            return Self {
-                disk: VaultDisk {
-                    next_id: 1,
-                    entries: Vec::new(),
-                },
-                persist_path: None,
-                corrupt_locked: false,
-            };
+        let mut v = Self {
+            disk: VaultDisk {
+                next_id: 1,
+                entries: Vec::new(),
+            },
+            persist_path: path,
+            loaded: false,
+            corrupt_locked: false,
+        };
+        v.ensure_loaded();
+        v
+    }
+
+    pub fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        let Some(ref p) = self.persist_path else {
+            self.loaded = true;
+            return;
         };
         match std::fs::read(p) {
             Ok(raw) if !raw.is_empty() => {
-                let parsed = raw
-                    .strip_prefix(VAULT_MAGIC)
-                    .and_then(|payload| platform::unprotect_secret_bytes(payload).ok())
-                    .and_then(|plain| serde_json::from_slice::<VaultDisk>(&plain).ok());
-                match parsed {
-                    Some(disk) => Self {
-                        disk,
-                        persist_path: path,
-                        corrupt_locked: false,
+                let Some(payload) = raw.strip_prefix(VAULT_MAGIC) else {
+                    self.corrupt_locked = true;
+                    self.loaded = true;
+                    return;
+                };
+                match platform::unprotect_secret_bytes(payload) {
+                    Ok(plain) => match serde_json::from_slice::<VaultDisk>(&plain) {
+                        Ok(disk) => {
+                            self.disk = disk;
+                            self.corrupt_locked = false;
+                            self.loaded = true;
+                        }
+                        Err(_) => {
+                            self.corrupt_locked = true;
+                            self.loaded = true;
+                        }
                     },
-                    None => Self {
-                        disk: VaultDisk {
-                            next_id: 1,
-                            entries: Vec::new(),
-                        },
-                        persist_path: path,
-                        corrupt_locked: true,
-                    },
+                    Err(err) => {
+                        self.corrupt_locked = true;
+                        // Transient OS keyring lock/timeout keeps `loaded = false` so retrying
+                        // after unlocking the keyring recovers automatically without restart.
+                        let transient = err.contains("OS keyring unavailable")
+                            || err.contains("timed out")
+                            || err.contains("Keychain access failed")
+                            || err.contains("Secret Service");
+                        if !transient {
+                            self.loaded = true;
+                        }
+                    }
                 }
             }
-            _ => Self {
-                disk: VaultDisk {
-                    next_id: 1,
-                    entries: Vec::new(),
-                },
-                persist_path: path,
-                corrupt_locked: false,
-            },
+            _ => {
+                self.corrupt_locked = false;
+                self.loaded = true;
+            }
         }
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
     fn save_disk(&self, disk: &VaultDisk) -> Result<(), String> {
@@ -245,6 +290,7 @@ impl PasswordVault {
         archive_path: Option<&Path>,
         custom_hint: Option<&str>,
     ) -> Result<(), String> {
+        self.ensure_loaded();
         if password.is_empty() || !platform::capabilities().supports_secret_storage {
             return Err("当前环境不支持安全密码存储或密码为空".to_string());
         }
@@ -316,7 +362,12 @@ impl PasswordVault {
 
     /// Returns candidate passwords ordered with exact-path matches first (capped at 4),
     /// followed by up to `max_fallback` most-recently-used saved passwords.
-    pub fn candidates_for(&self, archive_path: &Path, max_fallback: usize) -> Vec<Zeroizing<String>> {
+    pub fn candidates_for(
+        &mut self,
+        archive_path: &Path,
+        max_fallback: usize,
+    ) -> Vec<Zeroizing<String>> {
+        self.ensure_loaded();
         const MAX_EXACT_CANDIDATES: usize = 4;
         let key = normalize_path_key(archive_path);
         let mut out: Vec<Zeroizing<String>> = Vec::new();
@@ -344,7 +395,8 @@ impl PasswordVault {
         out
     }
 
-    pub fn list_dtos(&self) -> Vec<SavedPasswordDto> {
+    pub fn list_dtos(&mut self) -> Vec<SavedPasswordDto> {
+        self.ensure_loaded();
         self.disk
             .entries
             .iter()
@@ -357,7 +409,8 @@ impl PasswordVault {
             .collect()
     }
 
-    pub fn reveal_password(&self, id: u64) -> Option<Zeroizing<String>> {
+    pub fn reveal_password(&mut self, id: u64) -> Option<Zeroizing<String>> {
+        self.ensure_loaded();
         self.disk
             .entries
             .iter()
@@ -366,6 +419,7 @@ impl PasswordVault {
     }
 
     pub fn delete(&mut self, id: u64) -> Result<(), String> {
+        self.ensure_loaded();
         if self.corrupt_locked {
             return Err("密码库文件无法解密或已损坏，请先清空重置".to_string());
         }
@@ -404,6 +458,7 @@ impl PasswordVault {
             self.corrupt_locked = was_locked;
             return Err(e);
         }
+        self.loaded = true;
         self.disk = empty;
         Ok(())
     }

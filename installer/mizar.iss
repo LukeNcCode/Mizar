@@ -77,7 +77,7 @@ Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:Gro
 [Files]
 Source: "{#MyBuildDir}\mizar-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuildDir}\mizar.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#MyBuildDir}\mizar_preview.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "{#MyBuildDir}\mizar_preview.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: RenameLockedPreviewDll
 Source: "{#MyBuildDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -90,9 +90,9 @@ Name: "{group}\{cm:UninstallMizar}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "{cm:StatusRegisteringShell}"; Flags: runhidden waituntilterminated; Tasks: shellintegration
+Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "{cm:StatusRegisteringShell}"; Flags: runhidden waituntilterminated; Tasks: shellintegration; Check: not WizardSilent
 Filename: "{app}\mizar-gui.exe"; Description: "{cm:LaunchMizar}"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\mizar-gui.exe"; Flags: nowait postinstall; Check: ShouldAutoRelaunch
+Filename: "{app}\mizar-gui.exe"; Flags: nowait skipifnotsilent; Check: ShouldAutoRelaunch
 
 [UninstallRun]
 Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "MizarUnregisterShell"; Flags: runhidden waituntilterminated
@@ -104,6 +104,39 @@ const
 function ShouldAutoRelaunch: Boolean;
 begin
   Result := ExpandConstant('{param:AUTORELAUNCH|0}') = '1';
+end;
+
+procedure CleanupOldPreviewDlls;
+var
+  FindRec: TFindRec;
+  AppDir: string;
+begin
+  AppDir := ExpandConstant('{app}');
+  if FindFirst(AppDir + '\mizar_preview.dll.old.*', FindRec) then
+  begin
+    try
+      repeat
+        DeleteFile(AppDir + '\' + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure RenameLockedPreviewDll;
+var
+  DllPath, BackupPath: string;
+begin
+  DllPath := ExpandConstant('{app}\mizar_preview.dll');
+  if FileExists(DllPath) then
+  begin
+    if not DeleteFile(DllPath) then
+    begin
+      BackupPath := DllPath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '', '');
+      RenameFile(DllPath, BackupPath);
+    end;
+  end;
 end;
 
 procedure EnvAddPath(Path: string);
@@ -150,12 +183,19 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
-    EnvAddPath(ExpandConstant('{app}'));
+  if CurStep = ssPostInstall then
+  begin
+    CleanupOldPreviewDlls;
+    if WizardIsTaskSelected('addtopath') then
+      EnvAddPath(ExpandConstant('{app}'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
+    CleanupOldPreviewDlls;
     EnvRemovePath(ExpandConstant('{app}'));
+  end;
 end;

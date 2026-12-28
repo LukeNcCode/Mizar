@@ -741,8 +741,10 @@
   "update.upToDateTitle": "You are up to date (v{version})",
   "update.upToDateMeta": "Checked via {mirror}",
   "update.newVerTitle": "Update Available: v{from} → v{to}",
+  "update.trustEd25519": "Ed25519 Signed + SHA-256",
   "update.trustGithub": "SHA-256 GitHub Verified",
   "update.trustMirror": "SHA-256 Mirror Verified",
+  "update.trustUnverified": "Unsigned Mirror · Manual Only",
   "update.trustNone": "Missing Checksum",
   "update.assetMissing": "The latest release is live, but the package for this platform is not uploaded yet. Try again shortly or open GitHub Releases.",
   "update.metaSize": "Package: {size} · Mirror: {mirror}",
@@ -750,6 +752,8 @@
   "update.downloadBtn": "Download Latest Package",
   "update.downloadingBtn": "Updating...",
   "update.cancelBtn": "Cancel",
+  "update.cancellingBtn": "Cancelling...",
+  "update.downloadingCloseTip": "Update in progress — wait for completion or cancel first",
   "update.skipBtn": "Skip This Version",
   "update.unskipBtn": "Unskip",
   "update.openReleaseBtn": "View Release",
@@ -776,7 +780,7 @@
   "update.mirrorFastestTag": "Fastest",
   "update.latencyFail": "Offline",
   "update.savedOk": "Mirror settings saved",
-  "update.probeDoneOk": "Benchmark complete: {count} healthy nodes found",
+  "update.probeDoneOk": "Benchmark complete: {count} healthy node(s) found",
   "update.probeAllFailed": "All mirror probes failed. Check your network connection or system proxy.",
   "update.skippedOk": "Skipped notifications for v{version} (newer releases will still notify you)"
 }

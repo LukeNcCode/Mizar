@@ -471,6 +471,9 @@ enum Commands {
         /// Download and SHA-256-verify the latest release package for this platform into the given directory
         #[arg(long)]
         download: Option<PathBuf>,
+        /// Allow downloading even if the current version is already up to date
+        #[arg(long)]
+        force: bool,
         /// Output structured JSON
         #[arg(long)]
         json: bool,
@@ -1559,7 +1562,8 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             {
                 use mizar_preview::register::win::{
-                    register_current_user, registered_dll_path, unregister_current_user,
+                    register_current_user_with_config, registered_dll_path,
+                    unregister_current_user,
                 };
                 match action {
                     PreviewAction::Register { dll } => {
@@ -1572,7 +1576,8 @@ fn main() -> Result<()> {
                         } else {
                             None
                         };
-                        register_current_user(&dll_path, gui_opt)
+                        let cfg = load_saved_shell_menu_config();
+                        register_current_user_with_config(&dll_path, gui_opt, &cfg)
                             .map_err(|e| anyhow::anyhow!(e))?;
                         println!("Registered Windows Explorer Preview Pane!");
                         println!("  DLL : {}", dll_path.display());
@@ -1632,20 +1637,23 @@ fn main() -> Result<()> {
             test_mirrors,
             mirror,
             download,
+            force,
             json,
         } => {
             use mizar_core::updater::{
                 check_for_update, download_update_asset, probe_mirrors, resolve_mirror_candidates,
-                UpdateAssetKey, UpdateCheckOptions,
+                sanitize_release_asset_name, UpdateAssetKey, UpdateCheckOptions,
             };
             use std::sync::atomic::AtomicBool;
 
-            let (mirror_mode, custom_mirror) = if mirror.starts_with("https://")
-                || mirror.starts_with("http://")
+            let mirror_trimmed = mirror.trim();
+            let mirror_lower = mirror_trimmed.to_ascii_lowercase();
+            let (mirror_mode, custom_mirror) = if mirror_lower.starts_with("https://")
+                || mirror_lower.starts_with("http://")
             {
-                ("custom".to_string(), mirror.clone())
+                ("custom".to_string(), mirror_trimmed.to_string())
             } else {
-                (mirror.clone(), String::new())
+                (mirror_trimmed.to_string(), String::new())
             };
 
             if test_mirrors {
@@ -1669,12 +1677,18 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let target_asset = if cfg!(windows) {
+            let target_asset = if cfg!(all(windows, target_arch = "x86_64")) {
                 UpdateAssetKey::WindowsX8664Portable
-            } else if cfg!(target_os = "macos") {
+            } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 UpdateAssetKey::MacosAarch64Cli
-            } else {
+            } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
                 UpdateAssetKey::LinuxX8664Cli
+            } else {
+                bail!(
+                    "no prebuilt CLI update package is published for {}/{} yet; please check https://github.com/LukeNcCode/Mizar/releases",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
             };
 
             let check = check_for_update(&UpdateCheckOptions {
@@ -1686,27 +1700,50 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
 
             if let Some(dest_dir) = download {
+                if !check.has_update && !force {
+                    bail!(
+                        "already up to date (current v{}, latest v{}); pass --force to download anyway",
+                        check.current_version,
+                        check.latest_version
+                    );
+                }
+                if !check.trust_verified {
+                    bail!(
+                        "refusing to download unverified mirror package (sha256_source={}): neither offline Ed25519 signature nor direct GitHub verification succeeded",
+                        check.sha256_source
+                    );
+                }
                 let url = check.asset_url.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("no release package available for {}", check.asset_key)
                 })?;
                 let sha = check.asset_sha256.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("missing expected SHA-256 digest; refusing unverified download")
                 })?;
-                let fname = check
+                let raw_fname = check
                     .asset_name
                     .clone()
                     .unwrap_or_else(|| target_asset.expected_filename(&check.tag));
-                let dest_path = dest_dir.join(&fname);
+                let safe_fname = sanitize_release_asset_name(&raw_fname)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let expected_fname = target_asset.expected_filename(&check.tag);
+                if !safe_fname.eq_ignore_ascii_case(&expected_fname) {
+                    bail!(
+                        "unexpected release asset filename '{safe_fname}' (expected '{expected_fname}')"
+                    );
+                }
+                let dest_path = dest_dir.join(&safe_fname);
                 let mut candidates =
                     resolve_mirror_candidates(&mirror_mode, &custom_mirror, false)
                         .map_err(|e| anyhow::anyhow!(e))?;
-                if let Some(pos) = candidates
-                    .iter()
-                    .position(|m| m.id == check.active_mirror_id)
-                {
-                    if pos > 0 {
-                        let winner = candidates.remove(pos);
-                        candidates.insert(0, winner);
+                if mirror_mode.eq_ignore_ascii_case("auto") {
+                    if let Some(pos) = candidates
+                        .iter()
+                        .position(|m| m.id == check.active_mirror_id)
+                    {
+                        if pos > 0 {
+                            let winner = candidates.remove(pos);
+                            candidates.insert(0, winner);
+                        }
                     }
                 }
                 let cancel = AtomicBool::new(false);
@@ -1735,12 +1772,12 @@ fn main() -> Result<()> {
                     );
                 } else {
                     println!(
-                        "Downloaded & SHA-256 verified {} ({}) via {}",
+                        "Downloaded & verified {} ({}) via {}",
                         outcome.path.display(),
                         format_bytes(outcome.bytes),
                         outcome.mirror_name
                     );
-                    println!("  SHA-256: {}", outcome.sha256);
+                    println!("  SHA-256: {} ({})", outcome.sha256, check.sha256_source);
                 }
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&check)?);
@@ -1759,7 +1796,10 @@ fn main() -> Result<()> {
                     "Mirror node     : {} ({})",
                     check.active_mirror_name, check.active_mirror_id
                 );
-                println!("Discovery       : {} (SHA-256: {})", check.discovery_source, check.sha256_source);
+                println!(
+                    "Discovery       : {} (SHA-256: {}, trusted: {})",
+                    check.discovery_source, check.sha256_source, check.trust_verified
+                );
                 if let Some(name) = &check.asset_name {
                     println!("Package         : {name} ({})", format_bytes(check.asset_size));
                 }
@@ -1929,4 +1969,52 @@ fn format_bytes(n: u64) -> String {
     } else {
         format!("{v:.2} {}", UNITS[idx])
     }
+}
+
+#[cfg(windows)]
+fn load_saved_shell_menu_config() -> mizar_preview::register::ContextMenuConfig {
+    use mizar_preview::register::{ContextMenuConfig, ShellMenuLang};
+    let mut cfg = ContextMenuConfig::default();
+    let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) else {
+        return cfg;
+    };
+    let path = PathBuf::from(appdata).join("Mizar").join("window_state.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return cfg;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return cfg;
+    };
+    if let Some(lang) = val.get("lang").and_then(|v| v.as_str()) {
+        cfg.lang = match lang {
+            "zh-TW" | "zh-HK" => ShellMenuLang::ZhTw,
+            "en" | "en-US" | "en-GB" => ShellMenuLang::En,
+            "ja" | "ja-JP" => ShellMenuLang::Ja,
+            _ => ShellMenuLang::ZhCn,
+        };
+    }
+    if let Some(sm) = val.get("shell_menu").and_then(|v| v.as_object()) {
+        let b = |k: &str, d: bool| sm.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+        cfg.enable_preview_pane = b("enable_preview_pane", cfg.enable_preview_pane);
+        cfg.enable_pack_menu = b("enable_pack_menu", cfg.enable_pack_menu);
+        cfg.hide_pack_on_archive = b("hide_pack_on_archive", cfg.hide_pack_on_archive);
+        cfg.enable_extract_menu = b("enable_extract_menu", cfg.enable_extract_menu);
+        cfg.pack_to = b("pack_to", cfg.pack_to);
+        cfg.pack_fast = b("pack_fast", cfg.pack_fast);
+        cfg.pack_balanced = b("pack_balanced", cfg.pack_balanced);
+        cfg.pack_extreme = b("pack_extreme", cfg.pack_extreme);
+        cfg.pack_zip = b("pack_zip", cfg.pack_zip);
+        cfg.pack_7z = b("pack_7z", cfg.pack_7z);
+        cfg.pack_targz = b("pack_targz", cfg.pack_targz);
+        cfg.pack_dialog = b("pack_dialog", cfg.pack_dialog);
+        cfg.extract_smart = b("extract_smart", cfg.extract_smart);
+        cfg.extract_here = b("extract_here", cfg.extract_here);
+        cfg.extract_folder = b("extract_folder", cfg.extract_folder);
+        cfg.extract_to = b("extract_to", cfg.extract_to);
+        cfg.convert_to = b("convert_to", cfg.convert_to);
+        cfg.convert_mzb = b("convert_mzb", cfg.convert_mzb);
+        cfg.convert_mzx = b("convert_mzx", cfg.convert_mzx);
+        cfg.open_gui = b("open_gui", cfg.open_gui);
+    }
+    cfg
 }

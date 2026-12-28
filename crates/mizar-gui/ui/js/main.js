@@ -4,6 +4,7 @@ import { IC } from './icons.js';
 import { activateRow, applyTheme, doConvertLegacy, doOpenArchive, doOpenRemote, doPickAndOpen, doPreviewImage, doQuickExtract, doQuickPack, doQuickPackLegacy, openConvertToModal, openExtractToModal, openPackModal, openPackToModal, openSettingsModal, refreshPackScopeCandidates, runSilentUpdateCheck, syncSystemThemeIfNeeded } from './actions.js';
 import { clearSearch, goUpDir, hideContextMenu, refreshInspector, renderAll, renderCommandBar, renderStatus, renderWorkspace, setStatus } from './workspace.js';
 import { renderModal } from './modals.js';
+import { patchUpdateProgressUI } from './modals_settings.js';
 
 /* ---------------- Global Events & Startup ---------------- */
 
@@ -14,7 +15,7 @@ document.addEventListener('keydown', (ev) => {
 
   if (ev.key === 'Escape') {
     hideContextMenu();
-    if (state.modal && !state.progress && !state.busy) {
+    if (state.modal && !state.progress && !state.busy && !state.updateDownloading && !state.updateRestarting) {
       if (
         (state.modal.type === 'security_alert' && state.modal.autoCloseOnDismiss) ||
         (state.modal.type === 'password' && (state.modal.mode === 'quick_extract' || state.modal.mode === 'convert_to' || state.modal.mode === 'quick_convert') && state.modal.autoClose && !state.archive) ||
@@ -43,6 +44,13 @@ document.addEventListener('keydown', (ev) => {
 
   const modKey = state.platform === 'macos' ? (ev.metaKey && !ev.ctrlKey) : (ev.ctrlKey && !ev.metaKey);
   if (modKey && !ev.altKey) {
+    if (state.updateDownloading || state.updateRestarting) {
+      const k = ev.key.toLowerCase();
+      if (k === 'o' || k === 'n' || k === ',') {
+        ev.preventDefault();
+        return;
+      }
+    }
     const k = ev.key.toLowerCase();
     if (k === 'o') { ev.preventDefault(); doPickAndOpen(); }
     else if (k === 'n') { ev.preventDefault(); openPackModal([]); }
@@ -186,9 +194,10 @@ async function boot() {
     });
 
     await listen('mizar-update-progress', (ev) => {
-      if (ev.payload) {
-        state.updateProgress = ev.payload;
-        if (state.modal && state.modal.type === 'settings' && state.modal.tab === 'updates') {
+      if (!state.updateDownloading || !ev.payload) return;
+      state.updateProgress = ev.payload;
+      if (state.modal && state.modal.type === 'settings' && state.modal.tab === 'updates') {
+        if (!patchUpdateProgressUI(ev.payload)) {
           const pane = document.getElementById('settings-pane');
           const savedTop = pane ? pane.scrollTop : 0;
           renderModal();
@@ -200,7 +209,7 @@ async function boot() {
 
     await listen('mizar-open-files', async (ev) => {
       const paths = Array.isArray(ev.payload) ? ev.payload : [];
-      if (state.busy || paths.length === 0) return;
+      if (state.busy || state.updateDownloading || state.updateRestarting || paths.length === 0) return;
       if (state.compactMode) applyCompactMode(false);
       if (paths.length === 1) {
         const isArc = await invoke('is_supported_archive_path', { path: paths[0] });
@@ -222,7 +231,7 @@ async function boot() {
         dropOverlay.classList.add('hidden');
       } else if (p.kind === 'drop') {
         dropOverlay.classList.add('hidden');
-        if (state.busy || !p.paths || p.paths.length === 0) return;
+        if (state.busy || state.updateDownloading || state.updateRestarting || !p.paths || p.paths.length === 0) return;
         const packOpen = state.modal && state.modal.type === 'pack';
         if (!packOpen && p.paths.length === 1) {
           const isArc = await invoke('is_supported_archive_path', { path: p.paths[0] });

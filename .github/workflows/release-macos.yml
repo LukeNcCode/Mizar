@@ -22,7 +22,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-macos-${{ inputs.release_tag }}
@@ -84,15 +84,17 @@ jobs:
     needs: [validate]
     runs-on: macos-latest
     steps:
-      - name: Checkout validated ref (SHA-256 compatible)
+      - name: Checkout validated ref (SHA-256 compatible, no persisted token)
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           GIT_REF: ${{ needs.validate.outputs.git_ref }}
         run: |
           set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git clone --no-checkout --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git fetch --depth=1 origin "${GIT_REF}"
           git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run core tests & build release CLI (macOS)
@@ -124,15 +126,17 @@ jobs:
     needs: [validate]
     runs-on: macos-latest
     steps:
-      - name: Checkout validated ref (SHA-256 compatible)
+      - name: Checkout validated ref (SHA-256 compatible, no persisted token)
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           GIT_REF: ${{ needs.validate.outputs.git_ref }}
         run: |
           set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git clone --no-checkout --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git fetch --depth=1 origin "${GIT_REF}"
           git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -144,7 +148,7 @@ jobs:
         run: cargo test -p mizar-gui
       - name: Build Universal macOS .dmg bundle
         working-directory: crates/mizar-gui
-        run: npx --yes @tauri-apps/cli@2 build --ci --target universal-apple-darwin --bundles dmg
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci --target universal-apple-darwin --bundles dmg
       - name: Collect macOS DMG artifact & checksum
         shell: bash
         env:
@@ -169,30 +173,48 @@ jobs:
     if: inputs.upload_to_release == true
     runs-on: ubuntu-latest
     environment: release-append
+    permissions:
+      contents: write
+    concurrency:
+      group: mizar-release-manifest-${{ needs.validate.outputs.release_tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Append macOS assets & rebuild latest.json manifest
+      - name: Append macOS assets, rebuild & Ed25519-sign latest.json manifest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
           REPO_SLUG: ${{ github.repository }}
+          MIZAR_RELEASE_SIGNING_KEY: ${{ secrets.MIZAR_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          trap 'rm -f signing.pem pub.pem manifest.payload latest.sig.bin' EXIT
           ls -lh artifacts/
           gh release view "$RELEASE_TAG" --repo "$REPO_SLUG" >/dev/null
           gh release upload "$RELEASE_TAG" artifacts/* --repo "$REPO_SLUG" --clobber
+
+          # Never publish latest.json for prerelease tags
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            echo "Prerelease tag $RELEASE_TAG: skipping latest.json manifest update."
+            exit 0
+          fi
+
           gh release view "$RELEASE_TAG" --repo "$REPO_SLUG" --json tagName,publishedAt,url,body,assets > release_meta.json
+          mkdir -p sidecars
+          gh release download "$RELEASE_TAG" --repo "$REPO_SLUG" --pattern '*.sha256' --dir sidecars --clobber || true
+
           python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib
+          import datetime, hashlib, json, os, pathlib, re
 
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["REPO_SLUG"]
           ver = tag[1:] if tag.startswith("v") else tag
           art_dir = pathlib.Path("artifacts")
+          sidecar_dir = pathlib.Path("sidecars")
           meta = json.loads(pathlib.Path("release_meta.json").read_text(encoding="utf-8"))
 
           key_map = [
@@ -206,24 +228,33 @@ jobs:
           ]
           local_sha = {}
           for p in art_dir.iterdir():
-              if p.is_file() and not p.name.endswith(".sha256"):
+              if p.is_file() and not p.name.endswith((".sha256", ".sig")):
                   sf = art_dir / f"{p.name}.sha256"
                   if sf.exists():
                       local_sha[p.name] = sf.read_text(encoding="utf-8").strip().split()[0].lower()
                   else:
                       local_sha[p.name] = hashlib.sha256(p.read_bytes()).hexdigest().lower()
 
+          tag_marker = f"-{tag.lower()}-"
           assets = {}
           for a in meta.get("assets", []):
               name = a.get("name", "")
               low = name.lower()
-              if low.endswith(".sha256") or low == "latest.json":
+              if low.endswith((".sha256", ".sig")) or low == "latest.json":
+                  continue
+              if tag_marker not in low:
                   continue
               matched = next((k for suf, k in key_map if low.endswith(suf)), None)
               if not matched:
                   continue
               digest = (a.get("digest") or "").strip()
               sha = digest.split(":", 1)[1].lower() if digest.lower().startswith("sha256:") else local_sha.get(name, "")
+              if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  sc = sidecar_dir / f"{name}.sha256"
+                  if sc.exists():
+                      sha = sc.read_text(encoding="utf-8").strip().split()[0].lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  raise SystemExit(f"ERROR: Missing or invalid SHA-256 for release asset {name}")
               assets[matched] = {
                   "name": name,
                   "size": int(a.get("size") or 0),
@@ -246,4 +277,33 @@ jobs:
           )
           print(f"Rebuilt latest.json for {tag}: {sorted(assets.keys())}")
           PY
-          gh release upload "$RELEASE_TAG" latest.json --repo "$REPO_SLUG" --clobber
+
+          UPLOAD_FILES=(latest.json)
+          if [[ -n "${MIZAR_RELEASE_SIGNING_KEY:-}" ]]; then
+            if printf '%s' "$MIZAR_RELEASE_SIGNING_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$MIZAR_RELEASE_SIGNING_KEY" > signing.pem
+            else
+              printf '%s' "$MIZAR_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing.pem
+            fi
+            chmod 600 signing.pem
+            cat <<'EOF' > pub.pem
+          -----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEALmzBLGWUsnk8T7LJ3wmWJpSHx3peWLsb2URMZ0EZ8DQ=
+          -----END PUBLIC KEY-----
+          EOF
+            printf 'Mizar-Release-Manifest-v1\n' > manifest.payload
+            cat latest.json >> manifest.payload
+            openssl pkeyutl -sign -rawin -inkey signing.pem -in manifest.payload -out latest.sig.bin
+            openssl pkeyutl -verify -rawin -pubin -inkey pub.pem -in manifest.payload -sigfile latest.sig.bin
+            SIG_B64="$(base64 -w 0 latest.sig.bin)"
+            printf 'mizar-ed25519-v1:%s\n' "$SIG_B64" > latest.json.sig
+            UPLOAD_FILES+=(latest.json.sig)
+            echo "Signed and self-verified latest.json.sig"
+          elif [[ "$REPO_SLUG" == "LukeNcCode/Mizar" ]]; then
+            echo "::error::MIZAR_RELEASE_SIGNING_KEY secret is required to sign official Mizar releases."
+            exit 1
+          else
+            echo "::warning::MIZAR_RELEASE_SIGNING_KEY not set on fork; skipping latest.json.sig generation."
+          fi
+
+          gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}" --repo "$REPO_SLUG" --clobber

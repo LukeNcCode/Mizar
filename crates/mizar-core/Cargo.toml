@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["remote", "mount"]
-remote = ["dep:ureq", "dep:native-tls", "dep:url", "dep:base64", "dep:serde", "dep:serde_json"]
+remote = ["dep:ureq", "dep:native-tls", "dep:url", "dep:base64", "dep:serde", "dep:serde_json", "dep:ed25519-dalek"]
 mount = ["dep:windows", "dep:windows-core"]
 
 [dependencies]
@@ -37,13 +37,14 @@ url = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-ureq = { workspace = true, optional = true, features = ["native-tls"] }
+ureq = { workspace = true, optional = true, features = ["native-tls", "socks-proxy"] }
 native-tls = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ureq = { workspace = true, optional = true, features = ["tls"] }
+ureq = { workspace = true, optional = true, features = ["tls", "socks-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = { workspace = true, optional = true }

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-windows-${{ github.ref }}
@@ -21,13 +21,16 @@ jobs:
     name: Build Windows x86_64 Bundle
     runs-on: windows-latest
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository (SHA-256 compatible, no persisted token)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+          git clone --no-checkout --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
           git fetch --depth=1 origin "${GITHUB_REF}"
           git checkout FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -39,7 +42,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.2.4-dev" }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $cargoVer = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $tag = "v$cargoVer-dev"
+          }
           $ver = $tag.TrimStart('v')
           $stage = "dist/Mizar-$tag-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -68,7 +76,7 @@ jobs:
             if ($cmd) { $iscc = $cmd.Source }
           }
           if (-not $iscc) {
-            choco install innosetup -y --no-progress
+            choco install innosetup --version=6.4.3 -y --no-progress
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
           & $iscc "/DMyAppVersion=$ver" "/DMyOutputBaseFilename=Mizar-$tag-windows-x86_64-setup" "installer/mizar.iss"
@@ -91,15 +99,24 @@ jobs:
     needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: mizar-release-manifest-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
-      - name: Checkout repository (SHA-256 compatible)
+      - name: Checkout repository (SHA-256 compatible, no persisted token)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git clone --no-checkout --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" repo
+          git clone --no-checkout --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
           git -C repo fetch --depth=1 origin "${GITHUB_REF}"
           git -C repo checkout FETCH_HEAD
+          git -C repo remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
       - name: Extract release notes from CHANGELOG.md
+        id: notes
         shell: bash
         run: |
           python3 - <<'PY'
@@ -112,30 +129,37 @@ jobs:
 
           if not changelog.exists():
               out.write_text("", encoding="utf-8")
-              raise SystemExit(0)
+              body = ""
+          else:
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              body = match.group(1).strip() if match else ""
+              out.write_text((body + "\n") if body else "", encoding="utf-8")
 
-          text = changelog.read_text(encoding="utf-8")
-          pattern = re.compile(
-              rf"^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
-              re.MULTILINE | re.DOTALL,
-          )
-          match = pattern.search(text)
-          body = match.group(1).strip() if match else ""
-          out.write_text((body + "\n") if body else "", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_notes={'true' if body else 'false'}\n")
           print(f"Extracted {len(body)} chars for version {ver}")
           PY
       - uses: actions/download-artifact@v4
         with:
           name: windows-x86_64
           path: artifacts
-      - name: Generate latest.json update manifest
+      - name: Generate & Ed25519-sign latest.json update manifest (stable releases only)
+        if: ${{ !contains(github.ref_name, '-') }}
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           REPO_SLUG: ${{ github.repository }}
+          MIZAR_RELEASE_SIGNING_KEY: ${{ secrets.MIZAR_RELEASE_SIGNING_KEY }}
         run: |
+          set -euo pipefail
+          trap 'rm -f signing.pem pub.pem manifest.payload latest.sig.bin' EXIT
           python3 - <<'PY'
-          import datetime, hashlib, json, os, pathlib
+          import datetime, hashlib, json, os, pathlib, re
 
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["REPO_SLUG"]
@@ -149,10 +173,13 @@ jobs:
               ("-windows-x86_64.zip", "windows-x86_64-portable"),
           ]
           assets = {}
+          tag_marker = f"-{tag.lower()}-"
           for p in sorted(art_dir.iterdir()):
-              if not p.is_file() or p.name.endswith(".sha256") or p.name == "latest.json":
+              if not p.is_file() or p.name.endswith((".sha256", ".sig")) or p.name == "latest.json":
                   continue
               low = p.name.lower()
+              if tag_marker not in low:
+                  continue
               matched = next((k for suf, k in key_map if low.endswith(suf)), None)
               if not matched:
                   continue
@@ -161,12 +188,17 @@ jobs:
                   sha = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
               else:
                   sha = hashlib.sha256(p.read_bytes()).hexdigest().lower()
+              if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  raise SystemExit(f"ERROR: Invalid SHA-256 for {p.name}: {sha!r}")
               assets[matched] = {
                   "name": p.name,
                   "size": p.stat().st_size,
                   "sha256": sha,
                   "url": f"https://github.com/{repo}/releases/download/{tag}/{p.name}",
               }
+
+          if not assets:
+              raise SystemExit(f"ERROR: No matching Windows release assets found for {tag}")
 
           manifest = {
               "schema_version": 1,
@@ -181,11 +213,38 @@ jobs:
               json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
               encoding="utf-8",
           )
-          print(f"Generated latest.json for {tag} with {len(assets)} assets")
+          print(f"Generated latest.json for {tag} with {sorted(assets.keys())}")
           PY
+
+          if [[ -n "${MIZAR_RELEASE_SIGNING_KEY:-}" ]]; then
+            if printf '%s' "$MIZAR_RELEASE_SIGNING_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$MIZAR_RELEASE_SIGNING_KEY" > signing.pem
+            else
+              printf '%s' "$MIZAR_RELEASE_SIGNING_KEY" | tr -d '\r\n ' | base64 -d > signing.pem
+            fi
+            chmod 600 signing.pem
+            cat <<'EOF' > pub.pem
+          -----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEALmzBLGWUsnk8T7LJ3wmWJpSHx3peWLsb2URMZ0EZ8DQ=
+          -----END PUBLIC KEY-----
+          EOF
+            printf 'Mizar-Release-Manifest-v1\n' > manifest.payload
+            cat artifacts/latest.json >> manifest.payload
+            openssl pkeyutl -sign -rawin -inkey signing.pem -in manifest.payload -out latest.sig.bin
+            openssl pkeyutl -verify -rawin -pubin -inkey pub.pem -in manifest.payload -sigfile latest.sig.bin
+            SIG_B64="$(base64 -w 0 latest.sig.bin)"
+            printf 'mizar-ed25519-v1:%s\n' "$SIG_B64" > artifacts/latest.json.sig
+            echo "Signed and self-verified artifacts/latest.json.sig"
+          elif [[ "$REPO_SLUG" == "LukeNcCode/Mizar" ]]; then
+            echo "::error::MIZAR_RELEASE_SIGNING_KEY secret is required to sign official Mizar releases."
+            exit 1
+          else
+            echo "::warning::MIZAR_RELEASE_SIGNING_KEY not set on fork; skipping latest.json.sig generation."
+          fi
       - name: Create GitHub Release (Windows assets)
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: release_notes.md
-          generate_release_notes: true
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: artifacts/*

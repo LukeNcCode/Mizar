@@ -1,24 +1,30 @@
 //! Cross-platform self-update discovery, China GitHub acceleration mirrors,
-//! parallel node latency probing, and SHA-256-verified streaming download.
+//! parallel node latency probing, offline Ed25519 manifest signature verification,
+//! and SHA-256-verified streaming download.
 //!
 //! Designed so any older version (e.g. `0.2.4`) jumps directly in a single step
 //! to the newest stable GitHub Release (`0.5.0`, etc.), using fast Mainland China
-//! acceleration nodes when GitHub direct access is slow or blocked, while keeping
-//! strict HTTPS + SHA-256 verification as the trust anchor.
+//! acceleration nodes when GitHub direct access is slow or blocked, while enforcing
+//! offline Ed25519 release signing + strict HTTPS + SHA-256 verification so mirrors
+//! remain untrusted transport relays.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
+
+use crate::atomic_replace_file;
 
 pub const REPO_OWNER: &str = "LukeNcCode";
 pub const REPO_NAME: &str = "Mizar";
@@ -26,14 +32,40 @@ pub const GITHUB_API_LATEST: &str = "https://api.github.com/repos/LukeNcCode/Miz
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/LukeNcCode/Mizar/releases";
 pub const GITHUB_LATEST_MANIFEST_URL: &str =
     "https://github.com/LukeNcCode/Mizar/releases/latest/download/latest.json";
+pub const GITHUB_LATEST_MANIFEST_SIG_URL: &str =
+    "https://github.com/LukeNcCode/Mizar/releases/latest/download/latest.json.sig";
 pub const GITHUB_RAW_CHANGELOG_URL: &str =
     "https://raw.githubusercontent.com/LukeNcCode/Mizar/main/CHANGELOG.md";
 pub const GITHUB_PROBE_URL: &str =
     "https://raw.githubusercontent.com/LukeNcCode/Mizar/main/Cargo.toml";
 
+/// Embedded offline Ed25519 release-manifest verifying public key (32 bytes).
+/// Mirrors can relay `latest.json` and `latest.json.sig`, but cannot forge a valid signature.
+pub const RELEASE_MANIFEST_PUBLIC_KEY: [u8; 32] = [
+    0x2e, 0x6c, 0xc1, 0x2c, 0x65, 0x94, 0xb2, 0x79, 0x3c, 0x4f, 0xb2, 0xc9, 0xdf, 0x09, 0x96,
+    0x26, 0x94, 0x87, 0xc7, 0x7a, 0x5e, 0x58, 0xbb, 0x1b, 0xd9, 0x44, 0x4c, 0x67, 0x41, 0x19,
+    0xf0, 0x34,
+];
+
+const MANIFEST_SIG_DOMAIN: &[u8] = b"Mizar-Release-Manifest-v1\n";
+const MANIFEST_SIG_PREFIX: &str = "mizar-ed25519-v1:";
+
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const MAX_SIG_BYTES: usize = 512;
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
-const MAX_REDIRECT_HOPS: usize = 10;
+const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_MIRROR_DOWNLOAD_SECS: u64 = 20 * 60; // 20 min per mirror hard cap
+const STALL_WINDOW_SECS: u64 = 20;
+const MIN_STALL_BYTES_PER_WINDOW: u64 = 32 * 1024; // < ~1.6 KiB/s over 20s triggers failover
+
+const GITHUB_DIRECT_REDIRECT_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
 
 /// Built-in mirror node definition.
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +145,7 @@ pub struct SemVer {
     pub minor: u64,
     pub patch: u64,
     pub is_prerelease: bool,
+    pub prerelease: Option<String>,
 }
 
 impl SemVer {
@@ -124,9 +157,19 @@ impl SemVer {
             .unwrap_or(trimmed);
         // Strip build metadata (+...)
         let no_build = without_v.split('+').next().unwrap_or(without_v);
-        let (core, is_prerelease) = match no_build.split_once('-') {
-            Some((c, pre)) => (c, !pre.trim().is_empty()),
-            None => (no_build, false),
+        let (core, prerelease) = match no_build.split_once('-') {
+            Some((c, pre)) => {
+                let pre_clean = pre.trim();
+                if pre_clean.is_empty()
+                    || !pre_clean
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                {
+                    return None;
+                }
+                (c, Some(pre_clean.to_string()))
+            }
+            None => (no_build, None),
         };
         let mut parts = core.split('.');
         let major = parts.next()?.parse::<u64>().ok()?;
@@ -135,12 +178,26 @@ impl SemVer {
         if parts.next().is_some() {
             return None;
         }
+        let is_prerelease = prerelease.is_some();
         Some(Self {
             major,
             minor,
             patch,
             is_prerelease,
+            prerelease,
         })
+    }
+
+    pub fn stable_tuple(&self) -> (u64, u64, u64) {
+        (self.major, self.minor, self.patch)
+    }
+
+    pub fn canonical_stable_tag(&self) -> Option<String> {
+        if self.is_prerelease {
+            None
+        } else {
+            Some(format!("v{}.{}.{}", self.major, self.minor, self.patch))
+        }
     }
 
     /// Returns `true` when `self` is a stable release strictly newer than `current`.
@@ -149,8 +206,8 @@ impl SemVer {
         if self.is_prerelease {
             return false;
         }
-        let mine = (self.major, self.minor, self.patch);
-        let cur = (current.major, current.minor, current.patch);
+        let mine = self.stable_tuple();
+        let cur = current.stable_tuple();
         if mine > cur {
             return true;
         }
@@ -160,20 +217,29 @@ impl SemVer {
 
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        match &self.prerelease {
+            Some(pre) => write!(f, "{}.{}.{}-{pre}", self.major, self.minor, self.patch),
+            None => write!(f, "{}.{}.{}", self.major, self.minor, self.patch),
+        }
     }
 }
 
 /// Platform/package asset keys matching official release filenames & `latest.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum UpdateAssetKey {
+    #[serde(rename = "windows-x86_64-setup")]
     WindowsX8664Setup,
+    #[serde(rename = "windows-x86_64-portable")]
     WindowsX8664Portable,
+    #[serde(rename = "macos-universal-dmg")]
     MacosUniversalDmg,
+    #[serde(rename = "macos-aarch64-cli")]
     MacosAarch64Cli,
+    #[serde(rename = "linux-x86_64-appimage")]
     LinuxX8664Appimage,
+    #[serde(rename = "linux-x86_64-deb")]
     LinuxX8664Deb,
+    #[serde(rename = "linux-x86_64-cli")]
     LinuxX8664Cli,
 }
 
@@ -187,6 +253,19 @@ impl UpdateAssetKey {
             Self::LinuxX8664Appimage => "linux-x86_64-appimage",
             Self::LinuxX8664Deb => "linux-x86_64-deb",
             Self::LinuxX8664Cli => "linux-x86_64-cli",
+        }
+    }
+
+    pub fn from_key_str(s: &str) -> Option<Self> {
+        match s {
+            "windows-x86_64-setup" => Some(Self::WindowsX8664Setup),
+            "windows-x86_64-portable" => Some(Self::WindowsX8664Portable),
+            "macos-universal-dmg" => Some(Self::MacosUniversalDmg),
+            "macos-aarch64-cli" => Some(Self::MacosAarch64Cli),
+            "linux-x86_64-appimage" => Some(Self::LinuxX8664Appimage),
+            "linux-x86_64-deb" => Some(Self::LinuxX8664Deb),
+            "linux-x86_64-cli" => Some(Self::LinuxX8664Cli),
+            _ => None,
         }
     }
 
@@ -209,7 +288,7 @@ impl UpdateAssetKey {
 
     pub fn from_filename(name: &str) -> Option<Self> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".sha256") {
+        if lower.ends_with(".sha256") || lower.ends_with(".sig") {
             return None;
         }
         if lower.ends_with("-windows-x86_64-setup.exe") {
@@ -230,6 +309,78 @@ impl UpdateAssetKey {
             None
         }
     }
+}
+
+/// Validates a stable release tag strictly (`vMAJOR.MINOR.PATCH`).
+pub fn is_valid_stable_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(a) = parts.next() else { return false };
+    let Some(b) = parts.next() else { return false };
+    let Some(c) = parts.next() else { return false };
+    if parts.next().is_some() {
+        return false;
+    }
+    [a, b, c]
+        .iter()
+        .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|ch| ch.is_ascii_digit()))
+}
+
+/// Validates that a release asset filename is a single safe path segment without traversal.
+pub fn sanitize_release_asset_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 160 {
+        return Err("Invalid release asset filename length".to_string());
+    }
+    if name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('%')
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Unsafe release asset filename: {name}"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name.to_string()),
+        _ => Err(format!("Asset filename must be a single path segment: {name}")),
+    }
+}
+
+/// Verifies a detached `latest.json.sig` against the embedded offline Ed25519 release public key.
+pub fn verify_manifest_signature(raw_json: &[u8], sig_text: &str) -> Result<(), String> {
+    verify_manifest_signature_with_key(raw_json, sig_text, &RELEASE_MANIFEST_PUBLIC_KEY)
+}
+
+/// Verifies a detached `latest.json.sig` with a caller-supplied 32-byte Ed25519 public key.
+pub fn verify_manifest_signature_with_key(
+    raw_json: &[u8],
+    sig_text: &str,
+    pubkey_bytes: &[u8; 32],
+) -> Result<(), String> {
+    let trimmed = sig_text.trim().trim_start_matches('\u{feff}');
+    let b64 = trimmed.strip_prefix(MANIFEST_SIG_PREFIX).ok_or_else(|| {
+        "Release signature missing expected mizar-ed25519-v1: prefix".to_string()
+    })?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| "Release signature is not valid Base64".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "Release signature must be exactly 64 bytes".to_string())?;
+    let vk = VerifyingKey::from_bytes(pubkey_bytes)
+        .map_err(|_| "Invalid embedded Ed25519 verifying key".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let mut payload = Vec::with_capacity(MANIFEST_SIG_DOMAIN.len() + raw_json.len());
+    payload.extend_from_slice(MANIFEST_SIG_DOMAIN);
+    payload.extend_from_slice(raw_json);
+    vk.verify_strict(&payload, &sig)
+        .map_err(|_| "Ed25519 release manifest signature verification failed".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,8 +467,11 @@ pub struct UpdateCheckResult {
     pub asset_size: u64,
     pub asset_url: Option<String>,
     pub asset_sha256: Option<String>,
-    /// `"github_api"` | `"mirror_manifest"` | `"mirror_sidecar"` | `"none"`
+    /// `"ed25519_verified"` | `"github_api"` | `"github_sidecar"` | `"unverified_mirror"` | `"none"`
     pub sha256_source: String,
+    /// `true` strictly when the asset SHA-256 is backed by offline Ed25519 release signature
+    /// or direct GitHub TLS (`github_api` / `github_sidecar`). Never `true` for unsigned mirrors.
+    pub trust_verified: bool,
     pub active_mirror_id: String,
     pub active_mirror_name: String,
     pub active_mirror_prefix: String,
@@ -352,46 +506,110 @@ pub struct UpdateCheckOptions {
     pub custom_mirror: String,
 }
 
+fn is_disallowed_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0 // 0.0.0.0/8 ("this network")
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // 192.0.2.0/24 TEST-NET-1
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || o[0] >= 240 // 240.0.0.0/4 reserved
+}
+
+fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return true;
+    }
+    // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10
+    if (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+    {
+        return true;
+    }
+    // Documentation 2001:db8::/32, Teredo 2001::/32, 6to4 2002::/16
+    if (seg[0] == 0x2001 && (seg[1] == 0x0db8 || seg[1] == 0x0000)) || seg[0] == 0x2002 {
+        return true;
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if seg[0] == 0x0064 && seg[1] == 0xff9b {
+        if seg[2] == 1 {
+            return true;
+        }
+        if seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+            let embedded = Ipv4Addr::new(
+                (seg[6] >> 8) as u8,
+                (seg[6] & 0xff) as u8,
+                (seg[7] >> 8) as u8,
+                (seg[7] & 0xff) as u8,
+            );
+            if is_disallowed_ipv4(embedded) {
+                return true;
+            }
+        }
+    }
+    // IPv4-mapped ::ffff:0:0/96
+    if let Some(m) = v6.to_ipv4_mapped() {
+        return is_disallowed_ipv4(m);
+    }
+    // Deprecated IPv4-compatible ::/96 (excluding :: and ::1 already handled)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        let embedded = Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        );
+        return is_disallowed_ipv4(embedded);
+    }
+    false
+}
+
+pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
+}
+
 fn is_disallowed_host(host: &str) -> bool {
-    let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let lower = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if lower.is_empty()
         || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".arpa")
     {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                    || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-                    || v6
-                        .to_ipv4_mapped()
-                        .map(|m| {
-                            m.is_loopback()
-                                || m.is_private()
-                                || m.is_link_local()
-                                || m.is_unspecified()
-                        })
-                        .unwrap_or(false)
-            }
-        };
+        return is_disallowed_ip(ip);
     }
     false
+}
+
+fn has_encoded_traversal_or_sep(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    low.contains("..")
+        || low.contains('\\')
+        || low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains("%5c")
+        || low.contains("%00")
 }
 
 /// Validates and normalizes a user-supplied custom mirror URL.
@@ -403,6 +621,10 @@ pub fn validate_custom_mirror(raw: &str) -> Result<String, String> {
     }
     if trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Custom mirror URL contains invalid characters or is too long".to_string());
+    }
+    let has_template = trimmed.contains("{url}");
+    if has_template && trimmed.matches("{url}").count() > 1 {
+        return Err("Custom mirror template may only contain a single {url} placeholder".to_string());
     }
     let test_str = trimmed.replace("{url}", "https://github.com/");
     let parsed = Url::parse(&test_str)
@@ -419,7 +641,13 @@ pub fn validate_custom_mirror(raw: &str) -> Result<String, String> {
     if is_disallowed_host(host) {
         return Err("Custom mirror URL cannot target local or private network addresses".to_string());
     }
-    if trimmed.contains("{url}") {
+    if !has_template && (parsed.query().is_some() || parsed.fragment().is_some()) {
+        return Err(
+            "Prefix custom mirror URL cannot contain query parameters or fragments (use {url} template instead)"
+                .to_string(),
+        );
+    }
+    if has_template {
         Ok(trimmed.to_string())
     } else if trimmed.ends_with('/') {
         Ok(trimmed.to_string())
@@ -428,7 +656,21 @@ pub fn validate_custom_mirror(raw: &str) -> Result<String, String> {
     }
 }
 
+fn percent_encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Ensures an asset or manifest URL strictly belongs to official Mizar GitHub origins.
+/// Rejects arbitrary `objects.githubusercontent.com` / `release-assets.githubusercontent.com`
+/// URLs in manifests (those are only permitted as runtime HTTP 302 redirect targets).
 pub fn validate_official_github_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("Invalid GitHub URL: {e}"))?;
     if parsed.scheme() != "https" {
@@ -437,27 +679,54 @@ pub fn validate_official_github_url(raw: &str) -> Result<Url, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Official release URL must not carry credentials".to_string());
     }
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Official release URL must not include custom port, query, or fragment".to_string());
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| "Missing host in URL".to_string())?
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     let path = parsed.path();
+    if has_encoded_traversal_or_sep(path) {
+        return Err("Official release URL contains unsafe path sequence".to_string());
+    }
     let repo_prefix = format!("/{REPO_OWNER}/{REPO_NAME}/");
     let ok = match host.as_str() {
         "github.com" => {
-            path.len() > repo_prefix.len()
+            if path.len() > repo_prefix.len()
                 && path[..repo_prefix.len()].eq_ignore_ascii_case(&repo_prefix)
-                && path[repo_prefix.len()..].starts_with("releases/")
+            {
+                let tail = &path[repo_prefix.len()..];
+                if let Some(after_dl) = tail.strip_prefix("releases/download/") {
+                    match after_dl.split_once('/') {
+                        Some((tag, fname)) => {
+                            is_valid_stable_tag(tag)
+                                && !fname.contains('/')
+                                && sanitize_release_asset_name(fname).is_ok()
+                        }
+                        None => false,
+                    }
+                } else if let Some(fname) = tail.strip_prefix("releases/latest/download/") {
+                    !fname.contains('/') && sanitize_release_asset_name(fname).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
         "raw.githubusercontent.com" => {
-            path.len() > repo_prefix.len()
-                && path[..repo_prefix.len()].eq_ignore_ascii_case(&repo_prefix)
+            // Pin strictly to the protected `main` branch so public fork commit SHAs cannot spoof origin
+            let main_prefix = format!("/{REPO_OWNER}/{REPO_NAME}/main/");
+            path.len() > main_prefix.len()
+                && path[..main_prefix.len()].eq_ignore_ascii_case(&main_prefix)
+                && !path[main_prefix.len()..].is_empty()
         }
-        "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => true,
         _ => false,
     };
     if !ok {
-        return Err(format!("Refusing untrusted release origin: {host}"));
+        return Err(format!("Refusing untrusted release origin: {host}{path}"));
     }
     Ok(parsed)
 }
@@ -470,11 +739,30 @@ pub fn apply_mirror_url(official_url: &str, mirror_prefix: &str) -> Result<Strin
         return Ok(valid_target.into());
     }
     let norm = validate_custom_mirror(prefix)?;
-    if norm.contains("{url}") {
-        Ok(norm.replace("{url}", valid_target.as_str()))
+    let rewritten = if let Some(idx) = norm.find("{url}") {
+        let in_query = norm[..idx].contains('?');
+        let replacement = if in_query {
+            percent_encode_query_component(valid_target.as_str())
+        } else {
+            valid_target.as_str().to_string()
+        };
+        norm.replace("{url}", &replacement)
     } else {
-        Ok(format!("{norm}{}", valid_target.as_str()))
+        format!("{norm}{}", valid_target.as_str())
+    };
+    // Verify the rewritten URL stays on the validated mirror host (blocks authority injection)
+    let mirror_parsed = Url::parse(&norm.replace("{url}", "https://github.com/"))
+        .map_err(|e| format!("Invalid mirror URL: {e}"))?;
+    let final_parsed =
+        Url::parse(&rewritten).map_err(|e| format!("Invalid rewritten mirror URL: {e}"))?;
+    if final_parsed.scheme() != "https"
+        || !final_parsed.username().is_empty()
+        || final_parsed.password().is_some()
+        || final_parsed.host_str() != mirror_parsed.host_str()
+    {
+        return Err("Rewritten mirror URL altered destination host or scheme".to_string());
     }
+    Ok(final_parsed.into())
 }
 
 /// Validates that a release URL points strictly to Mizar's official GitHub Releases pages.
@@ -486,29 +774,170 @@ pub fn validate_release_page_url(raw: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Release page URL must not contain credentials".to_string());
     }
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Release page URL must not contain custom port, query, or fragment".to_string());
+    }
     let host = parsed
         .host_str()
         .unwrap_or("")
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     let path = parsed.path();
+    if has_encoded_traversal_or_sep(path) {
+        return Err("Release page URL contains unsafe path sequence".to_string());
+    }
     let allowed_base = format!("/{REPO_OWNER}/{REPO_NAME}/releases");
-    let valid_path = path.eq_ignore_ascii_case(&allowed_base)
-        || (path.len() > allowed_base.len()
-            && path[..allowed_base.len()].eq_ignore_ascii_case(&allowed_base)
-            && path.as_bytes().get(allowed_base.len()) == Some(&b'/'));
+    let valid_path = if path.eq_ignore_ascii_case(&allowed_base) {
+        true
+    } else if path.len() > allowed_base.len()
+        && path[..allowed_base.len()].eq_ignore_ascii_case(&allowed_base)
+    {
+        let tail = &path[allowed_base.len()..];
+        if tail == "/" || tail == "/latest" {
+            true
+        } else if let Some(tag) = tail.strip_prefix("/tag/") {
+            !tag.is_empty()
+                && !tag.contains('/')
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if host != "github.com" || !valid_path {
         return Err("Release URL must point to official Mizar GitHub Releases".to_string());
     }
     Ok(parsed.into())
 }
 
-fn build_http_agent(connect_timeout: Duration, read_timeout: Duration) -> Result<ureq::Agent, String> {
+struct SafePublicResolver {
+    /// Exact `host:port` of the user's explicit proxy (if any), allowed to resolve to loopback/LAN.
+    allowed_proxy_netloc: Option<String>,
+}
+
+impl ureq::Resolver for SafePublicResolver {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        if let Some(ref proxy_nl) = self.allowed_proxy_netloc {
+            if netloc.eq_ignore_ascii_case(proxy_nl) {
+                return Ok(netloc.to_socket_addrs()?.collect());
+            }
+        }
+        let host = if let Some(rest) = netloc.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            netloc.rsplit_once(':').map(|(h, _)| h).unwrap_or(netloc)
+        };
+        if is_disallowed_host(host) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Refusing connection to disallowed host '{host}'"),
+            ));
+        }
+        let addrs: Vec<SocketAddr> = netloc.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("DNS returned no addresses for '{host}'"),
+            ));
+        }
+        for addr in &addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Refusing connection to private/reserved IP {}", addr.ip()),
+                ));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn host_matches_no_proxy(host: &str) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok())
+        .unwrap_or_default();
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    for entry in raw.split(',') {
+        let mut pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        // Strip optional :port suffix from NO_PROXY entry (non-IPv6)
+        if !pat.starts_with('[') {
+            if let Some((before, _)) = pat.rsplit_once(':') {
+                pat = before.to_string();
+            }
+        }
+        let pat_clean = pat.trim_start_matches('.').trim_end_matches('.');
+        if pat_clean.is_empty() {
+            continue;
+        }
+        if h == pat_clean || h.ends_with(&format!(".{pat_clean}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_env_proxy_for_host(target_host: Option<&str>) -> Option<(String, Option<String>)> {
+    if let Some(h) = target_host {
+        if host_matches_no_proxy(h) {
+            return None;
+        }
+    }
+    // Strictly HTTPS/ALL proxy vars; never apply HTTP_PROXY to HTTPS update channels
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let t = val.trim();
+            if !t.is_empty() {
+                let netloc = Url::parse(t).ok().and_then(|u| {
+                    let h = u.host_str()?;
+                    let port = u.port_or_known_default().unwrap_or_else(|| {
+                        if u.scheme().starts_with("socks") {
+                            1080
+                        } else {
+                            8080
+                        }
+                    });
+                    if h.contains(':') && !h.starts_with('[') {
+                        Some(format!("[{h}]:{port}"))
+                    } else {
+                        Some(format!("{h}:{port}"))
+                    }
+                });
+                return Some((t.to_string(), netloc));
+            }
+        }
+    }
+    None
+}
+
+fn build_http_agent(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    overall_timeout: Option<Duration>,
+    target_host: Option<&str>,
+) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
         .timeout_read(read_timeout)
         .timeout_write(Duration::from_secs(15))
         .redirects(0)
         .user_agent(concat!("Mizar-Updater/", env!("CARGO_PKG_VERSION")));
+
+    if let Some(total) = overall_timeout {
+        builder = builder.timeout(total);
+    }
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -517,80 +946,160 @@ fn build_http_agent(connect_timeout: Duration, read_timeout: Duration) -> Result
         builder = builder.tls_connector(Arc::new(tls));
     }
 
-    if let Some(proxy_str) = resolve_env_proxy() {
+    let mut allowed_proxy_netloc = None;
+    if let Some((proxy_str, proxy_netloc)) = resolve_env_proxy_for_host(target_host) {
         if let Ok(proxy) = ureq::Proxy::new(&proxy_str) {
             builder = builder.proxy(proxy);
+            allowed_proxy_netloc = proxy_netloc;
         }
     }
+
+    builder = builder.resolver(SafePublicResolver {
+        allowed_proxy_netloc,
+    });
 
     Ok(builder.build())
 }
 
-fn resolve_env_proxy() -> Option<String> {
-    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
-        if let Ok(val) = std::env::var(key) {
-            let t = val.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn validate_redirect_url(next: &Url) -> Result<(), String> {
+fn validate_redirect_url(next: &Url, restrict_to_github: bool) -> Result<(), String> {
     if next.scheme() != "https" {
         return Err(format!("Refusing non-HTTPS redirect scheme '{}'", next.scheme()));
     }
     if !next.username().is_empty() || next.password().is_some() {
         return Err("Refusing redirect with embedded credentials".to_string());
     }
-    let host = next.host_str().ok_or_else(|| "Redirect missing host".to_string())?;
-    if is_disallowed_host(host) {
+    let host = next
+        .host_str()
+        .ok_or_else(|| "Redirect missing host".to_string())?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_disallowed_host(&host) {
         return Err(format!("Refusing redirect to private/local host '{host}'"));
     }
+    if restrict_to_github && !GITHUB_DIRECT_REDIRECT_HOSTS.contains(&host.as_str()) {
+        return Err(format!(
+            "Refusing GitHub direct redirect to non-GitHub host '{host}'"
+        ));
+    }
     Ok(())
+}
+
+enum FetchErr {
+    NotFound,
+    Cancelled,
+    Other(String),
+}
+
+impl FetchErr {
+    fn into_string(self) -> String {
+        match self {
+            Self::NotFound => "HTTP 404".to_string(),
+            Self::Cancelled => "CANCELLED".to_string(),
+            Self::Other(s) => s,
+        }
+    }
 }
 
 fn get_with_safe_redirects(
     agent: &ureq::Agent,
     initial_url: &str,
     accept: &str,
-) -> Result<(ureq::Response, Url), String> {
-    let mut current = Url::parse(initial_url).map_err(|e| format!("Invalid URL: {e}"))?;
-    validate_redirect_url(&current)?;
+    restrict_to_github: bool,
+    overall_deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ureq::Response, Url), FetchErr> {
+    let mut current =
+        Url::parse(initial_url).map_err(|e| FetchErr::Other(format!("Invalid URL: {e}")))?;
+    validate_redirect_url(&current, restrict_to_github).map_err(FetchErr::Other)?;
     for _hop in 0..=MAX_REDIRECT_HOPS {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(FetchErr::Cancelled);
+        }
+        if let Some(dl) = overall_deadline {
+            if Instant::now() >= dl {
+                return Err(FetchErr::Other("Request timed out".to_string()));
+            }
+        }
         let req = agent
             .get(current.as_str())
             .set("Accept", accept)
             .set("Cache-Control", "no-cache");
         let resp = match req.call() {
             Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Err(FetchErr::NotFound),
             Err(ureq::Error::Status(code, _)) => {
-                return Err(format!("HTTP {code}"));
+                return Err(FetchErr::Other(format!("HTTP {code}")));
             }
             Err(ureq::Error::Transport(t)) => {
-                return Err(format!("Network error: {}", t.message().unwrap_or("connection failed")));
+                return Err(FetchErr::Other(format!(
+                    "Network error: {}",
+                    t.message().unwrap_or("connection failed")
+                )));
             }
         };
         let status = resp.status();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = resp
                 .header("Location")
-                .ok_or_else(|| format!("HTTP {status} redirect missing Location header"))?;
+                .ok_or_else(|| FetchErr::Other(format!("HTTP {status} redirect missing Location header")))?;
             let next = current
                 .join(loc)
-                .map_err(|e| format!("Invalid redirect URL: {e}"))?;
-            validate_redirect_url(&next)?;
+                .map_err(|e| FetchErr::Other(format!("Invalid redirect URL: {e}")))?;
+            validate_redirect_url(&next, restrict_to_github).map_err(FetchErr::Other)?;
             current = next;
             continue;
         }
         if status == 200 {
             return Ok((resp, current));
         }
-        return Err(format!("Unexpected HTTP status {status}"));
+        return Err(FetchErr::Other(format!("Unexpected HTTP status {status}")));
     }
-    Err("Too many HTTP redirects".to_string())
+    Err(FetchErr::Other("Too many HTTP redirects".to_string()))
+}
+
+fn fetch_bytes_limited(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    restrict_to_github: bool,
+    overall_deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, FetchErr> {
+    let (resp, _) = get_with_safe_redirects(
+        agent,
+        url,
+        accept,
+        restrict_to_github,
+        overall_deadline,
+        cancel,
+    )?;
+    let mut reader = resp.into_reader().take((max_bytes as u64) + 1);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(FetchErr::Cancelled);
+        }
+        if let Some(dl) = overall_deadline {
+            if Instant::now() >= dl {
+                return Err(FetchErr::Other("HTTP read timed out".to_string()));
+            }
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes {
+                    return Err(FetchErr::Other("HTTP response exceeded safety limit".to_string()));
+                }
+            }
+            Err(e) => {
+                return Err(FetchErr::Other(format!("Failed reading HTTP response: {e}")));
+            }
+        }
+    }
+    Ok(buf)
 }
 
 fn fetch_text_limited(
@@ -598,17 +1107,21 @@ fn fetch_text_limited(
     url: &str,
     accept: &str,
     max_bytes: usize,
-) -> Result<String, String> {
-    let (resp, _) = get_with_safe_redirects(agent, url, accept)?;
-    let mut reader = resp.into_reader().take((max_bytes as u64) + 1);
-    let mut buf = Vec::new();
-    reader
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading HTTP response: {e}"))?;
-    if buf.len() > max_bytes {
-        return Err("HTTP response exceeded safety limit".to_string());
-    }
-    String::from_utf8(buf).map_err(|_| "Response is not valid UTF-8".to_string())
+    restrict_to_github: bool,
+    overall_deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, FetchErr> {
+    let bytes = fetch_bytes_limited(
+        agent,
+        url,
+        accept,
+        max_bytes,
+        restrict_to_github,
+        overall_deadline,
+        cancel,
+    )?;
+    String::from_utf8(bytes)
+        .map_err(|_| FetchErr::Other("Response is not valid UTF-8".to_string()))
 }
 
 /// Parses a `.sha256` sidecar file (`<64-hex>  <filename>` or bare `<64-hex>`).
@@ -635,32 +1148,42 @@ pub fn normalize_sha256(raw: &str) -> Option<String> {
 }
 
 /// Extracts the latest stable version header (`## [X.Y.Z] - YYYY-MM-DD`) and its section body
-/// from `CHANGELOG.md` as an offline/GFW fallback when `api.github.com` and `latest.json`
-/// are unavailable.
+/// from `CHANGELOG.md` as a fallback when `api.github.com` and `latest.json` are unavailable.
+/// Ignores headings inside fenced Markdown code blocks.
 pub fn parse_latest_from_changelog(changelog: &str) -> Option<(SemVer, String, String)> {
-    let mut lines = changelog.lines().peekable();
     let mut found_ver: Option<SemVer> = None;
     let mut found_date = String::new();
     let mut body_lines = Vec::new();
+    let mut in_fence = false;
 
-    while let Some(line) = lines.next() {
+    for line in changelog.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("## [") {
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
             if found_ver.is_some() {
-                break;
+                body_lines.push(line);
             }
-            if let Some((ver_part, after)) = rest.split_once(']') {
-                if let Some(ver) = SemVer::parse(ver_part) {
-                    if !ver.is_prerelease {
-                        found_ver = Some(ver);
-                        if let Some(date_part) = after.trim().strip_prefix('-') {
-                            found_date = date_part.trim().to_string();
+            continue;
+        }
+        if !in_fence {
+            if let Some(rest) = trimmed.strip_prefix("## [") {
+                if found_ver.is_some() {
+                    break;
+                }
+                if let Some((ver_part, after)) = rest.split_once(']') {
+                    if let Some(ver) = SemVer::parse(ver_part) {
+                        if !ver.is_prerelease {
+                            found_ver = Some(ver);
+                            if let Some(date_part) = after.trim().strip_prefix('-') {
+                                found_date = date_part.trim().to_string();
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
-        } else if found_ver.is_some() {
+        }
+        if found_ver.is_some() {
             body_lines.push(line);
         }
     }
@@ -685,7 +1208,10 @@ fn probe_single_mirror(node: &MirrorNode, timeout: Duration) -> MirrorProbeResul
             };
         }
     };
-    let agent = match build_http_agent(timeout, timeout) {
+    let host = Url::parse(&target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let agent = match build_http_agent(timeout, timeout, Some(timeout), host.as_deref()) {
         Ok(a) => a,
         Err(e) => {
             return MirrorProbeResult {
@@ -700,7 +1226,16 @@ fn probe_single_mirror(node: &MirrorNode, timeout: Duration) -> MirrorProbeResul
             };
         }
     };
-    match fetch_text_limited(&agent, &target_url, "text/plain, */*", 64 * 1024) {
+    let deadline = Instant::now() + timeout;
+    match fetch_text_limited(
+        &agent,
+        &target_url,
+        "text/plain, */*",
+        64 * 1024,
+        node.is_direct,
+        Some(deadline),
+        None,
+    ) {
         Ok(body) if body.contains("[workspace]") && body.contains("mizar-core") => {
             let elapsed = started.elapsed().as_millis().max(1) as u64;
             MirrorProbeResult {
@@ -732,24 +1267,40 @@ fn probe_single_mirror(node: &MirrorNode, timeout: Duration) -> MirrorProbeResul
             is_direct: node.is_direct,
             ok: false,
             latency_ms: None,
-            error: Some(e),
+            error: Some(e.into_string()),
         },
     }
 }
 
 /// Probes all built-in mirrors (and an optional custom mirror) concurrently and returns
-/// results sorted by availability + lowest latency.
+/// results sorted by availability + lowest latency. Invalid custom mirrors are reported
+/// explicitly as failed probe entries instead of being silently ignored.
 pub fn probe_mirrors(custom_mirror: Option<&str>, timeout_secs: u64) -> MirrorProbeReport {
     let mut nodes: Vec<MirrorNode> = BUILTIN_MIRRORS.iter().map(MirrorNode::from).collect();
+    let mut immediate_results = Vec::new();
     if let Some(raw) = custom_mirror.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(norm) = validate_custom_mirror(raw) {
-            nodes.push(MirrorNode {
-                id: "custom".to_string(),
-                name: "Custom Mirror".to_string(),
-                region: "custom".to_string(),
-                prefix: norm,
-                is_direct: false,
-            });
+        match validate_custom_mirror(raw) {
+            Ok(norm) => {
+                nodes.push(MirrorNode {
+                    id: "custom".to_string(),
+                    name: "Custom Mirror".to_string(),
+                    region: "custom".to_string(),
+                    prefix: norm,
+                    is_direct: false,
+                });
+            }
+            Err(err) => {
+                immediate_results.push(MirrorProbeResult {
+                    id: "custom".to_string(),
+                    name: "Custom Mirror".to_string(),
+                    region: "custom".to_string(),
+                    prefix: raw.to_string(),
+                    is_direct: false,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some(err),
+                });
+            }
         }
     }
 
@@ -762,6 +1313,7 @@ pub fn probe_mirrors(custom_mirror: Option<&str>, timeout_secs: u64) -> MirrorPr
         .into_iter()
         .filter_map(|h| h.join().ok())
         .collect();
+    results.extend(immediate_results);
 
     results.sort_by(|a, b| {
         b.ok.cmp(&a.ok)
@@ -802,53 +1354,92 @@ struct GithubApiAsset {
     digest: Option<String>,
 }
 
-fn fetch_manifest_from_github_api(timeout: Duration) -> Result<ReleaseManifest, String> {
-    let agent = build_http_agent(timeout, timeout)?;
+fn validate_manifest_asset(key: UpdateAssetKey, tag: &str, asset: &ManifestAsset) -> bool {
+    let Ok(safe_name) = sanitize_release_asset_name(&asset.name) else {
+        return false;
+    };
+    let expected = key.expected_filename(tag);
+    if !safe_name.eq_ignore_ascii_case(&expected) {
+        return false;
+    }
+    let Ok(parsed) = validate_official_github_url(&asset.url) else {
+        return false;
+    };
+    let expected_path = format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{safe_name}");
+    parsed.host_str().map(|h| h.eq_ignore_ascii_case("github.com")).unwrap_or(false)
+        && parsed.path().eq_ignore_ascii_case(&expected_path)
+}
+
+fn fetch_manifest_from_github_api(
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<ReleaseManifest, FetchErr> {
+    let agent = build_http_agent(timeout, timeout, Some(timeout), Some("api.github.com"))
+        .map_err(FetchErr::Other)?;
+    let deadline = Instant::now() + timeout;
     let raw = fetch_text_limited(
         &agent,
         GITHUB_API_LATEST,
         "application/vnd.github+json",
         MAX_MANIFEST_BYTES,
+        true,
+        Some(deadline),
+        cancel,
     )?;
-    let rel: GithubApiRelease =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid GitHub Release JSON: {e}"))?;
+    let rel: GithubApiRelease = serde_json::from_str(&raw)
+        .map_err(|e| FetchErr::Other(format!("Invalid GitHub Release JSON: {e}")))?;
     if rel.draft || rel.prerelease {
-        return Err("Latest GitHub release is a draft or prerelease".to_string());
+        return Err(FetchErr::Other(
+            "Latest GitHub release is a draft or prerelease".to_string(),
+        ));
     }
     let ver = SemVer::parse(&rel.tag_name)
-        .ok_or_else(|| format!("Invalid release tag '{}'", rel.tag_name))?;
+        .ok_or_else(|| FetchErr::Other(format!("Invalid release tag '{}'", rel.tag_name)))?;
+    if ver.is_prerelease {
+        return Err(FetchErr::Other(
+            "Ignoring prerelease tag from GitHub API".to_string(),
+        ));
+    }
+    let canonical_tag = ver
+        .canonical_stable_tag()
+        .ok_or_else(|| FetchErr::Other("Invalid stable tag".to_string()))?;
+    if !is_valid_stable_tag(&rel.tag_name) || rel.tag_name != canonical_tag {
+        return Err(FetchErr::Other(format!(
+            "Non-canonical release tag '{}'",
+            rel.tag_name
+        )));
+    }
+
     let mut assets = BTreeMap::new();
     for a in &rel.assets {
         let Some(key) = UpdateAssetKey::from_filename(&a.name) else {
             continue;
         };
-        if validate_official_github_url(&a.browser_download_url).is_err() {
-            continue;
-        }
         let sha256 = a
             .digest
             .as_deref()
             .and_then(normalize_sha256)
             .unwrap_or_default();
-        assets.insert(
-            key.as_str().to_string(),
-            ManifestAsset {
-                name: a.name.clone(),
-                size: a.size,
-                sha256,
-                url: a.browser_download_url.clone(),
-            },
-        );
+        let entry = ManifestAsset {
+            name: a.name.clone(),
+            size: a.size,
+            sha256,
+            url: a.browser_download_url.clone(),
+        };
+        if !validate_manifest_asset(key, &canonical_tag, &entry) {
+            continue;
+        }
+        assets.insert(key.as_str().to_string(), entry);
     }
     let release_url = rel
         .html_url
         .as_deref()
         .and_then(|u| validate_release_page_url(u).ok())
-        .unwrap_or_else(|| format!("{GITHUB_RELEASES_PAGE}/tag/{}", rel.tag_name));
+        .unwrap_or_else(|| format!("{GITHUB_RELEASES_PAGE}/tag/{canonical_tag}"));
     Ok(ReleaseManifest {
         schema_version: 1,
         version: ver.to_string(),
-        tag: rel.tag_name,
+        tag: canonical_tag,
         published_at: rel.published_at.unwrap_or_default(),
         release_url,
         notes: rel.body.unwrap_or_default().trim().to_string(),
@@ -856,85 +1447,191 @@ fn fetch_manifest_from_github_api(timeout: Duration) -> Result<ReleaseManifest, 
     })
 }
 
-fn fetch_manifest_via_mirror(node: &MirrorNode, timeout: Duration) -> Result<ReleaseManifest, String> {
-    let url = apply_mirror_url(GITHUB_LATEST_MANIFEST_URL, &node.prefix)?;
-    let agent = build_http_agent(timeout, timeout)?;
-    let raw = fetch_text_limited(&agent, &url, "application/json, */*", MAX_MANIFEST_BYTES)?;
+struct MirrorManifestHit {
+    manifest: ReleaseManifest,
+    node: MirrorNode,
+    signature_verified: bool,
+}
+
+enum MirrorManifestErr {
+    Tampered(String),
+    Cancelled,
+    Unavailable,
+}
+
+fn fetch_manifest_via_mirror(
+    node: &MirrorNode,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<MirrorManifestHit, MirrorManifestErr> {
+    let url = apply_mirror_url(GITHUB_LATEST_MANIFEST_URL, &node.prefix)
+        .map_err(|_| MirrorManifestErr::Unavailable)?;
+    let sig_url = apply_mirror_url(GITHUB_LATEST_MANIFEST_SIG_URL, &node.prefix)
+        .map_err(|_| MirrorManifestErr::Unavailable)?;
+    let host = Url::parse(&url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let agent = build_http_agent(timeout, timeout, Some(timeout), host.as_deref())
+        .map_err(|_| MirrorManifestErr::Unavailable)?;
+    let deadline = Instant::now() + timeout;
+
+    let raw_bytes = fetch_bytes_limited(
+        &agent,
+        &url,
+        "application/json, */*",
+        MAX_MANIFEST_BYTES,
+        node.is_direct,
+        Some(deadline),
+        cancel,
+    )
+    .map_err(|e| match e {
+        FetchErr::Cancelled => MirrorManifestErr::Cancelled,
+        _ => MirrorManifestErr::Unavailable,
+    })?;
+
+    // Fetch detached Ed25519 signature over the exact raw bytes of `latest.json`
+    let sig_deadline = Instant::now() + timeout;
+    let signature_verified = match fetch_text_limited(
+        &agent,
+        &sig_url,
+        "text/plain, */*",
+        MAX_SIG_BYTES,
+        node.is_direct,
+        Some(sig_deadline),
+        cancel,
+    ) {
+        Ok(sig_text) => {
+            verify_manifest_signature(&raw_bytes, &sig_text)
+                .map_err(|e| MirrorManifestErr::Tampered(format!("{}: {e}", node.name)))?;
+            true
+        }
+        Err(FetchErr::NotFound) => false,
+        Err(FetchErr::Cancelled) => return Err(MirrorManifestErr::Cancelled),
+        Err(FetchErr::Other(_)) => {
+            return Err(MirrorManifestErr::Unavailable);
+        }
+    };
+
+    let raw_text = String::from_utf8(raw_bytes).map_err(|_| MirrorManifestErr::Unavailable)?;
     let mut manifest: ReleaseManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid latest.json manifest: {e}"))?;
-    // Sanitize all URLs & hashes from mirror-delivered manifest strictly
+        serde_json::from_str(&raw_text).map_err(|_| MirrorManifestErr::Unavailable)?;
+
+    // Strictly reject prereleases and non-canonical tags
     let ver = SemVer::parse(&manifest.version)
         .or_else(|| SemVer::parse(&manifest.tag))
-        .ok_or_else(|| "Manifest has invalid version".to_string())?;
-    manifest.version = ver.to_string();
-    if manifest.tag.trim().is_empty() {
-        manifest.tag = format!("v{ver}");
+        .ok_or(MirrorManifestErr::Unavailable)?;
+    if ver.is_prerelease {
+        return Err(MirrorManifestErr::Unavailable);
     }
+    let canonical_tag = ver
+        .canonical_stable_tag()
+        .ok_or(MirrorManifestErr::Unavailable)?;
+    if !manifest.tag.trim().is_empty() && manifest.tag.trim() != canonical_tag {
+        return Err(MirrorManifestErr::Unavailable);
+    }
+    manifest.version = ver.to_string();
+    manifest.tag = canonical_tag.clone();
     manifest.release_url = validate_release_page_url(&manifest.release_url)
-        .unwrap_or_else(|_| format!("{GITHUB_RELEASES_PAGE}/tag/{}", manifest.tag));
-    manifest.assets.retain(|_, asset| {
-        validate_official_github_url(&asset.url).is_ok()
+        .unwrap_or_else(|_| format!("{GITHUB_RELEASES_PAGE}/tag/{canonical_tag}"));
+
+    manifest.assets.retain(|k, asset| {
+        let Some(key) = UpdateAssetKey::from_key_str(k) else {
+            return false;
+        };
+        validate_manifest_asset(key, &canonical_tag, asset)
     });
     for asset in manifest.assets.values_mut() {
         asset.sha256 = normalize_sha256(&asset.sha256).unwrap_or_default();
     }
-    Ok(manifest)
+
+    Ok(MirrorManifestHit {
+        manifest,
+        node: node.clone(),
+        signature_verified,
+    })
 }
 
-fn fetch_sha256_sidecar(
+/// Fetches a `.sha256` sidecar strictly from official direct GitHub (never an unsigned mirror).
+fn fetch_sha256_sidecar_direct(
     official_asset_url: &str,
-    candidates: &[MirrorNode],
     timeout: Duration,
-) -> Option<(String, String)> {
-    let sidecar_url = format!("{official_asset_url}.sha256");
-    let agent = build_http_agent(timeout, timeout).ok()?;
-    for node in candidates {
-        let Ok(url) = apply_mirror_url(&sidecar_url, &node.prefix) else {
-            continue;
-        };
-        if let Ok(text) = fetch_text_limited(&agent, &url, "text/plain, */*", 4096) {
-            if let Some(hash) = parse_sha256_text(&text) {
-                let src = if node.is_direct {
-                    "github_sidecar".to_string()
-                } else {
-                    "mirror_sidecar".to_string()
-                };
-                return Some((hash, src));
-            }
-        }
+    cancel: Option<&AtomicBool>,
+) -> Option<String> {
+    if validate_official_github_url(official_asset_url).is_err() {
+        return None;
     }
-    None
+    let sidecar_url = format!("{official_asset_url}.sha256");
+    if validate_official_github_url(&sidecar_url).is_err() {
+        return None;
+    }
+    let agent = build_http_agent(timeout, timeout, Some(timeout), Some("github.com")).ok()?;
+    let deadline = Instant::now() + timeout;
+    let text = fetch_text_limited(
+        &agent,
+        &sidecar_url,
+        "text/plain, */*",
+        4096,
+        true,
+        Some(deadline),
+        cancel,
+    )
+    .ok()?;
+    parse_sha256_text(&text)
 }
 
 fn fetch_fallback_via_changelog(
     node: &MirrorNode,
     target_asset: UpdateAssetKey,
     timeout: Duration,
-) -> Result<(ReleaseManifest, String), String> {
-    let changelog_url = apply_mirror_url(GITHUB_RAW_CHANGELOG_URL, &node.prefix)?;
-    let agent = build_http_agent(timeout, timeout)?;
-    let raw = fetch_text_limited(&agent, &changelog_url, "text/plain, */*", MAX_MANIFEST_BYTES)?;
-    let (ver, date, notes) = parse_latest_from_changelog(&raw)
-        .ok_or_else(|| "Could not parse latest version from CHANGELOG.md".to_string())?;
-    let tag = format!("v{ver}");
+    cancel: Option<&AtomicBool>,
+) -> Result<(ReleaseManifest, String, bool), FetchErr> {
+    let changelog_url = apply_mirror_url(GITHUB_RAW_CHANGELOG_URL, &node.prefix)
+        .map_err(FetchErr::Other)?;
+    let host = Url::parse(&changelog_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    let agent = build_http_agent(timeout, timeout, Some(timeout), host.as_deref())
+        .map_err(FetchErr::Other)?;
+    let deadline = Instant::now() + timeout;
+    let raw = fetch_text_limited(
+        &agent,
+        &changelog_url,
+        "text/plain, */*",
+        MAX_MANIFEST_BYTES,
+        node.is_direct,
+        Some(deadline),
+        cancel,
+    )?;
+    let (ver, date, notes) = parse_latest_from_changelog(&raw).ok_or_else(|| {
+        FetchErr::Other("Could not parse latest version from CHANGELOG.md".to_string())
+    })?;
+    let tag = ver
+        .canonical_stable_tag()
+        .ok_or_else(|| FetchErr::Other("Invalid changelog version".to_string()))?;
     let fname = target_asset.expected_filename(&tag);
-    let asset_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{fname}");
-    let sidecar_url = format!("{asset_url}.sha256");
-    let mirrored_sidecar = apply_mirror_url(&sidecar_url, &node.prefix)?;
-    let sidecar_text = fetch_text_limited(&agent, &mirrored_sidecar, "text/plain, */*", 4096)
-        .map_err(|e| format!("Release {tag} asset checksum not published yet: {e}"))?;
-    let sha256 = parse_sha256_text(&sidecar_text)
-        .ok_or_else(|| format!("Invalid SHA-256 sidecar for {fname}"))?;
+    let asset_url =
+        format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{fname}");
+
+    // Only treat direct GitHub `.sha256` sidecar as trusted; mirror-only sidecars are informational only
     let mut assets = BTreeMap::new();
-    assets.insert(
-        target_asset.as_str().to_string(),
-        ManifestAsset {
-            name: fname,
-            size: 0,
-            sha256,
-            url: asset_url,
-        },
-    );
+    let (sha256_source, trust_verified) =
+        if let Some(direct_hash) = fetch_sha256_sidecar_direct(&asset_url, Duration::from_secs(4), cancel)
+        {
+            assets.insert(
+                target_asset.as_str().to_string(),
+                ManifestAsset {
+                    name: fname,
+                    size: 0,
+                    sha256: direct_hash,
+                    url: asset_url,
+                },
+            );
+            ("github_sidecar".to_string(), true)
+        } else {
+            // Still report the new release & notes even if direct sidecar is unreachable or asset not uploaded yet
+            ("unverified_mirror".to_string(), false)
+        };
+
     let manifest = ReleaseManifest {
         schema_version: 1,
         version: ver.to_string(),
@@ -944,15 +1641,11 @@ fn fetch_fallback_via_changelog(
         notes,
         assets,
     };
-    let src = if node.is_direct {
-        "github_sidecar".to_string()
-    } else {
-        "mirror_sidecar".to_string()
-    };
-    Ok((manifest, src))
+    Ok((manifest, sha256_source, trust_verified))
 }
 
 /// Builds an ordered failover chain of mirror nodes for the user's selected mode.
+/// Rejects unknown mirror IDs instead of silently falling back to third-party nodes.
 pub fn resolve_mirror_candidates(
     mirror_mode: &str,
     custom_mirror: &str,
@@ -986,7 +1679,17 @@ pub fn resolve_mirror_candidates(
         }
         return Ok(out);
     }
-    // Default / "auto": probe concurrently if requested, then fall back to curated order.
+    if !mode.is_empty() && !mode.eq_ignore_ascii_case("auto") {
+        let valid: Vec<&str> = std::iter::once("auto")
+            .chain(BUILTIN_MIRRORS.iter().map(|m| m.id))
+            .collect();
+        return Err(format!(
+            "Unknown acceleration mirror '{mode}'. Valid presets: {}, or pass an https:// URL",
+            valid.join(", ")
+        ));
+    }
+
+    // "auto": probe concurrently if requested, then fall back to curated order.
     if auto_probe {
         let report = probe_mirrors(None, 4);
         let mut out: Vec<MirrorNode> = report
@@ -1013,102 +1716,276 @@ pub fn resolve_mirror_candidates(
     Ok(BUILTIN_MIRRORS.iter().map(MirrorNode::from).collect())
 }
 
-/// Checks for the newest stable Mizar release using dual-channel discovery (GitHub Releases API
-/// + mirrored `latest.json` manifest + mirrored `CHANGELOG.md` + `.sha256` fallback).
-/// Always points directly to the latest stable version so upgrades jump in a single step.
+/// Checks for the newest stable Mizar release using dual-channel discovery:
+/// 1. Direct GitHub Releases API (`api.github.com`)
+/// 2. Parallel mirrored `latest.json` + offline Ed25519 `latest.json.sig` verification
+///    (anti-freeze: selects the highest valid signed version across mirrors)
+/// 3. Fallback `CHANGELOG.md` + direct `.sha256` verification
 pub fn check_for_update(opts: &UpdateCheckOptions) -> Result<UpdateCheckResult, String> {
+    check_for_update_with_cancel(opts, None)
+}
+
+/// Cancellable variant of [`check_for_update`].
+pub fn check_for_update_with_cancel(
+    opts: &UpdateCheckOptions,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<UpdateCheckResult, String> {
+    if cancel.as_deref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err("CANCELLED".to_string());
+    }
     let current = SemVer::parse(&opts.current_version)
         .ok_or_else(|| format!("Invalid current version '{}'", opts.current_version))?;
     let candidates = resolve_mirror_candidates(&opts.mirror_mode, &opts.custom_mirror, true)?;
+    if cancel.as_deref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err("CANCELLED".to_string());
+    }
     let primary = candidates
         .first()
         .cloned()
         .ok_or_else(|| "No update mirror candidates available".to_string())?;
 
-    // Run GitHub API (authoritative digest) & primary mirror latest.json concurrently!
-    let api_handle = std::thread::spawn(|| fetch_manifest_from_github_api(Duration::from_secs(5)));
-    let mirror_candidates_clone = candidates.clone();
-    let manifest_handle = std::thread::spawn(move || {
-        for node in mirror_candidates_clone.iter().take(3) {
-            if let Ok(m) = fetch_manifest_via_mirror(node, Duration::from_secs(5)) {
-                return Some((m, node.clone()));
-            }
-        }
-        None
+    let is_direct_only = opts.mirror_mode.trim().eq_ignore_ascii_case("direct");
+
+    // 1. Direct GitHub Releases API check (authoritative TLS channel)
+    let cancel_api = cancel.clone();
+    let api_handle = std::thread::spawn(move || {
+        fetch_manifest_from_github_api(Duration::from_secs(6), cancel_api.as_deref())
     });
 
-    let api_res = api_handle.join().ok().and_then(|r| r.ok());
-    let mirror_res = manifest_handle.join().ok().flatten();
+    // 2. Parallel manifest + Ed25519 signature fetch across up to 3 candidate nodes
+    //    (in `direct` mode, only touches GitHub direct; never contacts third-party mirrors)
+    let probe_nodes: Vec<MirrorNode> = if is_direct_only {
+        candidates.iter().take(1).cloned().collect()
+    } else {
+        candidates.iter().take(3).cloned().collect()
+    };
 
+    let mut mirror_handles = Vec::with_capacity(probe_nodes.len());
+    for (idx, node) in probe_nodes.into_iter().enumerate() {
+        let cancel_m = cancel.clone();
+        mirror_handles.push((
+            idx,
+            std::thread::spawn(move || {
+                fetch_manifest_via_mirror(&node, Duration::from_secs(6), cancel_m.as_deref())
+            }),
+        ));
+    }
+
+    let api_res = match api_handle.join() {
+        Ok(Ok(m)) => Some(m),
+        Ok(Err(FetchErr::Cancelled)) => return Err("CANCELLED".to_string()),
+        _ => None,
+    };
+
+    let mut signed_hits: Vec<(usize, MirrorManifestHit)> = Vec::new();
+    let mut unsigned_hits: Vec<(usize, MirrorManifestHit)> = Vec::new();
+    let mut tamper_errors: Vec<String> = Vec::new();
+
+    for (idx, handle) in mirror_handles {
+        match handle.join() {
+            Ok(Ok(hit)) => {
+                if hit.signature_verified {
+                    signed_hits.push((idx, hit));
+                } else {
+                    unsigned_hits.push((idx, hit));
+                }
+            }
+            Ok(Err(MirrorManifestErr::Tampered(msg))) => tamper_errors.push(msg),
+            Ok(Err(MirrorManifestErr::Cancelled)) => return Err("CANCELLED".to_string()),
+            Ok(Err(MirrorManifestErr::Unavailable)) | Err(_) => {}
+        }
+    }
+
+    if cancel.as_deref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err("CANCELLED".to_string());
+    }
+
+    // Anti-freeze selection: among Ed25519-signed manifests pick highest SemVer (tie -> lowest idx)
+    let pick_highest = |mut list: Vec<(usize, MirrorManifestHit)>| -> Option<MirrorManifestHit> {
+        list.sort_by(|(idx_a, a), (idx_b, b)| {
+            let va = SemVer::parse(&a.manifest.version)
+                .map(|v| v.stable_tuple())
+                .unwrap_or((0, 0, 0));
+            let vb = SemVer::parse(&b.manifest.version)
+                .map(|v| v.stable_tuple())
+                .unwrap_or((0, 0, 0));
+            vb.cmp(&va).then_with(|| idx_a.cmp(idx_b))
+        });
+        list.into_iter().next().map(|(_, h)| h)
+    };
+
+    let best_signed = pick_highest(signed_hits);
+    let best_unsigned = pick_highest(unsigned_hits);
+
+    // If every mirror returned a forged/corrupted signature and GitHub direct API failed, abort loudly
+    if api_res.is_none() && best_signed.is_none() && best_unsigned.is_none() && !tamper_errors.is_empty() {
+        return Err(format!(
+            "Refusing tampered release manifest: {}",
+            tamper_errors.join(" | ")
+        ));
+    }
+
+    let key_str = opts.target_asset.as_str();
     let mut active_mirror = primary.clone();
-    let (mut manifest, discovery_source, mut sha256_source) = match (api_res, mirror_res) {
-        (Some(api_m), Some((mir_m, mir_node))) => {
-            active_mirror = mir_node;
-            // Prefer authoritative GitHub API manifest; enrich missing SHA-256 from mirror manifest only if needed
-            let mut merged = api_m;
-            for (k, v) in merged.assets.iter_mut() {
-                if v.sha256.is_empty() {
-                    if let Some(ma) = mir_m.assets.get(k) {
-                        if !ma.sha256.is_empty() && ma.name == v.name {
-                            v.sha256 = ma.sha256.clone();
+
+    let (mut manifest, discovery_source, mut sha256_source, mut trust_verified) =
+        match (api_res, best_signed, best_unsigned) {
+            // Best case: both direct GitHub API and an offline Ed25519-signed manifest succeeded
+            (Some(api_m), Some(signed_hit), _) => {
+                active_mirror = signed_hit.node;
+                let api_v = SemVer::parse(&api_m.version)
+                    .map(|v| v.stable_tuple())
+                    .unwrap_or((0, 0, 0));
+                let sig_v = SemVer::parse(&signed_hit.manifest.version)
+                    .map(|v| v.stable_tuple())
+                    .unwrap_or((0, 0, 0));
+                if sig_v > api_v {
+                    (
+                        signed_hit.manifest,
+                        "ed25519_manifest".to_string(),
+                        "ed25519_verified".to_string(),
+                        true,
+                    )
+                } else {
+                    let mut merged = api_m;
+                    let mut src = "github_api".to_string();
+                    if signed_hit.manifest.tag == merged.tag {
+                        for (k, v) in merged.assets.iter_mut() {
+                            if let Some(sa) = signed_hit.manifest.assets.get(k) {
+                                if !sa.sha256.is_empty() && sa.name.eq_ignore_ascii_case(&v.name) {
+                                    if v.sha256.is_empty() {
+                                        v.sha256 = sa.sha256.clone();
+                                        if k == key_str {
+                                            src = "ed25519_verified".to_string();
+                                        }
+                                    } else if v.sha256 != sa.sha256 {
+                                        return Err(format!(
+                                            "Integrity conflict between GitHub API and Ed25519 manifest for {}",
+                                            v.name
+                                        ));
+                                    } else if k == key_str {
+                                        src = "ed25519_verified".to_string();
+                                    }
+                                }
+                            }
+                        }
+                        if merged.notes.is_empty() && !signed_hit.manifest.notes.is_empty() {
+                            merged.notes = signed_hit.manifest.notes;
                         }
                     }
+                    (merged, "github_api".to_string(), src, true)
                 }
             }
-            if merged.notes.is_empty() && !mir_m.notes.is_empty() {
-                merged.notes = mir_m.notes;
+            // GitHub API succeeded directly; NEVER backfill hashes or notes from unsigned mirror
+            (Some(api_m), None, maybe_unsigned) => {
+                if let Some(hit) = maybe_unsigned {
+                    active_mirror = hit.node;
+                }
+                (api_m, "github_api".to_string(), "github_api".to_string(), true)
             }
-            (merged, "github_api".to_string(), "github_api".to_string())
-        }
-        (Some(api_m), None) => (api_m, "github_api".to_string(), "github_api".to_string()),
-        (None, Some((mir_m, mir_node))) => {
-            active_mirror = mir_node;
-            let src = if active_mirror.is_direct {
-                "github_manifest".to_string()
-            } else {
-                "mirror_manifest".to_string()
-            };
-            (mir_m, src.clone(), src)
-        }
-        (None, None) => {
-            // Fallback for older releases without latest.json when api.github.com is unreachable
-            let mut last_err = "Unable to reach GitHub or any acceleration mirror".to_string();
-            let mut fallback_hit = None;
-            for node in candidates.iter().take(4) {
-                match fetch_fallback_via_changelog(node, opts.target_asset, Duration::from_secs(6)) {
-                    Ok((m, src)) => {
-                        active_mirror = node.clone();
-                        fallback_hit = Some((m, src));
-                        break;
+            // GitHub API blocked/failed, but an offline Ed25519-signed manifest succeeded via mirror!
+            (None, Some(signed_hit), _) => {
+                active_mirror = signed_hit.node;
+                (
+                    signed_hit.manifest,
+                    "ed25519_manifest".to_string(),
+                    "ed25519_verified".to_string(),
+                    true,
+                )
+            }
+            // GitHub API blocked AND mirror served an unsigned manifest (no .sig yet):
+            // Never auto-trust mirror SHA-256 unless confirmed via direct GitHub `.sha256` sidecar.
+            (None, None, Some(unsigned_hit)) => {
+                active_mirror = unsigned_hit.node;
+                if active_mirror.is_direct {
+                    (
+                        unsigned_hit.manifest,
+                        "github_manifest".to_string(),
+                        "github_sidecar".to_string(),
+                        true,
+                    )
+                } else {
+                    (
+                        unsigned_hit.manifest,
+                        "mirror_manifest".to_string(),
+                        "unverified_mirror".to_string(),
+                        false,
+                    )
+                }
+            }
+            // Neither GitHub API nor latest.json succeeded -> CHANGELOG.md fallback
+            (None, None, None) => {
+                let mut last_err = "Unable to reach GitHub or any acceleration mirror".to_string();
+                let mut fallback_hit = None;
+                for node in candidates.iter().take(4) {
+                    if cancel.as_deref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                        return Err("CANCELLED".to_string());
                     }
-                    Err(e) => last_err = e,
+                    match fetch_fallback_via_changelog(
+                        node,
+                        opts.target_asset,
+                        Duration::from_secs(6),
+                        cancel.as_deref(),
+                    ) {
+                        Ok((m, src, trusted)) => {
+                            active_mirror = node.clone();
+                            fallback_hit = Some((m, src, trusted));
+                            break;
+                        }
+                        Err(FetchErr::Cancelled) => return Err("CANCELLED".to_string()),
+                        Err(e) => last_err = e.into_string(),
+                    }
                 }
+                let (m, src, trusted) = fallback_hit.ok_or(last_err)?;
+                (m, "changelog_mirror".to_string(), src, trusted)
             }
-            let (m, src) = fallback_hit.ok_or(last_err)?;
-            (m, "changelog_mirror".to_string(), src)
-        }
-    };
+        };
 
     let latest = SemVer::parse(&manifest.version)
         .or_else(|| SemVer::parse(&manifest.tag))
         .ok_or_else(|| format!("Invalid latest version '{}'", manifest.version))?;
     let has_update = latest.is_newer_stable_than(&current);
 
-    let key_str = opts.target_asset.as_str();
     let mut asset = manifest.assets.remove(key_str);
 
-    // Ensure the target asset carries a verified SHA-256 digest (fetching .sha256 sidecar if absent)
+    // Verify or resolve target asset checksum without ever trusting an unsigned mirror
     if let Some(ref mut a) = asset {
-        if a.sha256.is_empty() {
-            if let Some((hash, src)) =
-                fetch_sha256_sidecar(&a.url, &candidates, Duration::from_secs(6))
+        if !trust_verified {
+            // Attempt direct GitHub `.sha256` confirmation for an unsigned mirror manifest
+            if let Some(direct_hash) =
+                fetch_sha256_sidecar_direct(&a.url, Duration::from_secs(4), cancel.as_deref())
             {
-                a.sha256 = hash;
-                sha256_source = src;
+                if a.sha256.is_empty() || a.sha256 == direct_hash {
+                    a.sha256 = direct_hash;
+                    sha256_source = "github_sidecar".to_string();
+                    trust_verified = true;
+                } else {
+                    return Err(format!(
+                        "Mirror checksum disagreed with official GitHub sidecar for {}",
+                        a.name
+                    ));
+                }
+            } else {
+                // Keep informational status only; never allow silent install of unsigned mirror hash
+                a.sha256.clear();
+                sha256_source = "unverified_mirror".to_string();
+                trust_verified = false;
+            }
+        } else if a.sha256.is_empty() {
+            if let Some(direct_hash) =
+                fetch_sha256_sidecar_direct(&a.url, Duration::from_secs(5), cancel.as_deref())
+            {
+                a.sha256 = direct_hash;
+                sha256_source = "github_sidecar".to_string();
+                trust_verified = true;
             } else {
                 sha256_source = "none".to_string();
+                trust_verified = false;
             }
         }
+    } else {
+        sha256_source = "none".to_string();
+        trust_verified = false;
     }
 
     let (asset_available, asset_name, asset_size, asset_url, asset_sha256) = match asset {
@@ -1126,6 +2003,10 @@ pub fn check_for_update(opts: &UpdateCheckOptions) -> Result<UpdateCheckResult, 
         None => (false, None, 0, None, None),
     };
 
+    if asset_sha256.is_none() {
+        trust_verified = false;
+    }
+
     Ok(UpdateCheckResult {
         current_version: current.to_string(),
         latest_version: latest.to_string(),
@@ -1141,11 +2022,22 @@ pub fn check_for_update(opts: &UpdateCheckOptions) -> Result<UpdateCheckResult, 
         asset_url,
         asset_sha256,
         sha256_source,
+        trust_verified,
         active_mirror_id: active_mirror.id,
         active_mirror_name: active_mirror.name,
         active_mirror_prefix: active_mirror.prefix,
         discovery_source,
     })
+}
+
+struct PartCleanupGuard(PathBuf);
+
+impl Drop for PartCleanupGuard {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
 }
 
 /// Downloads an official release asset through the ordered mirror chain (with automatic
@@ -1164,23 +2056,33 @@ where
     F: FnMut(DownloadProgress),
 {
     validate_official_github_url(official_asset_url)?;
-    let expected_hex = normalize_sha256(expected_sha256)
-        .ok_or_else(|| "Missing or invalid expected SHA-256 checksum; refusing unverified update".to_string())?;
+    let expected_hex = normalize_sha256(expected_sha256).ok_or_else(|| {
+        "Missing or invalid expected SHA-256 checksum; refusing unverified update".to_string()
+    })?;
+    if expected_size > MAX_DOWNLOAD_BYTES {
+        return Err("Expected package size exceeds 256 MiB safety cap".to_string());
+    }
+
+    let safe_dest_name = dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Destination path is missing a filename".to_string())?;
+    let safe_dest_name = sanitize_release_asset_name(safe_dest_name)?;
 
     if candidates.is_empty() {
         return Err("No download nodes configured".to_string());
     }
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating update staging directory: {e}"))?;
-    }
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating update staging directory: {e}"))?;
 
-    let part_path = dest_path.with_extension("part");
     let mut errors = Vec::new();
 
     for node in candidates {
         if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&part_path);
             return Err("CANCELLED".to_string());
         }
         let download_url = match apply_mirror_url(official_asset_url, &node.prefix) {
@@ -1200,7 +2102,16 @@ where
             mirror_name: node.name.clone(),
         });
 
-        let agent = match build_http_agent(Duration::from_secs(12), Duration::from_secs(30)) {
+        let host = Url::parse(&download_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string));
+        // Short 10s read timeout so cancel reacts quickly and dead TCP links fail over promptly
+        let agent = match build_http_agent(
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+            None,
+            host.as_deref(),
+        ) {
             Ok(a) => a,
             Err(e) => {
                 errors.push(format!("{}: {e}", node.name));
@@ -1208,46 +2119,92 @@ where
             }
         };
 
-        let (resp, _) = match get_with_safe_redirects(&agent, &download_url, "application/octet-stream, */*") {
+        let connect_deadline = Instant::now() + Duration::from_secs(20);
+        let (resp, _) = match get_with_safe_redirects(
+            &agent,
+            &download_url,
+            "application/octet-stream, */*",
+            node.is_direct,
+            Some(connect_deadline),
+            Some(cancel),
+        ) {
             Ok(r) => r,
+            Err(FetchErr::Cancelled) => return Err("CANCELLED".to_string()),
             Err(e) => {
-                errors.push(format!("{}: {e}", node.name));
+                errors.push(format!("{}: {}", node.name, e.into_string()));
                 continue;
             }
         };
 
-        let content_len = resp
+        let content_len_hdr = resp
             .header("Content-Length")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(expected_size);
-        if content_len > MAX_DOWNLOAD_BYTES {
-            errors.push(format!("{}: file exceeds 256 MiB safety limit", node.name));
-            continue;
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(cl) = content_len_hdr {
+            if cl > MAX_DOWNLOAD_BYTES {
+                errors.push(format!("{}: file exceeds 256 MiB safety limit", node.name));
+                continue;
+            }
+            if expected_size > 0 && cl != expected_size {
+                errors.push(format!(
+                    "{}: Content-Length mismatch (expected {expected_size}, got {cl})",
+                    node.name
+                ));
+                continue;
+            }
         }
+        let content_len = content_len_hdr.unwrap_or(expected_size);
+        let max_allowed = if expected_size > 0 {
+            expected_size
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
 
-        let _ = fs::remove_file(&part_path);
-        let mut file = File::create(&part_path)
+        // Unique non-colliding temporary staging file created exclusively with O_CREAT|O_EXCL
+        let salt = mizar_crypto::generate_salt();
+        let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+        let part_path = parent.join(format!(".{safe_dest_name}.{nonce:016x}.part"));
+        let mut part_guard = PartCleanupGuard(part_path.clone());
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&part_path)
             .map_err(|e| format!("Failed creating staging file: {e}"))?;
+
         let mut reader = resp.into_reader();
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 32 * 1024];
         let mut downloaded: u64 = 0;
         let started = Instant::now();
+        let hard_deadline = started + Duration::from_secs(MAX_MIRROR_DOWNLOAD_SECS);
+        let mut stall_window_start = started;
+        let mut stall_window_bytes: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_millis(200);
         let mut failed_read: Option<String> = None;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
                 drop(file);
-                let _ = fs::remove_file(&part_path);
                 return Err("CANCELLED".to_string());
+            }
+            let now = Instant::now();
+            if now >= hard_deadline {
+                failed_read = Some("Mirror download exceeded overall time limit".to_string());
+                break;
             }
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     downloaded = downloaded.saturating_add(n as u64);
-                    if downloaded > MAX_DOWNLOAD_BYTES {
-                        failed_read = Some("Download exceeded 256 MiB safety cap".to_string());
+                    if downloaded > max_allowed {
+                        failed_read = Some(format!(
+                            "Download exceeded expected size limit ({max_allowed} bytes)"
+                        ));
                         break;
                     }
                     if let Err(e) = file.write_all(&buf[..n]) {
@@ -1255,7 +2212,21 @@ where
                         break;
                     }
                     hasher.update(&buf[..n]);
+
                     let now = Instant::now();
+                    if now.duration_since(stall_window_start)
+                        >= Duration::from_secs(STALL_WINDOW_SECS)
+                    {
+                        let delta = downloaded.saturating_sub(stall_window_bytes);
+                        if delta < MIN_STALL_BYTES_PER_WINDOW {
+                            failed_read =
+                                Some("Mirror stalled (slowloris protection triggered)".to_string());
+                            break;
+                        }
+                        stall_window_start = now;
+                        stall_window_bytes = downloaded;
+                    }
+
                     if now.duration_since(last_emit).as_millis() >= 80 {
                         last_emit = now;
                         let secs = started.elapsed().as_secs_f64().max(0.05);
@@ -1279,14 +2250,20 @@ where
 
         if let Some(err) = failed_read {
             drop(file);
-            let _ = fs::remove_file(&part_path);
             errors.push(format!("{}: {err}", node.name));
             continue;
         }
-        if let Err(e) = file.flush() {
+        if expected_size > 0 && downloaded != expected_size {
             drop(file);
-            let _ = fs::remove_file(&part_path);
-            errors.push(format!("{}: flush error: {e}", node.name));
+            errors.push(format!(
+                "{}: truncated download (expected {expected_size}, got {downloaded})",
+                node.name
+            ));
+            continue;
+        }
+        if let Err(e) = file.flush().and_then(|_| file.sync_all()) {
+            drop(file);
+            errors.push(format!("{}: flush/sync error: {e}", node.name));
             continue;
         }
         drop(file);
@@ -1303,7 +2280,6 @@ where
         let digest = hasher.finalize();
         let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         if actual_hex != expected_hex {
-            let _ = fs::remove_file(&part_path);
             errors.push(format!(
                 "{}: SHA-256 mismatch (expected {}, got {})",
                 node.name,
@@ -1313,11 +2289,10 @@ where
             continue;
         }
 
-        if dest_path.exists() {
-            let _ = fs::remove_file(dest_path);
-        }
-        fs::rename(&part_path, dest_path)
+        atomic_replace_file(&part_path, dest_path)
             .map_err(|e| format!("Failed finalizing downloaded package: {e}"))?;
+        // Disarm cleanup guard only after atomic commit succeeded
+        part_guard.0 = PathBuf::new();
 
         return Ok(DownloadOutcome {
             path: dest_path.to_path_buf(),
@@ -1328,22 +2303,25 @@ where
         });
     }
 
-    let _ = fs::remove_file(&part_path);
     Err(format!("All download nodes failed: {}", errors.join(" | ")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
-    fn semver_supports_direct_multi_version_jumps_and_ignores_prerelease() {
+    fn semver_supports_direct_multi_version_jumps_and_preserves_prerelease() {
         let v024 = SemVer::parse("0.2.4").unwrap();
         let v025 = SemVer::parse("v0.2.5").unwrap();
         let v050 = SemVer::parse("v0.5.0").unwrap();
         let v100 = SemVer::parse("1.0.0").unwrap();
         let rc = SemVer::parse("v0.3.0-rc.1").unwrap();
 
+        assert_eq!(rc.to_string(), "0.3.0-rc.1");
+        assert!(rc.is_prerelease);
+        assert!(rc.canonical_stable_tag().is_none());
         assert!(v025.is_newer_stable_than(&v024));
         assert!(v050.is_newer_stable_than(&v024));
         assert!(v100.is_newer_stable_than(&v024));
@@ -1352,6 +2330,39 @@ mod tests {
         assert!(!rc.is_newer_stable_than(&v024));
         // Upgrading from prerelease to matching stable is allowed
         assert!(SemVer::parse("0.3.0").unwrap().is_newer_stable_than(&rc));
+    }
+
+    #[test]
+    fn ed25519_manifest_signature_verification_accepts_valid_and_rejects_tampering() {
+        let sk = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let pk_bytes = sk.verifying_key().to_bytes();
+        let manifest_bytes = br#"{"schema_version":1,"version":"0.2.5","tag":"v0.2.5","assets":{}}"#;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(MANIFEST_SIG_DOMAIN);
+        msg.extend_from_slice(manifest_bytes);
+        let sig = sk.sign(&msg);
+        let sig_text = format!(
+            "{MANIFEST_SIG_PREFIX}{}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
+        );
+
+        assert!(verify_manifest_signature_with_key(manifest_bytes, &sig_text, &pk_bytes).is_ok());
+
+        // Single-byte tampering in manifest MUST fail
+        let mut tampered = manifest_bytes.to_vec();
+        tampered[28] = b'6';
+        assert!(verify_manifest_signature_with_key(&tampered, &sig_text, &pk_bytes).is_err());
+
+        // Wrong key MUST fail
+        let wrong_pk = SigningKey::from_bytes(&[0xA5u8; 32]).verifying_key().to_bytes();
+        assert!(verify_manifest_signature_with_key(manifest_bytes, &sig_text, &wrong_pk).is_err());
+
+        // Missing prefix MUST fail
+        let bare = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        assert!(verify_manifest_signature_with_key(manifest_bytes, &bare, &pk_bytes).is_err());
+
+        // Embedded release public key must parse as a valid Ed25519 curve point
+        assert!(VerifyingKey::from_bytes(&RELEASE_MANIFEST_PUBLIC_KEY).is_ok());
     }
 
     #[test]
@@ -1370,12 +2381,23 @@ mod tests {
             "https://user:pass@cdn.gh-proxy.org/",
             "https://127.0.0.1/",
             "https://localhost/",
+            "https://localhost./",
             "https://192.168.1.10/",
             "https://10.0.0.1/",
+            "https://0.0.0.1/",
             "https://169.254.169.254/",
+            "https://198.18.0.1/",
             "https://[::1]/",
+            "https://[::127.0.0.1]/",
+            "https://[::ffff:100.64.0.1]/",
+            "https://[64:ff9b::127.0.0.1]/",
+            "https://[fec0::1]/",
             "https://mirror.local/",
+            "https://mirror.local./",
+            "https://metadata.google.internal./",
             "https://bad mirror.com/",
+            "https://mirror.example.com/path?foo=bar",
+            "https://mirror.example.com/path#frag",
         ] {
             assert!(
                 validate_custom_mirror(bad).is_err(),
@@ -1385,30 +2407,90 @@ mod tests {
     }
 
     #[test]
-    fn official_github_url_and_mirror_rewrite() {
+    fn official_github_url_and_release_page_hardening() {
         let raw = "https://github.com/LukeNcCode/Mizar/releases/download/v0.2.4/Mizar-v0.2.4-windows-x86_64-setup.exe";
-        assert_eq!(
-            apply_mirror_url(raw, "").unwrap(),
-            raw
-        );
+        assert_eq!(apply_mirror_url(raw, "").unwrap(), raw);
         assert_eq!(
             apply_mirror_url(raw, "https://cdn.gh-proxy.org/").unwrap(),
             format!("https://cdn.gh-proxy.org/{raw}")
         );
-        assert!(validate_official_github_url("https://evil.example.com/Mizar.exe").is_err());
-        assert!(validate_official_github_url("https://github.com/OtherUser/OtherRepo/releases/download/v1/x.exe").is_err());
+        // Query template must percent-encode the target URL
+        let templated =
+            apply_mirror_url(raw, "https://proxy.example.com/dl?u={url}").unwrap();
+        assert!(templated.starts_with("https://proxy.example.com/dl?u=https%3A%2F%2F"));
+
+        // Must reject arbitrary githubusercontent hosts, fork commit SHAs, ports, queries, traversals
+        for bad in [
+            "https://evil.example.com/Mizar.exe",
+            "https://github.com/OtherUser/OtherRepo/releases/download/v1.0.0/x.exe",
+            "https://objects.githubusercontent.com/attacker-blob",
+            "https://release-assets.githubusercontent.com/attacker-blob",
+            "https://raw.githubusercontent.com/LukeNcCode/Mizar/deadbeef1234/CHANGELOG.md",
+            "https://github.com:8443/LukeNcCode/Mizar/releases/download/v0.2.4/Mizar.exe",
+            "https://github.com/LukeNcCode/Mizar/releases/download/v0.2.4/%2e%2e/evil.exe",
+            "https://github.com/LukeNcCode/Mizar/releases/download/v0.2.4/Mizar.exe?foo=1",
+        ] {
+            assert!(
+                validate_official_github_url(bad).is_err(),
+                "expected rejection for official url: {bad}"
+            );
+        }
+
         assert!(validate_release_page_url("https://github.com/LukeNcCode/Mizar/releases/tag/v0.2.4").is_ok());
-        assert!(validate_release_page_url("https://github.com/LukeNcCode/Mizar/issues/1").is_err());
+        for bad in [
+            "https://github.com/LukeNcCode/Mizar/issues/1",
+            "https://github.com/LukeNcCode/Mizar/releases/download/v0.2.4/x.exe",
+            "https://github.com:8443/LukeNcCode/Mizar/releases/tag/v0.2.4",
+            "https://github.com/LukeNcCode/Mizar/releases/tag/v0.2.4?x=1",
+            "https://github.com/LukeNcCode/Mizar/releases/tag/../../../../Evil/Repo",
+        ] {
+            assert!(
+                validate_release_page_url(bad).is_err(),
+                "expected rejection for release page url: {bad}"
+            );
+        }
     }
 
     #[test]
-    fn changelog_and_sha256_parsers_work() {
-        let sample = "# Changelog\n\n## [0.2.5] - 2026-12-28\n\n### Added\n- Auto update\n\n## [0.2.4] - 2026-12-26\n- Old\n";
+    fn sanitize_asset_name_blocks_traversal_and_absolute_paths() {
+        assert_eq!(
+            sanitize_release_asset_name("Mizar-v0.2.5-windows-x86_64-setup.exe").unwrap(),
+            "Mizar-v0.2.5-windows-x86_64-setup.exe"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.exe",
+            "sub/evil.exe",
+            r"sub\evil.exe",
+            r"C:\Windows\evil.exe",
+            "/etc/cron.d/pwn",
+            "Mizar%2fevil.exe",
+        ] {
+            assert!(
+                sanitize_release_asset_name(bad).is_err(),
+                "expected rejection for asset name: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_mirror_candidates_rejects_unknown_preset() {
+        assert!(resolve_mirror_candidates("dirct", "", false).is_err());
+        assert!(resolve_mirror_candidates("direct", "", false).is_ok());
+        assert!(resolve_mirror_candidates("auto", "", false).is_ok());
+    }
+
+    #[test]
+    fn changelog_skips_fenced_code_blocks_and_sha256_parsers_work() {
+        let sample = "# Changelog\n\n```md\n## [9.9.9] - 2099-01-01\n- Fake example\n```\n\n## [0.2.5] - 2026-12-28\n\n### Added\n- Auto update\n\n## [0.2.4] - 2026-12-26\n- Old\n";
         let (ver, date, notes) = parse_latest_from_changelog(sample).unwrap();
         assert_eq!(ver.to_string(), "0.2.5");
         assert_eq!(date, "2026-12-28");
         assert!(notes.contains("Auto update"));
         assert!(!notes.contains("Old"));
+        assert!(!notes.contains("Fake example"));
 
         let hash = "fcc457d456a6bed212662955a10abbda875ebaee1ad6c17ea7474451ac10c68c";
         assert_eq!(
@@ -1420,7 +2502,7 @@ mod tests {
     }
 
     #[test]
-    fn asset_filename_classification_roundtrips() {
+    fn asset_key_serde_matches_as_str_and_filename_roundtrips() {
         for key in [
             UpdateAssetKey::WindowsX8664Setup,
             UpdateAssetKey::WindowsX8664Portable,
@@ -1430,9 +2512,14 @@ mod tests {
             UpdateAssetKey::LinuxX8664Deb,
             UpdateAssetKey::LinuxX8664Cli,
         ] {
+            let ser = serde_json::to_string(&key).unwrap();
+            assert_eq!(ser, format!("\"{}\"", key.as_str()));
+            let de: UpdateAssetKey = serde_json::from_str(&ser).unwrap();
+            assert_eq!(de, key);
             let name = key.expected_filename("v0.2.5");
             assert_eq!(UpdateAssetKey::from_filename(&name), Some(key));
             assert_eq!(UpdateAssetKey::from_filename(&format!("{name}.sha256")), None);
+            assert_eq!(UpdateAssetKey::from_filename(&format!("{name}.sig")), None);
         }
     }
 }

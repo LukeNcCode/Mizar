@@ -1048,16 +1048,21 @@ export async function doSaveGeneralPrefs(rememberPasswords, smartExtractInGui) {
 }
 
 export async function runSilentUpdateCheck() {
-  if (state.compactMode || state.updateDownloading) return;
+  if (state.compactMode || !state.autoCheckUpdates || state.updateDownloading || state.updateChecking) return;
+  const seq = ++state.updateCheckSeq;
   try {
     const res = await invoke('check_for_update', {
       mirrorOverride: null,
       customMirrorOverride: null,
     });
+    if (seq !== state.updateCheckSeq) return;
     state.updateInfo = res;
     if (res && res.has_update && !res.is_skipped) {
       renderCommandBar();
       renderStatus();
+    }
+    if (state.modal && state.modal.type === 'settings' && state.modal.tab === 'updates') {
+      renderModal();
     }
   } catch {
     // Silent background check never disturbs offline users.
@@ -1090,32 +1095,49 @@ export async function doSaveUpdateSettings(autoCheckUpdates, updateMirror, custo
 }
 
 export async function doCheckForUpdate(mirrorOverride = null, customMirrorOverride = null) {
-  const res = await invoke('check_for_update', {
-    mirrorOverride,
-    customMirrorOverride,
-  });
-  state.updateInfo = res;
-  renderCommandBar();
-  renderStatus();
-  return res;
+  if (state.updateChecking || state.updateDownloading) return null;
+  const seq = ++state.updateCheckSeq;
+  state.updateChecking = true;
+  try {
+    const res = await invoke('check_for_update', {
+      mirrorOverride,
+      customMirrorOverride,
+    });
+    if (seq === state.updateCheckSeq) {
+      state.updateInfo = res;
+      renderCommandBar();
+      renderStatus();
+    }
+    return res;
+  } finally {
+    state.updateChecking = false;
+  }
 }
 
 export async function doTestUpdateMirrors(customMirror = null) {
-  const report = await invoke('test_update_mirrors', {
-    customMirror: customMirror && customMirror.trim() ? customMirror.trim() : null,
-  });
-  const map = {};
-  for (const r of (report && report.results) || []) {
-    map[r.id] = r;
+  if (state.mirrorProbing || state.updateDownloading) return null;
+  state.mirrorProbing = true;
+  try {
+    const report = await invoke('test_update_mirrors', {
+      customMirror: customMirror && customMirror.trim() ? customMirror.trim() : null,
+    });
+    const map = {};
+    for (const r of (report && report.results) || []) {
+      map[r.id] = r;
+    }
+    state.updateProbeResults = map;
+    state.updateRecommendedMirror = (report && report.recommended_id) || null;
+    return report;
+  } finally {
+    state.mirrorProbing = false;
   }
-  state.updateProbeResults = map;
-  state.updateRecommendedMirror = (report && report.recommended_id) || null;
-  return report;
 }
 
 export async function doInstallUpdate() {
-  if (state.updateDownloading) return null;
+  if (state.updateDownloading || state.updateRestarting) return null;
   state.updateDownloading = true;
+  state.updateCancelling = false;
+  state.updateRestarting = false;
   state.updateProgress = {
     phase: 'connecting',
     downloaded_bytes: 0,
@@ -1127,15 +1149,44 @@ export async function doInstallUpdate() {
   renderModal();
   try {
     const out = await invoke('download_and_install_update');
+    if (out && out.restarting) {
+      state.updateRestarting = true;
+      state.updateProgress = {
+        phase: 'installing',
+        downloaded_bytes: (state.updateProgress && state.updateProgress.total_bytes) || 1,
+        total_bytes: (state.updateProgress && state.updateProgress.total_bytes) || 1,
+        speed_bps: 0,
+        mirror_id: state.updateMirror,
+        mirror_name: out.mirror_name || '',
+      };
+    }
     return out;
+  } catch (e) {
+    const err = parseErr(e);
+    if (err.code !== 'CANCELLED') {
+      setStatus(err.message, 'error');
+    }
+    throw e;
   } finally {
-    state.updateDownloading = false;
-    state.updateProgress = null;
-    renderModal();
+    if (!state.updateRestarting) {
+      state.updateDownloading = false;
+      state.updateCancelling = false;
+      state.updateProgress = null;
+      if (state.modal && state.modal.type === 'settings') {
+        renderModal();
+      }
+    }
   }
 }
 
 export function doCancelUpdateDownload() {
+  if (!state.updateDownloading || state.updateRestarting || state.updateCancelling) return;
+  state.updateCancelling = true;
+  const cancelBtn = document.getElementById('set-upd-cancel');
+  if (cancelBtn) {
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = t('update.cancellingBtn');
+  }
   invoke('cancel_update_download').catch(() => {});
 }
 
@@ -1159,6 +1210,13 @@ export function openReleasePage(url = null) {
 }
 
 export async function openSettingsModal(initialTab = 'general') {
+  if (state.updateDownloading || state.updateRestarting) {
+    if (state.modal && state.modal.type === 'settings') {
+      state.modal.tab = 'updates';
+      renderModal();
+      return;
+    }
+  }
   const validTab = initialTab === 'shell' && state.supportsShellIntegration
     ? 'shell'
     : (initialTab === 'passwords' || initialTab === 'updates' ? initialTab : 'general');
@@ -1174,11 +1232,9 @@ export async function openSettingsModal(initialTab = 'general') {
     newPwInput: '',
     newPwHint: '',
     revealedSecrets: {},
-    updateLoading: false,
-    updateChecking: false,
-    mirrorProbing: false,
+    mirrorDraft: state.updateMirror || 'auto',
     customMirrorDraft: state.customUpdateMirror || '',
-    updateOutcomeMsg: null,
+    customMirrorDirty: false,
     okMsg: null,
     errorMsg: null,
   };
@@ -1198,16 +1254,20 @@ export async function openSettingsModal(initialTab = 'general') {
       if (state.modal === m) renderModal();
     }
   } else if (validTab === 'updates') {
-    m.updateLoading = true;
-    renderModal();
     try {
       await loadUpdateSettings();
-      m.customMirrorDraft = state.customUpdateMirror || '';
+      if (state.modal === m) {
+        if (!m.customMirrorDirty) {
+          m.mirrorDraft = state.updateMirror || 'auto';
+          m.customMirrorDraft = state.customUpdateMirror || '';
+        }
+        renderModal();
+      }
     } catch (e) {
-      m.errorMsg = parseErr(e).message;
-    } finally {
-      m.updateLoading = false;
-      if (state.modal === m) renderModal();
+      if (state.modal === m) {
+        m.errorMsg = parseErr(e).message;
+        renderModal();
+      }
     }
   }
 }

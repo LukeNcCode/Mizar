@@ -46,15 +46,10 @@ pub async fn start_drag_out(
         return Ok(false);
     }
 
-    let (arc_opt, leg_opt, sandbox_root, seq) = {
+    let (arc_opt, leg_opt, seq) = {
         let mut guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.ephemeral_seq = guard.ephemeral_seq.wrapping_add(1);
-        (
-            guard.archive.clone(),
-            guard.legacy.clone(),
-            guard.ephemeral_root.clone(),
-            guard.ephemeral_seq,
-        )
+        (guard.archive.clone(), guard.legacy.clone(), guard.ephemeral_seq)
     };
     if arc_opt.is_none() && leg_opt.is_none() {
         return Err(CmdError::loc(
@@ -65,7 +60,28 @@ pub async fn start_drag_out(
         ));
     }
 
-    let stage_dir = sandbox_root.join(format!("drag-{seq}"));
+    // Prevent concurrent drag-out sessions via atomic CAS (never blindly overwrite flag).
+    if state
+        .is_dragging_out
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    struct DragFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for DragFlagGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _drag_guard = DragFlagGuard(&state.is_dragging_out);
+
+    // Stage into a dedicated `mizar-drag-*` root outside `ephemeral_root` so closing Mizar
+    // immediately after dropping a large folder won't kill Finder/Nautilus/Explorer's async copy.
+    let salt = mizar_crypto::generate_salt();
+    let nonce = u64::from_le_bytes(salt[..8].try_into().unwrap());
+    let stage_dir = std::env::temp_dir()
+        .join(format!("mizar-drag-{}-{nonce:016x}-{seq}", std::process::id()));
     let paths_for_ext = clean_paths.clone();
     let stage_for_ext = stage_dir.clone();
     let base_clean = base_dir
@@ -76,7 +92,6 @@ pub async fn start_drag_out(
         .to_string();
 
     let extracted = tauri::async_runtime::spawn_blocking(move || {
-        create_private_dir_all(&sandbox_root).map_err(|e| CmdError::plain(e.to_string()))?;
         create_private_dir_all(&stage_for_ext).map_err(|e| CmdError::plain(e.to_string()))?;
         let opts = ExtractOptions {
             overwrite: true,
@@ -97,7 +112,7 @@ pub async fn start_drag_out(
                 .map_err(CmdError::from_mizar)?;
         }
 
-        let parent = if base_clean.is_empty() {
+        let mut parent = if base_clean.is_empty() {
             stage_for_ext.clone()
         } else {
             let norm_base = normalize_archive_path(&base_clean)
@@ -116,6 +131,28 @@ pub async fn start_drag_out(
                 children.push(full);
             }
         }
+
+        // Ensure every dragged item is a direct single-level child of `parent` (required by
+        // Windows `SHCreateDataObject` PCUITEMID_CHILD_ARRAY contract when dragging multi-folder
+        // filtered search results).
+        let all_direct_children = children.iter().all(|c| c.parent() == Some(parent.as_path()));
+        if !children.is_empty() && !all_direct_children {
+            let flat_dir = stage_for_ext.join("_flat");
+            create_private_dir_all(&flat_dir).map_err(|e| CmdError::plain(e.to_string()))?;
+            let mut flat_children = Vec::with_capacity(children.len());
+            for item in children {
+                let Some(fname) = item.file_name() else {
+                    continue;
+                };
+                let target = crate::state::unique_output_path(&flat_dir.join(fname));
+                if std::fs::rename(&item, &target).is_ok() {
+                    flat_children.push(target);
+                }
+            }
+            parent = flat_dir;
+            children = flat_children;
+        }
+
         Ok::<_, CmdError>((parent, children))
     })
     .await
@@ -134,14 +171,6 @@ pub async fn start_drag_out(
         return Ok(false);
     }
 
-    struct DragFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
-    impl Drop for DragFlagGuard<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
-    state.is_dragging_out.store(true, Ordering::SeqCst);
-    let _drag_guard = DragFlagGuard(&state.is_dragging_out);
     let (tx, rx) = std::sync::mpsc::channel::<Result<bool, String>>();
     let p_clone = parent_dir.clone();
     let c_clone = child_paths.clone();
@@ -151,7 +180,20 @@ pub async fn start_drag_out(
     });
     let drag_result = match dispatch_res {
         Ok(()) => match tauri::async_runtime::spawn_blocking(move || {
-            rx.recv().unwrap_or(Ok(false))
+            // On Windows, DoDragDrop is synchronous and always signals completion.
+            // On macOS/Linux, async drag callbacks can fail to fire on Wayland/button-release,
+            // so bound the wait to prevent permanently bricking `is_dragging_out`.
+            #[cfg(windows)]
+            {
+                rx.recv().unwrap_or(Ok(false))
+            }
+            #[cfg(not(windows))]
+            {
+                match rx.recv_timeout(std::time::Duration::from_secs(45)) {
+                    Ok(res) => res,
+                    Err(_) => Ok(false),
+                }
+            }
         })
         .await
         {
@@ -165,7 +207,12 @@ pub async fn start_drag_out(
     match drag_result {
         Ok(true) => Ok(true),
         Ok(false) => {
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            // Some Linux file managers report Cancel even when an async copy started;
+            // keep the folder briefly and let `sweep_stale_ephemeral_roots` clean it up.
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+            }
             Ok(false)
         }
         Err(msg) => {

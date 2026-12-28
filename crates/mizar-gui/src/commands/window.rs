@@ -76,7 +76,21 @@ pub fn get_init_state(window: WebviewWindow, state: State<'_, AppState>) -> Init
     let saved_password_count = state
         .vault
         .lock()
-        .map(|v| v.list_dtos().len())
+        .map(|mut v| {
+            // Avoid blocking Unix startup on a locked OS keyring; Windows DPAPI is instant in-process.
+            #[cfg(windows)]
+            {
+                v.list_dtos().len()
+            }
+            #[cfg(not(windows))]
+            {
+                if v.is_loaded() {
+                    v.list_dtos().len()
+                } else {
+                    0
+                }
+            }
+        })
         .unwrap_or(0);
     let compact_mode = state.compact_mode.load(Ordering::Relaxed);
     let caps = platform::capabilities();
@@ -411,13 +425,13 @@ pub fn list_saved_passwords(state: State<'_, AppState>) -> Vec<SavedPasswordDto>
     state
         .vault
         .lock()
-        .map(|v| v.list_dtos())
+        .map(|mut v| v.list_dtos())
         .unwrap_or_default()
 }
 
 #[tauri::command]
 pub fn reveal_saved_password(state: State<'_, AppState>, id: u64) -> Result<String, CmdError> {
-    let guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.vault.lock().unwrap_or_else(|e| e.into_inner());
     guard
         .reveal_password(id)
         .map(|pw| pw.to_string())

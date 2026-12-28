@@ -3,11 +3,14 @@
 //! Provides:
 //! - Native AppKit `NSDraggingSession` drag-out extraction via `drag::start_drag`
 //! - Encrypted local password vault backed by macOS Login Keychain + ChaCha20-Poly1305
-//! - Live macOS Dark Mode detection (`AppleInterfaceStyle`)
+//! - Cached, timeout-bounded macOS Dark Mode detection (`AppleInterfaceStyle`)
 //! - `~/Library/Application Support/Mizar`, `open`, and POSIX process liveness checks
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::WebviewWindow;
 use zeroize::Zeroizing;
@@ -17,6 +20,52 @@ use crate::i18n_backend::UiLang;
 use super::{unix_vault, PlatformCapabilities, PlatformIntegration};
 
 const DRAG_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/32x32.png");
+const DARK_CACHE_TTL: Duration = Duration::from_secs(5);
+const DARK_CMD_TIMEOUT: Duration = Duration::from_millis(300);
+
+static DARK_MODE_CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+fn run_cmd_stdout_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let out = reader.join().unwrap_or_default();
+                return st.success().then_some(out);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
 
 pub struct Platform;
 
@@ -40,13 +89,24 @@ impl PlatformIntegration for Platform {
     }
 
     fn system_prefers_dark(&self) -> bool {
-        std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
-            .unwrap_or(false)
+        if let Ok(guard) = DARK_MODE_CACHE.lock() {
+            if let Some((at, val)) = *guard {
+                if at.elapsed() < DARK_CACHE_TTL {
+                    return val;
+                }
+            }
+        }
+        let is_dark = run_cmd_stdout_bounded(
+            "/usr/bin/defaults",
+            &["read", "-g", "AppleInterfaceStyle"],
+            DARK_CMD_TIMEOUT,
+        )
+        .map(|s| s.trim().eq_ignore_ascii_case("dark"))
+        .unwrap_or(false);
+        if let Ok(mut guard) = DARK_MODE_CACHE.lock() {
+            *guard = Some((Instant::now(), is_dark));
+        }
+        is_dark
     }
 
     fn protect_secret_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
@@ -100,7 +160,7 @@ impl PlatformIntegration for Platform {
 
     fn open_with_os_default(&self, path: &Path, lang: UiLang) -> Result<(), String> {
         let safe_arg = sanitize_unix_open_arg(path);
-        let mut child = std::process::Command::new("open")
+        let mut child = Command::new("open")
             .arg(&safe_arg)
             .spawn()
             .map_err(|e| {

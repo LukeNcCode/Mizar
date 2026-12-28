@@ -136,12 +136,20 @@ impl SessionState {
     }
 }
 
+#[derive(Clone)]
+pub struct CachedUpdateCheck {
+    pub result: UpdateCheckResult,
+    pub checked_at: Instant,
+    pub mirror_mode: String,
+    pub custom_mirror: String,
+}
+
 pub struct AppState {
     pub session: Mutex<SessionState>,
     pub startup: Mutex<StartupPayload>,
     pub prefs: Mutex<WindowPrefs>,
     pub vault: Mutex<PasswordVault>,
-    pub last_update_check: Mutex<Option<UpdateCheckResult>>,
+    pub last_update_check: Mutex<Option<CachedUpdateCheck>>,
     pub update_in_progress: AtomicBool,
     pub update_cancel: Arc<AtomicBool>,
     pub compact_mode: AtomicBool,
@@ -155,7 +163,7 @@ impl AppState {
             session: Mutex::new(SessionState::new()),
             startup: Mutex::new(startup),
             prefs: Mutex::new(prefs),
-            vault: Mutex::new(PasswordVault::load()),
+            vault: Mutex::new(PasswordVault::load_deferred()),
             last_update_check: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
             update_cancel: Arc::new(AtomicBool::new(false)),
@@ -182,7 +190,7 @@ impl AppState {
         }
         self.vault
             .lock()
-            .map(|v| v.candidates_for(path, max_fallback))
+            .map(|mut v| v.candidates_for(path, max_fallback))
             .unwrap_or_default()
     }
 
@@ -474,15 +482,16 @@ pub fn open_with_os_default(path: &Path) -> Result<(), String> {
 pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         if let Ok(meta) = std::fs::symlink_metadata(dir) {
             if meta.file_type().is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "refusing to use symlinked temporary directory",
+                    "refusing to use symlinked private directory",
                 ));
             }
             if meta.is_dir() {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
                 return Ok(());
             }
         }
@@ -497,27 +506,79 @@ pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
 }
 
 pub fn sweep_stale_ephemeral_roots() {
+    use std::time::{Duration, SystemTime};
     let my_pid = std::process::id();
     let temp = std::env::temp_dir();
+    let now = SystemTime::now();
+
+    let is_older_than = |path: &Path, min_age: Duration| -> bool {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .map(|age| age >= min_age)
+            .unwrap_or(false)
+    };
+
     if let Ok(entries) = std::fs::read_dir(&temp) {
         for ent in entries.flatten() {
             let name = ent.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            let rest = name_str
+            let path = ent.path();
+            if let Some(rest) = name_str
                 .strip_prefix("mizar-view-")
                 .or_else(|| name_str.strip_prefix("mizar-conv-"))
-                .or_else(|| name_str.strip_prefix("mizar-update-"));
-            let Some(rest) = rest else {
-                continue;
-            };
-            let pid_part = rest.split('-').next().unwrap_or(rest);
-            let Ok(pid) = pid_part.parse::<u32>() else {
-                continue;
-            };
-            if pid != my_pid && !platform::is_process_alive(pid) {
-                let _ = std::fs::remove_dir_all(ent.path());
+            {
+                let pid_part = rest.split('-').next().unwrap_or(rest);
+                if let Ok(pid) = pid_part.parse::<u32>() {
+                    if pid != my_pid && !platform::is_process_alive(pid) {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            } else if let Some(rest) = name_str.strip_prefix("mizar-update-") {
+                // Never delete active portable/setup staging mid-upgrade: require dead parent PID
+                // AND at least 15 minutes of inactivity so apply_update.ps1 / setup.exe always finish safely.
+                let pid_part = rest.split('-').next().unwrap_or(rest);
+                if let Ok(pid) = pid_part.parse::<u32>() {
+                    if pid != my_pid
+                        && !platform::is_process_alive(pid)
+                        && is_older_than(&path, Duration::from_secs(15 * 60))
+                    {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            } else if let Some(rest) = name_str.strip_prefix("mizar-drag-") {
+                // Keep drag-out folders briefly after drop so Finder/Nautilus/Explorer can finish async copy.
+                let pid_part = rest.split('-').next().unwrap_or(rest);
+                if let Ok(pid) = pid_part.parse::<u32>() {
+                    let expired_dead = pid != my_pid
+                        && !platform::is_process_alive(pid)
+                        && is_older_than(&path, Duration::from_secs(10 * 60));
+                    let expired_old = is_older_than(&path, Duration::from_secs(30 * 60));
+                    if expired_dead || expired_old {
+                        let _ = std::fs::remove_dir_all(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Best-effort cleanup of stale Windows portable `.old.*` backup binaries from prior upgrades
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for ent in entries.flatten() {
+                        let name = ent.file_name();
+                        let s = name.to_string_lossy();
+                        if s.contains(".old.") && is_older_than(&ent.path(), Duration::from_secs(30)) {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
             }
         }
     }
