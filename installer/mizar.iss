@@ -84,10 +84,16 @@ Source: "..\README_EN.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\COPYING"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Clean up legacy Start Menu shortcuts from older versions or previous installer language
+Type: files; Name: "{group}\Mizar (开阳星).lnk"
+Type: files; Name: "{group}\Uninstall Mizar.lnk"
+Type: files; Name: "{group}\卸载 Mizar.lnk"
+
 [Icons]
 Name: "{group}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0
 Name: "{group}\{cm:UninstallMizar}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0; Tasks: desktopicon
+Name: "{autodesktop}\Mizar"; Filename: "{app}\mizar-gui.exe"; IconFilename: "{app}\mizar-gui.exe"; IconIndex: 0; Tasks: desktopicon; Check: ShouldCreateDesktopIcon
 
 [Run]
 Filename: "{app}\mizar.exe"; Parameters: "preview register"; StatusMsg: "{cm:StatusRegisteringShell}"; Flags: runhidden waituntilterminated; Tasks: shellintegration; Check: not WizardSilent
@@ -100,6 +106,47 @@ Filename: "{app}\mizar.exe"; Parameters: "preview unregister"; RunOnceId: "Mizar
 [Code]
 const
   EnvironmentKey = 'Environment';
+  UninstallRegKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{9A7E4C91-5B3D-4F2A-9E81-7C6D5E4F3A21}_is1';
+
+var
+  PrevInstallDir: string;
+
+function InitializeSetup: Boolean;
+var
+  Dir: string;
+begin
+  PrevInstallDir := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, UninstallRegKey, 'InstallLocation', Dir) or
+     RegQueryStringValue(HKEY_LOCAL_MACHINE, UninstallRegKey, 'InstallLocation', Dir) then
+  begin
+    PrevInstallDir := RemoveBackslashUnlessRoot(Trim(Dir));
+  end;
+  Result := True;
+end;
+
+function IsSameDirUpgrade: Boolean;
+begin
+  Result := (PrevInstallDir <> '') and
+            (CompareText(PrevInstallDir, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0);
+end;
+
+function ShouldCreateDesktopIcon: Boolean;
+begin
+  // Never recreate the Desktop shortcut during silent in-place auto-updates
+  // (avoids resetting icon layout, resurrecting deleted icons, or triggering DeskPad/Fences "(2).lnk" duplicates).
+  if WizardSilent and IsSameDirUpgrade then
+  begin
+    Result := False;
+    Exit;
+  end;
+  // On interactive in-place upgrade, leave an existing Desktop\Mizar.lnk untouched.
+  if IsSameDirUpgrade and FileExists(ExpandConstant('{autodesktop}\Mizar.lnk')) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  Result := True;
+end;
 
 function ShouldAutoRelaunch: Boolean;
 begin
