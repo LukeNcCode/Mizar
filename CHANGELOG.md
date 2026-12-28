@@ -2,6 +2,50 @@
 
 All notable changes to **Mizar** will be documented in this file.
 
+## [0.2.5] - 2026-12-28
+
+### 中文更新说明
+
+这是一次专门围绕 **v0.2.4 新增功能做深度代码审计后的安全与稳定性修复版**。重点给自动更新加上了离线数字签名，彻底把第三方国内镜像变成“只负责提速、改不了包”的纯中转通道，同时修掉了安装升级、跨平台拖出解压、Unix 密码库和设置页里的一批边界问题。建议所有 `v0.2.4` 用户直接通过「设置 → 更新与加速」一键升级。
+
+#### 安全加固
+- **离线 Ed25519 发布签名**：更新清单 `latest.json` 现在自带独立的 `latest.json.sig` 离线签名，客户端内置公钥本地验签。就算直连不上 GitHub、完全走国内第三方镜像节点，也能在数学上确保安装包没被篡改；遇到未签名或校验不通过的节点会直接拦截，不再静默安装。
+- **更新通道防绕过与防投毒**：收严了 GitHub 源站白名单和跳转校验，加入 DNS 解析后公网 IP 二次校验（防 DNS 重绑定 SSRF），彻底拦截预发布版被误当成正式版推送，以及 CLI 下载时的文件名路径穿越与未确认降级。
+- **安装器与代理细节加固**：Windows 便携版更新改为调用 `System32` 下的绝对路径 `powershell.exe` 防止同目录劫持；更新下载支持 `NO_PROXY` 和 `SOCKS5` 代理，不再对 HTTPS 误读 `HTTP_PROXY`，并加上慢速连接看门狗防止卡死。
+
+#### 稳定性与体验修复
+- **更新弹窗更跟手**：下载进度改为原地局部刷新，不再每 80ms 整页重建弹窗，彻底解决下载时取消按钮点不动、更新日志滚动跳回顶部和进度条卡顿的问题；下载中锁定弹窗关闭与快捷键，切加速节点后立即刷新缓存不再串节点。
+- **安装升级更稳当**：
+  - Windows 安装版去掉了非管理员会报错的 `restartreplace`，改为先改名再替换被资源管理器占用的 `mizar_preview.dll`；静默自动更新不再覆盖你的右键菜单自定义设置，也不会反复删建桌面快捷方式，并会自动清理历史遗留的开始菜单旧项。
+  - Windows 便携版升级脚本改为按文件事务式替换，遇到核心文件占用失败会自动回滚，不会留下半新半旧的损坏目录；自动清理临时目录增加了 15 分钟宽限期，避免误删还在安装中的更新包或 `.dmg` / `.deb`。
+  - Linux AppImage 升级前严格核对运行环境并在重启前清洗旧 FUSE 环境变量，避免重启崩溃。
+- **macOS / Linux 密码库与拖出解压修复**：
+  - 修复了钥匙串 / Secret Service 临时锁定时解密流程可能覆盖主密钥或卡死启动的问题，改为启动懒加载 + 2.5 秒超时 + 原子防覆盖建档。
+  - macOS / Linux 拖出解压加上防重入和超时保护，避免偶发死锁锁死拖入拖出；Windows 拖出支持跨子目录搜索结果，且提取期间松开鼠标不会误投放到其他窗口；拖出临时目录不再在关闭软件瞬间被删掉打断文件管理器复制。
+- **界面打磨**：修复 820px 窄窗下工具栏挤压溢出、浅色模式选中最快节点标签融色、状态文字对比度和按住 `Shift`/`Ctrl` 多选误触发拖出的问题。
+
+---
+
+### English Release Notes
+
+A focused **security and stability hardening release** following a full code audit of v0.2.4's auto-updater, acceleration mirrors, installers, Unix password vault, and native drag-out extraction. Existing `v0.2.4` users can upgrade in one click via **Settings → Updates & Mirrors**.
+
+#### Security Hardening
+- **Offline Ed25519 Release Signing**: Every stable release now publishes a detached `latest.json.sig` signed with an offline Ed25519 key and verified locally against the embedded public key. Third-party acceleration mirrors act strictly as untrusted transport relays; tampered or unsigned mirror responses are blocked from automatic installation.
+- **Updater Origin, SSRF & CLI Hardening**: Tightened GitHub origin and redirect checks, added post-DNS public-IP resolution checks to block DNS rebinding SSRF, prevented prerelease tags from being promoted to stable updates, and added asset filename sanitization plus downgrade guards (`--force`) in `mizar update`.
+- **Installer & Proxy Hardening**: Windows portable updates now resolve the absolute `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` path to prevent search-order hijacking; added `NO_PROXY` and `SOCKS5` proxy support plus slowloris transfer watchdogs.
+
+#### Stability & UX Fixes
+- **Smooth Update UI**: Switched 80ms update progress events to in-place DOM patching so the Cancel button stays responsive, release notes keep scroll position, and progress transitions animate smoothly. Locked modal dismissal/shortcuts during active downloads and invalidated cached checks immediately when switching mirrors.
+- **Cleaner Upgrades Across All Platforms**:
+  - Windows Installer now renames locked `mizar_preview.dll` in place (works without admin rights), preserves custom right-click menu preferences during silent updates, avoids recreating existing desktop shortcuts on in-place upgrades, and cleans up legacy Start Menu shortcuts.
+  - Windows Portable updater uses transactional file replacement with rollback on core binary failures; temp cleanup now uses a 15-minute grace period so active installers and manual `.dmg`/`.deb` packages are never prematurely deleted.
+  - Linux AppImage updater validates `$APPIMAGE`/`$APPDIR`, preserves permissions, and scrubs dying FUSE mount environment variables before relaunching.
+- **Unix Vault & Drag-Out Reliability**:
+  - Made `unix_vault::unprotect()` strictly read-only so a locked Keychain/Secret Service can never overwrite the master key; added 2.5s bounded subprocess timeouts, deferred vault startup loading, and non-destructive `.vault.key` creation.
+  - Added atomic re-entry guards and bounded timeouts for macOS/Linux drag-out, Windows mouse-release & single-level PIDL guards for multi-folder search results, and delayed drag-temp cleanup so file managers finish async copies cleanly.
+- **UI Polish**: Fixed 820px narrow toolbar overflow, Light-mode selected mirror badge contrast, WCAG AA contrast on update status cards, and modifier-key (`Shift`/`Ctrl`/`Cmd`) multi-select accidentally starting drag-out.
+
 ## [0.2.4] - 2026-12-26
 
 ### 中文更新说明

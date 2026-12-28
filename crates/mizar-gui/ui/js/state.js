@@ -91,7 +91,7 @@ const initialThemeMode = loadInitialThemeMode();
 export const state = {
   themeMode: initialThemeMode, // 'system' | 'light' | 'dark'
   theme: resolveThemeMode(initialThemeMode), // resolved 'light' | 'dark'
-  version: '0.2.4',
+  version: '0.2.5',
   previewPaneEnabled: false,
   shellMenu: { ...DEFAULT_SHELL_MENU },
   rememberPasswords: true,

@@ -2,7 +2,7 @@
 ; Builds Mizar-v<ver>-windows-x86_64-setup.exe (zero-admin per-user install with consistent HKCU shell integration & user PATH)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.4"
+  #define MyAppVersion "0.2.5"
 #endif
 
 #ifndef MyBuildDir

@@ -159,7 +159,7 @@ async function boot() {
     state.customUpdateMirror = init.custom_update_mirror || '';
     state.skippedUpdateVersion = init.skipped_update_version || null;
     state.installMode = init.install_mode || 'windows_setup';
-    state.version = init.version || '0.2.4';
+    state.version = init.version || '0.2.5';
     state.compactMode = !!init.compact_mode;
     state.platform = init.platform || 'windows';
     state.supportsShellIntegration = init.supports_shell_integration !== false;

@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-chunk"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "blake3",
  "cc",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-cli"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -3032,7 +3032,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-crypto"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "argon2",
  "blake3",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-format"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "crc32fast",
  "thiserror 2.0.21",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-gui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-index"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "rayon",
  "regex",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "mizar-preview"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "blake3",
  "image",
